@@ -965,7 +965,7 @@ index e14fd2a..4c1fceb 100644
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
  
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index db30860..3bbf0d0 100644
+index db30860..76fb835 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -8,6 +8,7 @@
@@ -1689,11 +1689,6 @@ index db30860..3bbf0d0 100644
  ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
      return pimpl->get_scales(w, kind);
  }
-@@ -1099,3 +1675,4 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
-     }
-     return res;
- }
-+
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
 index e2e9ada..d197f21 100644
 --- a/src/llama-moe-cache.h
