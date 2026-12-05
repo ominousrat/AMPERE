@@ -82,3 +82,16 @@ Current best 55.6 t/s. Profiling shows 40 per-layer GPU<->CPU round trips cost ~
   2. A smaller expert quant (for example UD-IQ4_XS). A larger share of experts fits in VRAM, which means fewer PCIe misses; this is the main reason other engines report about 100 t/s on 16 GB.
   3. Accept 61 t/s mean (72 on warm, repeated prompts) as the result for UD-Q4_K_M.
 - **Owner-reported head-to-head (2026-12-05):** AMPERE (`ampere run`, GPU mode + MTP) about **70 t/s** vs **Strata about 55 t/s** on the same machine, in real chat use. `[owner-reported, not re-measured by the agent; Strata's quant/settings not recorded]`
+
+## Lossless round 3 (2026-12-05): nothing kept; the remaining lossless headroom is small
+The owner said "then lets go". Each of the lossless ideas was implemented or tested, verified for output identity, and benchmarked. Details and numbers are in the bench doc, "Lossless round 3".
+- **Expert-read dedup kernel:** correct (backend tests pass, greedy output identical) but **no speedup**. Duplicate expert reads within a verify batch were already cache hits.
+- **Deferred MTP catch-up:** output identical, **+0.5%**. Reverted as not worth the code.
+- **GPU target sampling, MTP expert placement, MMVQ force/disable, smaller draft vocab:** no gain or slower.
+- **The patch is unchanged (0002).** Current numbers stand: 61.0 mean with MTP d2, 51.2 without, about 70 warm.
+- **Next steps need an owner decision**, unchanged from above:
+  - a lossy dense re-quant;
+  - a smaller expert quant;
+  - freeing VRAM by moving the monitors to the iGPU (then raise `--moe-cache-mib`);
+  - multi-week custom fusion kernels for an estimated ≤ 5% each.
+

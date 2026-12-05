@@ -122,3 +122,33 @@ What it is: a decode graph runs as **one GPU split** (it was 82 splits). Cold ex
 - **Cold misses through the matrix path** (`mul_mm_id` instead of `mul_mat_vec_id` for verify batches): no faster, and the numerics differ. Reverted.
 - **`-np 1`:** VRAM peak 13.58 GiB at a 9200 MiB cache (the default 4 slots used about 200 MiB more). Speed unchanged: 51.5 without MTP / 60.9 with MTP d2. The planner now passes `-np 1`.
 - **No map file:** GPU mode starts with the bank filled evenly across layers and adapts. Same prompt three times: 43 → 56 → 61 t/s (no MTP). Pinned memory 10.7 GiB.
+
+## Lossless round 3: all measured, none kept `[measured 2026-12-05; Vulkan, GPU mode, cache 9000, MTP d2 unless noted]`
+Baseline for this round: 6-prompt harness (temp 0.7) **60.2–60.7 t/s with MTP d2, 50.9–51.2 without**. The greedy checks use 3 prompts × 500 tokens and compare output md5 sums.
+
+**Where an MTP cycle goes** (perf logger, `LLAMA_TIMELINE`, about 42 ms per cycle, 2.34 tokens per cycle):
+- **Target verify, 3 tokens: about 31 ms.**
+  - Cold experts about 11 ms. This is PCIe-bound. Three tokens read about 2.8× the bytes of one token, because they mostly route to different experts.
+  - Hot experts about 4.5 ms, dense matvecs about 10 ms, lm_head 1.85 ms.
+  - Small ops about 1641 Vulkan barriers per graph at about 2 µs each. The hyper-connection chain alone has 7 barriers per sublayer.
+- **Draft side: about 8.8 ms.** It is 3 decodes: the catch-up over the 3 verify tokens, then draft steps 0 and 1.
+- **CPU gaps: about 0.7 ms before each decode.**
+
+Measured negatives, so they are not tried again:
+
+| Idea | Result | Kept? |
+|---|---|---|
+| Target sampling on the GPU (`-bs`) | output identical; speed unchanged (62.2 → 62.4 greedy) | no; CPU sampling isn't the gap |
+| MTP layer experts (blk.40) in `Vulkan_HostW` | draft timings unchanged; slightly slower | no; they were not a CPU split |
+| **Dedup of shared experts in multi-token `mul_mat_vec_id`** (new mmvq ID pipelines with NUM_COLS = tokens; the workgroup that first uses an expert computes all its tokens from one weight read) | `test-backend-ops` MUL_MAT_ID all pass and greedy output is byte-identical. But cold-expert time is unchanged (460 vs 434–519 ms per perf window) and hot is slightly slower. 25% of verify cold pairs are duplicates (43,945 pairs, 32,836 unique), so the duplicate reads must already have been served from cache. | no (reverted) |
+| **Deferred MTP catch-up** (`process()` records the verify batch; `draft()` decodes the accepted rows plus the first draft token in one decode, and rejected rows are never decoded) | Greedy output and acceptance identical; draft side 8.8 → 7.6 ms per cycle; 6-prompt bench **+0.3–0.5 t/s** (60.7/60.9 vs 60.2/60.7) | no; under 1%, not worth about 100 lines (reverted) |
+| `LLAMA_MTP_DRAFT_VOCAB` 32768 / 49152 | 58.4 / 60.4 (65536: 60.7) | 65536 stays |
+| `GGML_VK_FORCE_MMVQ=1` (q8_1 activations for 1-token matvecs too; not bit-identical) | 58.6/58.4 MTP, 49.4/48.9 no MTP: **slower** (a greedy-test +4% was noise) | no |
+| `GGML_VK_DISABLE_MMVQ=1` | 61.2 mean greedy (vs 62.2) | no |
+
+**Left on the table** (lossless, each needs new kernels, estimated ≤ 5% each):
+- Fusing the hyper-connection elementwise chains. About 150 of the 1641 barriers per graph could go, for example `scale → sigmoid → scale → hc_post` with the merged `down_inject` layout.
+- Trimming host gaps between decodes (about 0.7 ms each).
+
+**Conclusion:** at 60–61 t/s mean (about 70 warm) the remaining lossless headroom on this card is small. Larger steps need fewer bytes per token: re-quantized dense weights, a smaller expert quant, or more VRAM for the bank (for example by moving the monitors to the iGPU).
+
