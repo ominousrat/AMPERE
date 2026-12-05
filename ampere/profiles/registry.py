@@ -12,7 +12,10 @@ def read_gguf_kv(path):
         if t == 8: return rs()
         et, n = rd('I'), rd('Q'); vals = [rv(et) for _ in range(n)]
         return vals if n <= 64 else {"_array_len": n}
-    assert f.read(4) == b"GGUF"; rd('I'); rd('Q'); nk = rd('Q'); kv = {}
+    size = pathlib.Path(path).stat().st_size
+    if size == 0: raise SystemExit(f"error: {path} is empty (0 bytes) — incomplete download?")
+    if f.read(4) != b"GGUF": raise SystemExit(f"error: {path} is not a GGUF file (bad magic, {size} bytes)")
+    rd('I'); rd('Q'); nk = rd('Q'); kv = {}
     for _ in range(nk):
         k = rs(); t = rd('I'); v = rv(t)
         if k != "tokenizer.chat_template": kv[k] = v
