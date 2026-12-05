@@ -2,7 +2,7 @@
 """MTP sweep: depth 0 (off)..N on one backend; reports decode t/s and draft acceptance from server timings."""
 import json, os, signal, subprocess, sys, time, urllib.request, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]; PORT = 18083
-M = "/home/rat/models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+M = os.environ.get("AMPERE_BENCH_MODEL", "/home/rat/models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
 PROMPTS = ["Explain how a transistor works.", "Write a Python function that parses CSV with quoted fields, with tests.",
            "Summarize the causes of the French Revolution.", "Describe photosynthesis in C4 plants.",
            "Give a sourdough bread recipe with timings.", "Explain Rust ownership and borrowing with examples."]
@@ -10,7 +10,7 @@ def req(body):
     r = urllib.request.Request(f"http://127.0.0.1:{PORT}/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(r, timeout=600))
 def run(flavour, depth, cache, extra, n=200):
-    cmd = [str(ROOT/f"build/{flavour}/bin/llama-server"), "-m", M, "-t", "6", "-c", "4096", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+    cmd = [str(ROOT/f"build/{flavour}/bin/llama-server"), "-m", M, "-np", "1", "-t", "6", "-c", "4096", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
            "--lazy-mode", "on", "-ngl", "99"] + (os.environ["AMPERE_PLACE"].split() if os.environ.get("AMPERE_PLACE") else ["-cmoe", "--moe-cache-mib", str(cache)]) + ["-dev", {"hip": "ROCm0", "vulkan": "Vulkan0"}[flavour],
            "--reasoning", "off", "--port", str(PORT), "--no-webui"] + extra
     if depth: cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(depth)]
@@ -41,5 +41,5 @@ def run(flavour, depth, cache, extra, n=200):
 if __name__ == "__main__":
     fl = sys.argv[1]; cache = int(sys.argv[2]); depths = [int(x) for x in sys.argv[3].split(",")]
     for d in depths:
-        r = run(fl, d, cache, os.environ.get("AMPERE_EXTRA", "").split()); r["extra"] = os.environ.get("AMPERE_EXTRA", ""); r.update(flavour=fl, depth=d, cache=cache)
+        r = run(fl, d, cache, os.environ.get("AMPERE_EXTRA", "").split()); r["extra"] = os.environ.get("AMPERE_EXTRA", ""); r.update(flavour=fl, depth=d, cache=cache, model=os.path.basename(M))
         print(json.dumps(r), flush=True); open(ROOT/"bench"/"mtp.jsonl", "a").write(json.dumps(r)+"\n")
