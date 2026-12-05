@@ -33,6 +33,8 @@ Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 
 `ampere run` options:
 - `--ctx N` sets the context length.
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
+- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` turns on n-gram self-speculation (default `off`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document. In a code-edit benchmark on IQ4_XS, `ngram-simple` gave 96.9 t/s and `ngram-mod` gave 92.5, against 84.2 with MTP alone. Not yet measured on ordinary chat.
+- `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
 - `--no-gpu-mode` switches to upstream's dynamic cache.
 - `--effort off|low|high|xhigh` sets the thinking effort.
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5).

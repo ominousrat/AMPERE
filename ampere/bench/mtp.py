@@ -6,6 +6,17 @@ M = os.environ.get("AMPERE_BENCH_MODEL", "/home/rat/models/Qwen4-35B-A3B-UD-Q4_K
 PROMPTS = ["Explain how a transistor works.", "Write a Python function that parses CSV with quoted fields, with tests.",
            "Summarize the causes of the French Revolution.", "Describe photosynthesis in C4 plants.",
            "Give a sourdough bread recipe with timings.", "Explain Rust ownership and borrowing with examples."]
+# "edit" set: rewrite tasks whose output mostly copies the prompt (where n-gram drafting can help)
+def _edit_prompts():
+    srcs = [ROOT/"ampere/planner/plan.py", ROOT/"ampere/bench/run.py", ROOT/"tools/gguf_dump.py"]
+    asks = ["Rename every local variable `f` to `flags` and change nothing else.", "Add a one-line docstring to every function and change nothing else.",
+            "Add type hints to every function signature and change nothing else."]
+    out = []
+    for i in range(6):
+        code = srcs[i % 3].read_text()[:3500]
+        out.append(f"```python\n{code}\n```\n\n{asks[i % 3]} Output the complete code.\n\n```python\n")
+    return out
+if os.environ.get("AMPERE_PROMPTS") == "edit": PROMPTS = _edit_prompts()
 def req(body):
     r = urllib.request.Request(f"http://127.0.0.1:{PORT}/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(r, timeout=600))
@@ -41,5 +52,5 @@ def run(flavour, depth, cache, extra, n=200):
 if __name__ == "__main__":
     fl = sys.argv[1]; cache = int(sys.argv[2]); depths = [int(x) for x in sys.argv[3].split(",")]
     for d in depths:
-        r = run(fl, d, cache, os.environ.get("AMPERE_EXTRA", "").split()); r["extra"] = os.environ.get("AMPERE_EXTRA", ""); r.update(flavour=fl, depth=d, cache=cache, model=os.path.basename(M))
+        r = run(fl, d, cache, os.environ.get("AMPERE_EXTRA", "").split()); r["extra"] = os.environ.get("AMPERE_EXTRA", ""); r.update(flavour=fl, depth=d, cache=cache, model=os.path.basename(M), prompts=os.environ.get("AMPERE_PROMPTS", "chat"))
         print(json.dumps(r), flush=True); open(ROOT/"bench"/"mtp.jsonl", "a").write(json.dumps(r)+"\n")

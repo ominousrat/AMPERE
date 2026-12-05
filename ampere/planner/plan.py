@@ -12,6 +12,7 @@ class UserConfig:
     kv_type: str = "q8_0"
     mtp: bool = True
     mtp_depth: int = 2
+    spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP each step
     backend: str = "vulkan"          # vulkan | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
     threads: int = 6
     reasoning_effort: str | None = None
@@ -30,6 +31,7 @@ def kv_gib(profile, ctx, kv_type):
     10 layers x 2 (K,V) x 2 kv_heads x 256 dim; compression ratio 4 is not credited, so this is conservative."""
     return 10 * 2 * 2 * 256 * ctx * KV_BYTES[kv_type] / 2**30 + 0.15
 
+SPEC_NGRAM = ("ngram-mod", "ngram-simple", "ngram-map-k")
 GTT_MARGIN_GIB = 2.5     # GTT also holds the desktop, staging buffers and evicted VRAM; 15.2 - 11.2 GiB ran stable, 15.2 - 0.0x crashed
 RAM_MARGIN_GIB = 6.0     # pinned experts are locked RAM; keep this much for the OS, page cache of the n-gram table and the desktop
 EXPERT_SPARE_GIB = 0.45  # GPU mode: 6 spare cold entries per layer
@@ -136,6 +138,9 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
                 raise ValueError(f"MTP depth must be 1..{mtp.get('depth_max')} for this profile")
             f += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(cfg.mtp_depth)]
             if mtp.get("draft_vocab") and cfg.backend != "cpu": p.env["LLAMA_MTP_DRAFT_VOCAB"] = str(mtp["draft_vocab"])
+    if cfg.spec_ngram != "off":
+        if cfg.spec_ngram not in SPEC_NGRAM: raise ValueError(f"spec n-gram must be one of off, {', '.join(SPEC_NGRAM)}")
+        f += ["--spec-type", cfg.spec_ngram]   # upstream tries n-gram drafters first and falls back to MTP when none matches
     if cfg.reasoning_effort:
         allowed = profile.get("thinking", {}).get("reasoning_effort")
         if allowed is None: p.warnings.append("profile has no reasoning_effort control; ignored")
