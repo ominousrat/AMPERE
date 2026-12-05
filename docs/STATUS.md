@@ -126,3 +126,4 @@ The owner asked to "implement/fix all" items of the optimization review and for 
   - Learn the hot map per quant from the first session (now automatic through the state file).
   - Test the q4 file's quality on real tasks, beyond perplexity.
 - **Owner-reported (2026-12-05):** the q4 file (IQ4_XS, dense + lm_head → q4_K with an imatrix) gives **90–95 t/s** in real use through `ampere run`, versus 79–82 in the 12-prompt bench, which starts from a frozen map and uses temp 0.7. `[owner-reported, not re-measured]`
+- **Owner-reported (2026-12-05):** UD-IQ1_S gives **110–115 t/s** through `ampere run`. All of its trunk experts (6.89 GiB) fit the VRAM bank (9472 MiB planned), so there are no PCIe cold reads; only about 0.4 GiB of spares is pinned. Quality not measured yet (1-bit experts; compare with `./ampere.sh ppl`, IQ4_XS = 8.753). `[owner-reported, not re-measured]`
