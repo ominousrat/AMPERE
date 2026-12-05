@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""A/B decode benchmark that runs exactly what `ampere run` runs (flags and env from the planner), with repetitions.
+
+  python3 -m ampere.bench.ab [--model M] [--label L] [--reps 2] [--prompts chat|edit] [--n 256] [--ctx 32768]
+                             [--cache MiB] [--env K=V ...] [--extra "flags"] [--pp] [--no-mtp] [--spec-ngram ...]
+
+- The hot-expert map is loaded from a frozen snapshot (bench/snap-<model>-hot.bin, copied once from the user's state
+  file) and never dumped, so runs do not change each other's starting point or the user's state.
+- Every prompt runs --reps times with fixed seeds, so two configs that produce the same tokens are compared pairwise.
+- Records the VRAM and GTT peaks (sysfs, sampled every 0.2 s) for the reserve/GTT checks.
+- --pp adds a long-prompt prefill measurement (about 6k tokens of repo source).
+Results: one JSON line per run in bench/ab.jsonl.
+"""
+import argparse, hashlib, json, os, pathlib, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
+from ampere.hw.detect import detect
+from ampere.profiles.registry import read_gguf_kv, resolve
+from ampere.planner.plan import make_plan, UserConfig, state_file
+from ampere.bench.mtp import PROMPTS as CHAT, _edit_prompts
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]; PORT = 18084
+DEFAULT_MODEL = "/home/rat/models/Qwen4-35B-A3B-UD-Q4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+
+def req(path, body=None, timeout=900):
+    r = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", json.dumps(body).encode() if body else None, {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(r, timeout=timeout))
+
+class Peaks(threading.Thread):
+    def __init__(self, card):
+        super().__init__(daemon=True); self.card, self.vram, self.gtt, self.stop = card, 0, 0, False
+    def run(self):
+        d = self.card + "/device/"
+        while not self.stop:
+            try:
+                self.vram = max(self.vram, int(open(d + "mem_info_vram_used").read())); self.gtt = max(self.gtt, int(open(d + "mem_info_gtt_used").read()))
+            except OSError: pass
+            time.sleep(0.2)
+
+def pp_prompt():
+    src = "".join(p.read_text() for p in sorted((ROOT/"ampere").rglob("*.py")))
+    src += (ROOT/"docs/ARCHITECTURE.md").read_text()
+    return f"```\n{src[:24000]}\n```\nSummarize the code above in one sentence."
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--model", default=os.environ.get("AMPERE_BENCH_MODEL", DEFAULT_MODEL)); a.add_argument("--label", default="")
+    a.add_argument("--reps", type=int, default=2); a.add_argument("--prompts", default="chat", choices=["chat", "edit"]); a.add_argument("--n", type=int, default=256)
+    a.add_argument("--ctx", type=int, default=32768); a.add_argument("--cache", type=int); a.add_argument("--env", nargs="*", default=[])
+    a.add_argument("--extra", default=""); a.add_argument("--pp", action="store_true"); a.add_argument("--no-mtp", action="store_true")
+    a.add_argument("--spec-ngram", default=None, help="default: the profile's"); a.add_argument("--mtp-depth", type=int, default=2); a.add_argument("--temp", type=float, default=0.7); a.add_argument("--ubatch", type=int, default=0)
+    a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
+    o = a.parse_args()
+
+    for _ in range(60):   # the previous run's server may still be exiting
+        if subprocess.run(["pgrep", "-x", "llama-server"], capture_output=True).returncode != 0: break
+        time.sleep(1)
+    else: sys.exit("a llama-server is already running")
+    prof = resolve(read_gguf_kv(o.model)); hw = detect()
+    o.spec_ngram = o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")
+    plan = make_plan(prof, hw, UserConfig(ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
+    flags = list(plan.flags); env = dict(os.environ, **plan.env)
+    if o.cache is not None: flags[flags.index("--moe-cache-mib") + 1] = str(o.cache)
+    # frozen starting map, no dump
+    env.pop("LLAMA_MOE_CACHE_DUMP", None)
+    if "LLAMA_MOE_CACHE_GPU" in env:
+        snap = ROOT/"bench"/("snap-" + os.path.basename(state_file("/", prof, o.model)))
+        user = state_file(UserConfig().state_dir, prof, o.model)
+        if not snap.exists() and os.path.exists(user): shutil.copy(user, snap)
+        if snap.exists(): env["LLAMA_MOE_CACHE_LOAD"] = str(snap)
+    env.setdefault("LLAMA_MOE_CACHE_PROF", "1")   # prints the GPU-mode hit rate / promotions every 256 steps
+    for kv in o.env:
+        k, _, v = kv.partition("="); env[k] = v
+    cmd = [str(ROOT/"build/vulkan/bin/llama-server")] + flags + ["-dev", "Vulkan0", "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
+    log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
+    s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    rec = {"label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
+           "env": o.env, "extra": o.extra, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
+    try:
+        t0 = time.time()
+        while True:
+            if s.poll() is not None: rec["error"] = f"exit {s.returncode}"; break
+            try: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2); break
+            except Exception:
+                if time.time() - t0 > 900: rec["error"] = "load timeout"; break
+                time.sleep(2)
+        if "error" not in rec:
+            rec["load_s"] = round(time.time() - t0, 1)
+            prompts = CHAT if o.prompts == "chat" else _edit_prompts()
+            req("/completion", {"prompt": "warmup", "n_predict": 32, "cache_prompt": False})
+            per, dn, da, h = [], 0, 0, hashlib.md5()
+            if not o.no_decode:
+                for r in range(o.reps):
+                    for i, p in enumerate(prompts):
+                        res = req("/completion", {"prompt": p, "n_predict": o.n, "temperature": o.temp, "cache_prompt": False, "seed": 1000*r + i})
+                        t = res["timings"]; h.update(res["content"].encode())
+                        per.append(round(t["predicted_per_second"], 2)); dn += t.get("draft_n", 0); da += t.get("draft_n_accepted", 0)
+                last = per[-len(prompts):]   # the last repetition: the cache has adapted to the bank size and the prompts
+                rec.update(tg_ts=round(statistics.mean(per), 2), tg_last=round(statistics.mean(last), 2), tg_sd=round(statistics.stdev(per), 2) if len(per) > 1 else 0, per_prompt=per,
+                           accept=round(da/dn, 3) if dn else None, md5=h.hexdigest()[:12])
+            if o.pp:
+                pps = []
+                for r in range(2):
+                    t = req("/completion", {"prompt": pp_prompt(), "n_predict": 1, "cache_prompt": False})["timings"]
+                    pps.append((t["prompt_n"], round(t["prompt_per_second"], 1)))
+                rec["pp"] = pps
+    finally:
+        os.killpg(s.pid, signal.SIGTERM)
+        try: s.wait(60)
+        except subprocess.TimeoutExpired: os.killpg(s.pid, signal.SIGKILL)
+        peaks.stop = True; time.sleep(0.3)
+    rec.update(vram_peak_gib=round(peaks.vram/2**30, 2), gtt_peak_gib=round(peaks.gtt/2**30, 2), vram_total_gib=round(hw.vram_total_gib, 2))
+    for line in open(ROOT/"bench"/"ab-server.log", errors="replace"):
+        if "GPU mode:" in line and "hit rate" in line: rec["cache_stats"] = line.split("GPU mode:", 1)[1].strip()
+    print(json.dumps(rec), flush=True)
+    open(ROOT/"bench"/"ab.jsonl", "a").write(json.dumps(rec) + "\n")
+    return 0 if "error" not in rec else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

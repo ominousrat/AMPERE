@@ -29,6 +29,12 @@ Other pieces:
 - `LLAMA_MTP_DRAFT_VOCAB=N` (qwen4exp MTP graph): the draft head scores only the first N tokens. The verify step is unchanged, so the output is unchanged.
 - `LLAMA_TIMELINE=1`: prints per-ubatch phase timings to stderr.
 
-Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 2, 0 = static), `LLAMA_MOE_CACHE_HALF_LIFE` (steps; default 128), `LLAMA_MOE_CACHE_SPARE` (free cold entries per layer; default 6), `LLAMA_VK_HOSTW_UNCACHED` (no measurable effect).
+Later additions (2026-12-05, round 4):
+
+- **Expert IDs read in one go.** The 40 `moe_ids-<il>` outputs are copied into one pinned buffer, queued behind the graph before its synchronize (`before_sync`). Before, `after_compute` did 40 blocking reads, each its own submit and wait. `after_compute` went from 2.2 to 1.1 ms per step and decode rose 63.8 → 65.7 t/s, with identical output. `LLAMA_MOE_CACHE_IDS_SYNC=1` restores the old path for A/B runs.
+- **Maps that don't fit are repaired at load.** Invalid or duplicate slots in a loaded map are dropped, and empty slots are filled. A map from another quant, such as the Q4_K_M seed used for an IQ4_XS model, left about 2,600 slots empty, which pinned 12.8 GiB of GTT, close to the device-lost limit. Now it's 8.7 GiB.
+- `LLAMA_MOE_CACHE_PROF=1` also prints the `after_compute` time and its writeback-sync part.
+
+Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 2, 0 = static), `LLAMA_MOE_CACHE_HALF_LIFE` (steps; default 128), `LLAMA_MOE_CACHE_SPARE` (free cold entries per layer; default 6, the planner passes the profile's 16), `LLAMA_VK_HOSTW_UNCACHED` (no measurable effect).
 
 **Memory rule:** pinned memory is about (all routed experts − bank) + spares. It must stay well below `mem_info_gtt_total` (15.2 GiB here). Going over it gives "Not enough memory for command submission" and a device-lost error. The desktop survived this every time, but it kills the server.

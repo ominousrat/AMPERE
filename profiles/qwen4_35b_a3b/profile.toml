@@ -33,6 +33,10 @@ depth_max = 8              # allowed by --mtp-depth; measured: 2 fastest (61.0),
 draft_vocab = 65536         # LLAMA_MTP_DRAFT_VOCAB (patch 0002): draft head over the first 64k tokens; output unchanged, +3-6% t/s
 requires_patch = []         # #30860 does not reproduce on pin 4066b9d (Vulkan+HIP, single slot); parallel>1 / depth>=2 on CUDA bugs (#30368, #33673) remain open
 
+[spec]
+ngram_default = "ngram-simple" # n-gram self-speculation before MTP. Chat: 68.0 vs 68.2 t/s off (neutral, output identical);
+                               # code edits: 96.9 vs 84.2. ngram-mod: -2% on chat.
+
 [looping]
 supported = false
 
@@ -41,7 +45,20 @@ reasoning_effort = ["xhigh", "high", "low", "off"]
 preserve_thinking = true
 
 [memory]
-hot_dense_gib = 3.3          # measured from GGUF: everything except routed experts and the n-gram table
+# fallbacks for when the GGUF can't be read; the planner reads the real sizes from the file (UD-Q4_K_M values here)
+hot_dense_gib = 2.42         # VRAM weights with -cmoe: all but the routed experts, the n-gram table and token_embd
 routed_experts_gib = 18.77   # trunk routed experts (blk.0-39); GPU mode pins (this - cache) in RAM
-mtp_ctx_gib = 0.4            # MTP draft context buffers (measured: +0.38 GiB VRAM)
+# measured 2026-12-05 from llama-server -v at ctx 32768 (IQ4_XS, MTP d2, -np 1):
+kv_elems_per_token = 12800   # main KV 340 MiB + indexer 85 MiB, q8_0: 10 attention layers x (1024 + 256) elements
+overhead_gib = 0.30          # compute 148-276 MiB + recurrent state 68 + rotation 5 + slack; 0.45 left 0.3-0.45 GiB unused (measured peaks)
+mtp_ctx_gib = 0.33           # MTP draft context: compute 261 MiB + h_nextn 64 MiB
+mtp_kv_elems_per_token = 1280 # its KV: 64 + 16 MiB at 32k, f16
 kv_default = "q8_0"
+
+[prefill]
+ubatch_default = 1024        # -ub: prompt processing 568 / 723 / 928 t/s at 512 / 1024 / 2048 (7.3k-token prompt, IQ4_XS, GPU mode);
+                             # each ubatch reads the cold experts over PCIe once, so bigger ubatches pay that less often
+ubatch_extra_gib = { "512" = 0.0, "1024" = 0.26, "2048" = 0.80 }   # extra VRAM peak vs 512 (measured), taken from the expert bank
+
+[moe_cache]
+spare = 16                   # LLAMA_MOE_CACHE_SPARE: free pinned entries per layer; 16 vs 6: +2.5% t/s (fewer VRAM->host writebacks), +0.6 GiB GTT

@@ -7,10 +7,14 @@
 #   ./ampere.sh sync                           only the llama.cpp <-> patches/ sync (no build)
 #   ./ampere.sh save                           store edits made in third_party/llama.cpp into patches/
 #   ./ampere.sh test                           unit tests
-#   ./ampere.sh bench [cache_mib] [depths]     6-prompt decode benchmark (default 9000 "0,2")
+#   ./ampere.sh bench [options]                A/B decode benchmark with the planner's exact settings (python3 -m ampere.bench.ab -h)
+#   ./ampere.sh quantize <model.gguf> [--to q4_K|iq4_xs|iq4_nl|q4_0] [--groups dense,output,experts,mtp] [--imatrix F] [--dry-run]
+#                                              re-quantize chosen weight groups to 4 bit (lossy; new file in ~/models-ampere)
+#   ./ampere.sh imatrix <model.gguf> [text]    importance matrix for quantize, written to ~/models-ampere (GPU; default text: llama.cpp's docs)
+#   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --no-gpu-mode  --effort off|low|high|xhigh
+# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
 #                                    --backend vulkan|hip|cpu  --vram-reserve GiB  --port N
 # Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models.
 #
@@ -103,7 +107,7 @@ build() {
         cmake -S "$LLAMA" -B "build/$f" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF "${args[@]}" >/dev/null
     fi
     say "building $f (incremental)"
-    cmake --build "build/$f" -j"$(nproc)" --target llama-server llama-cli 2>&1 | grep -E "error|warning: unused|Built target llama-server" || true
+    cmake --build "build/$f" -j"$(nproc)" --target llama-server llama-cli llama-quantize llama-imatrix llama-perplexity 2>&1 | grep -E "error|warning: unused|Built target llama-server" || true
     [ -x "build/$f/bin/llama-server" ] || die "build failed, see: cmake --build build/$f"
 }
 
@@ -139,9 +143,30 @@ case $cmd in
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;
     test)  python3 -m unittest discover -s tests -t . ;;
     bench) build vulkan
-           LLAMA_MOE_CACHE_GPU=1 LLAMA_MTP_DRAFT_VOCAB=65536 LLAMA_MOE_CACHE_LOAD="$PWD/profiles/qwen4_35b_a3b/hot_seed.bin" \
-               python3 -m ampere.bench.mtp vulkan "${1:-9000}" "${2:-0,2}" ;;
+           pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
+           exec python3 -m ampere.bench.ab "$@" ;;
+    quantize)
+        [ $# -ge 1 ] || die "usage: ./ampere.sh quantize <model.gguf> [options] (see --help of: python3 -m ampere quantize -h)"
+        build vulkan; exec python3 -m ampere quantize "$@" ;;
+    imatrix|ppl)
+        model=$(find_model "$@"); text=${2:-}
+        if [ -z "$text" ]; then   # calibration (imatrix) and evaluation (ppl) use different texts
+            text=$(mktemp --suffix=.txt)
+            if [ "$cmd" = imatrix ]; then cat "$LLAMA"/docs/*.md "$LLAMA"/docs/*/*.md "$LLAMA"/tools/*/README.md > "$text"
+            else cat docs/*.md docs/research/*.md README.md > "$text"; fi
+        fi
+        outdir=${AMPERE_QUANT_DIR:-$HOME/models-ampere}; mkdir -p "$outdir"   # never write next to the original model
+        imat="$outdir/$(basename "${model%.gguf}" | sed -E 's/-[0-9]{5}-of-[0-9]{5}$//').imatrix.gguf"
+        build vulkan
+        pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
+        # the planner's GPU settings (expert cache, VRAM reserve), without MTP, at a 512-token context
+        mapfile -t gpu < <(python3 -c "
+import sys; from ampere.hw.detect import detect; from ampere.profiles.registry import read_gguf_kv, resolve; from ampere.planner.plan import make_plan, UserConfig
+p = make_plan(resolve(read_gguf_kv(sys.argv[1])), detect(), UserConfig(ctx=512, mtp=False, spec_ngram='off'), sys.argv[1])
+i = p.flags.index('-ngl'); print('\n'.join(p.flags[i:i+5] if '--moe-cache-mib' in p.flags else p.flags[i:i+3]))" "$model")
+        env HIP_VISIBLE_DEVICES=0 "build/vulkan/bin/llama-$([ "$cmd" = ppl ] && echo perplexity || echo imatrix)" -m "$model" -f "$text" -c 512 -b 512 \
+            -fa on -dev Vulkan0 "${gpu[@]}" $([ "$cmd" = imatrix ] && echo "-o $imat --output-frequency 1000") ;;
     clean) rm -rf build; say "removed build/" ;;
-    -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' ;;
-    *) die "unknown command '$cmd' (run|plan|build|sync|save|test|bench|clean|help)" ;;
+    -h|--help|help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$cmd' (run|plan|build|sync|save|test|bench|quantize|imatrix|ppl|clean|help)" ;;
 esac

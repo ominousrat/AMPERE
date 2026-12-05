@@ -12,6 +12,7 @@ class UserConfig:
     kv_type: str = "q8_0"
     mtp: bool = True
     mtp_depth: int = 2
+    ubatch: int = 0                  # -ub; 0 = the profile's default. Bigger = faster prompt processing, more VRAM for compute
     spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP each step
     backend: str = "vulkan"          # vulkan | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
     threads: int = 6
@@ -27,14 +28,22 @@ class EnginePlan:
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
 
 def kv_gib(profile, ctx, kv_type):
-    """KV for the profile's attention layers only (DeltaNet layers have fixed state, ~small). ESTIMATE:
-    10 layers x 2 (K,V) x 2 kv_heads x 256 dim; compression ratio 4 is not credited, so this is conservative."""
-    return 10 * 2 * 2 * 256 * ctx * KV_BYTES[kv_type] / 2**30 + 0.15
+    """KV of the main context. The profile gives the cached elements per token over all attention layers (qwen4exp, measured
+    2026-12-05: 10 layers x (1024 compressed K/V + 256 indexer) = 12800; llama-server logged 340 + 85 MiB at 32k, q8_0).
+    Without that, the old conservative estimate (10 layers x 2 x 2 heads x 256, no compression credit)."""
+    per_tok = profile.get("memory", {}).get("kv_elems_per_token", 10 * 2 * 2 * 256)
+    return per_tok * ctx * KV_BYTES[kv_type] / 2**30
+
+def mtp_gib(profile, ctx):
+    """MTP draft context: compute + hidden-state buffers, plus its own KV (f16) for the MTP layer."""
+    mem = profile.get("memory", {})
+    return mem.get("mtp_ctx_gib", 0.0) + mem.get("mtp_kv_elems_per_token", 0) * ctx * 2 / 2**30
 
 SPEC_NGRAM = ("ngram-mod", "ngram-simple", "ngram-map-k")
 GTT_MARGIN_GIB = 2.5     # GTT also holds the desktop, staging buffers and evicted VRAM; 15.2 - 11.2 GiB ran stable, 15.2 - 0.0x crashed
 RAM_MARGIN_GIB = 6.0     # pinned experts are locked RAM; keep this much for the OS, page cache of the n-gram table and the desktop
-EXPERT_SPARE_GIB = 0.45  # GPU mode: 6 spare cold entries per layer
+PINNED_PROVEN_GIB = 11.2 # largest pinned set measured stable (UD-Q4_K_M, 2026-12-05); spares above the default stay below it
+SPARE_DEFAULT = 6        # GPU mode: free pinned cold entries per layer (engine default; the profile can raise it)
 
 def model_shards(model_path):
     """All split files of a model, given any of them (or the single file)."""
@@ -43,11 +52,12 @@ def model_shards(model_path):
     shards = sorted(glob.glob(glob.escape(m.group(1)) + "-?????-of-" + m.group(2) + ".gguf"))
     return shards or [model_path]
 
-def routed_experts_gib_from_gguf(model_path):
-    """Bytes of the trunk routed experts (blk.i.ffn_*_exps for i < block_count - nextn layers), read from the GGUF headers.
-    None if the files can't be read. Sizes come from the tensor offsets, so no quant-type table is needed."""
+def gguf_sizes(model_path, ngram_tensor="per_layer_token_embd.weight"):
+    """Byte sizes from the GGUF headers (tensor offsets, so no quant-type table is needed), None if the files can't be read:
+    trunk_experts (blk.i.ffn_*_exps, i < block_count - nextn layers), all_experts, ngram (the n-gram table, streamed from disk),
+    token_embd (host-resident), total, n_trunk (layers), n_expert."""
     T = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
-    total, n_block, n_nextn, exps = 0, None, 0, []
+    n_block, n_nextn, n_expert, sizes = None, 0, 0, []
     try:
         for path in model_shards(model_path):
             with open(path, "rb") as f:
@@ -64,6 +74,7 @@ def routed_experts_gib_from_gguf(model_path):
                     if k == "general.alignment": align = v
                     elif k.endswith(".block_count"): n_block = v
                     elif k.endswith(".nextn_predict_layers"): n_nextn = v
+                    elif k.endswith(".expert_count"): n_expert = v
                 tensors = []
                 for _ in range(nt):
                     name = rs(); nd = rd("I"); [rd("Q") for _ in range(nd)]; rd("I"); tensors.append((rd("Q"), name))
@@ -71,21 +82,39 @@ def routed_experts_gib_from_gguf(model_path):
                 end = os.path.getsize(path) - data
                 tensors.sort()
                 for i, (off, name) in enumerate(tensors):
-                    exps.append((name, (tensors[i + 1][0] if i + 1 < len(tensors) else end) - off))
+                    sizes.append((name, (tensors[i + 1][0] if i + 1 < len(tensors) else end) - off))
     except (OSError, struct.error, UnicodeDecodeError):
         return None
     if n_block is None: return None
-    n_trunk = n_block - n_nextn
-    for name, size in exps:
+    r = dict(trunk_experts=0, all_experts=0, ngram=0, token_embd=0, total=0, n_trunk=n_block - n_nextn, n_expert=n_expert)
+    for name, size in sizes:
+        r["total"] += size
         m = re.match(r"blk\.(\d+)\.ffn_\w+_exps\.weight$", name)
-        if m and int(m.group(1)) < n_trunk: total += size
-    return total / 2**30 if total else None
+        if m:
+            r["all_experts"] += size
+            if int(m.group(1)) < r["n_trunk"]: r["trunk_experts"] += size
+        elif name == ngram_tensor: r["ngram"] += size
+        elif name == "token_embd.weight": r["token_embd"] += size
+    return r
 
-def gpu_mode_pinned_gib(profile, cache_mib, experts_gib=None):
-    """Pinned host memory of GPU mode: the routed experts of the trunk that are not in the VRAM bank, plus spares.
+def routed_experts_gib_from_gguf(model_path):
+    """Trunk routed experts in GiB (see gguf_sizes), None if unknown."""
+    g = gguf_sizes(model_path)
+    return g["trunk_experts"] / 2**30 if g and g["trunk_experts"] else None
+
+def dense_vram_gib(profile, sizes):
+    """Weights that stay in VRAM with -cmoe: everything but the routed experts (all layers, MTP included), the n-gram table and
+    token_embd (host). Matches the 'Vulkan0 model buffer size' log line (IQ4_XS: 2052 vs 2054 MiB). Else the profile's value."""
+    if sizes: return (sizes["total"] - sizes["all_experts"] - sizes["ngram"] - sizes["token_embd"]) / 2**30
+    return profile.get("memory", {}).get("hot_dense_gib", 0.0)
+
+def gpu_mode_pinned_gib(profile, cache_mib, experts_gib=None, spare=SPARE_DEFAULT, sizes=None):
+    """Pinned host memory of GPU mode: the routed experts of the trunk that are not in the VRAM bank, plus `spare` free entries per layer.
     experts_gib: measured from the model file; else the profile's value (its reference quant)."""
     if experts_gib is None: experts_gib = profile.get("memory", {}).get("routed_experts_gib", 0.0)
-    return max(0.0, experts_gib - cache_mib / 1024) + EXPERT_SPARE_GIB
+    n_layers = sizes["n_trunk"] if sizes else profile.get("layers", {}).get("count", 40)
+    n_expert = (sizes or {}).get("n_expert") or profile.get("moe", {}).get("experts", 256)
+    return max(0.0, experts_gib - cache_mib / 1024) + spare * n_layers * experts_gib / (n_layers * n_expert)
 
 def state_file(state_dir, profile, model_path):
     """The learned hot set of one model file (quants differ in which experts fit the bank)."""
@@ -94,15 +123,20 @@ def state_file(state_dir, profile, model_path):
 
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
+    sizes = gguf_sizes(model_path, profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
     if cfg.backend != "cpu":
-        dense = mem.get("hot_dense_gib", 0.0); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
-        compute = 0.7 + (mem.get("mtp_ctx_gib", 0.0) if cfg.mtp else 0.0)
-        budget = hw.vram_total_gib - cfg.vram_reserve_gib - dense - kv - compute
+        # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
+        dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
+        ub = cfg.ubatch or profile.get("prefill", {}).get("ubatch_default", 512)
+        ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
+        other = mem.get("overhead_gib", 0.7) + ub_extra + (mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0)
+        budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
         p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
         if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
-        if hw.vram_used_gib > 1.5: p.warnings.append(f"GPU already has {hw.vram_used_gib:.1f} GiB in use by other processes; cache sized from total, not free")
+        if hw.vram_used_gib > 3.0: p.warnings.append(f"other processes use {hw.vram_used_gib:.1f} GiB of VRAM: the expert cache is smaller (start AMPERE before heavy GPU apps)")
     # -np 1: one local user; the recurrent state of 4 slots costs ~200 MiB of VRAM that the expert cache can use
-    f = ["-m", model_path, "-np", "1", "-t", str(cfg.threads), "-c", str(cfg.ctx), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
+    ub = cfg.ubatch or profile.get("prefill", {}).get("ubatch_default", 512)
+    f = ["-m", model_path, "-np", "1", "-t", str(cfg.threads), "-c", str(cfg.ctx), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
     f += ["--lazy-mode", "on" if cfg.ngram_mode == "ssd" else "off"]
     if cfg.ngram_mode == "ram":
         ngram_gib = 10.8
@@ -114,7 +148,11 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
     if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib"):
-        pinned = gpu_mode_pinned_gib(profile, p.cache_mib, routed_experts_gib_from_gguf(model_path))
+        spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
+        exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
+        pinned = gpu_mode_pinned_gib(profile, p.cache_mib, exp_gib, spare, sizes)
+        if spare > SPARE_DEFAULT and pinned > PINNED_PROVEN_GIB:   # extra spares only inside the GTT use measured stable
+            spare = SPARE_DEFAULT; pinned = gpu_mode_pinned_gib(profile, p.cache_mib, exp_gib, spare, sizes)
         why = None
         if hw.gtt_total_gib and pinned > hw.gtt_total_gib - GTT_MARGIN_GIB:
             why = f"{pinned:.1f} GiB of pinned experts exceed GTT {hw.gtt_total_gib:.1f} GiB - {GTT_MARGIN_GIB} margin (device-lost risk)"
@@ -125,7 +163,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         else:
             state = state_file(cfg.state_dir, profile, model_path)
             seed = os.path.join(PROFILES_DIR, profile["identity"]["id"], "hot_seed.bin")
-            p.env.update(LLAMA_MOE_CACHE_GPU="1", LLAMA_MOE_CACHE_DUMP=state)
+            p.env.update(LLAMA_MOE_CACHE_GPU="1", LLAMA_MOE_CACHE_DUMP=state, LLAMA_MOE_CACHE_SPARE=str(spare))
             load = state if os.path.exists(state) else seed if os.path.exists(seed) else None
             if load: p.env["LLAMA_MOE_CACHE_LOAD"] = load
             p.pinned_gib = pinned

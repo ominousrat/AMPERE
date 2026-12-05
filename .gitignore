@@ -10,6 +10,8 @@ __pycache__/
 
 # raw server logs (results are kept in bench/*.jsonl and docs/research/)
 bench/*.log
+# frozen hot-expert maps the A/B bench starts from (copied from ~/.cache/ampere)
+bench/snap-*.bin
 *.tmp
 
 # model files never go in the repo

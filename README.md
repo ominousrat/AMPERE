@@ -13,6 +13,10 @@ The main idea is a **GPU-resident expert cache**:
 | Decode, no MTP | 40.4 t/s | 51.2 t/s |
 | Prefill, 3k-token prompt | 648 t/s | 977 t/s |
 
+**UD-IQ4_XS** (same card, `ampere run` settings, 12 chat prompts × 256 tokens): 68.6 t/s decode, about 730 t/s prompt processing
+(7.3k tokens). Re-quantized with `./ampere.sh quantize` (dense weights and lm_head to q4_K, with an importance matrix): **79–82 t/s**
+at +1.5% perplexity.
+
 Greedy output is byte-identical to upstream's expert cache. Full measurements are in [docs/research/bench-phase2-baseline.md](docs/research/bench-phase2-baseline.md).
 
 ## Setup
@@ -23,7 +27,7 @@ Everything goes through one script, `ampere.sh`:
 ./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models)
 ./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080
 ./ampere.sh plan                 # show settings and command only
-./ampere.sh help                 # all commands: run plan build sync save test bench clean
+./ampere.sh help                 # all commands: run plan build sync save test bench quantize imatrix ppl clean
 ```
 
 llama.cpp edits are saved into `patches/` automatically before each build (or with `./ampere.sh save`). After a `git pull` that changed the patch, the next run re-applies it.
@@ -33,13 +37,27 @@ Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 
 `ampere run` options:
 - `--ctx N` sets the context length.
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
-- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` turns on n-gram self-speculation (default `off`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document. In a code-edit benchmark on IQ4_XS, `ngram-simple` gave 96.9 t/s and `ngram-mod` gave 92.5, against 84.2 with MTP alone. Not yet measured on ordinary chat.
+- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.
+- `--ubatch N` sets the prompt-processing batch (default 1024). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
 - `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
 - `--no-gpu-mode` switches to upstream's dynamic cache.
 - `--effort off|low|high|xhigh` sets the thinking effort.
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5).
 
 Use `plan` instead of `run` to print the command without starting it.
+
+## Re-quantizing to 4 bit
+
+```bash
+./ampere.sh imatrix ~/models/model-00001-of-00002.gguf          # importance matrix (about 25 min on the GPU), into ~/models-ampere
+./ampere.sh quantize ~/models/model-00001-of-00002.gguf --dry-run   # what would change, sizes
+./ampere.sh quantize ~/models/model-00001-of-00002.gguf         # default: dense weights + lm_head -> q4_K, uses the imatrix
+./ampere.sh ppl ~/models-ampere/<new>-00001-of-00002.gguf        # compare with: ./ampere.sh ppl <original>
+```
+
+- `--to q4_K|iq4_xs|iq4_nl|q4_0` picks the type, and `--groups dense,output,experts,mtp` picks which weights change.
+- Only tensors heavier than the target are converted. Everything else, including the n-gram table, embeddings, norms and routers, is copied byte for byte. The original model is never modified; the output goes to `~/models-ampere`.
+- This is lossy. On UD-IQ4_XS, dense+output to q4_K changed perplexity by +1.5% with the imatrix and by +7.3% without one (dense alone: +0.3% / +6.0%). Always use the imatrix.
 
 ## Layout
 

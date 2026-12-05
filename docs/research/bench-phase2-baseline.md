@@ -152,3 +152,48 @@ Measured negatives, so they are not tried again:
 
 **Conclusion:** at 60–61 t/s mean (about 70 warm) the remaining lossless headroom on this card is small. Larger steps need fewer bytes per token: re-quantized dense weights, a smaller expert quant, or more VRAM for the bank (for example by moving the monitors to the iGPU).
 
+
+## Round 4: planner-exact A/B bench, IQ4_XS `[measured 2026-12-05; Vulkan, GPU mode, MTP d2, ctx 32768, -np 1]`
+Harness: `python3 -m ampere.bench.ab` (`./ampere.sh bench`), raw data in `bench/ab.jsonl`. It runs the planner's flags and env
+exactly, starts every run from a frozen copy of the hot map (`bench/snap-*.bin`, never dumped), runs 6 chat prompts × 256 tokens
+× 2 repetitions with fixed seeds, and records an md5 of all outputs plus the VRAM and GTT peaks. Run-to-run noise is about ±1 t/s;
+`tg_last` (second repetition) is the steady state.
+
+Result of the kept changes: **64.1 → 68.6 t/s mean (66.2 → 70.7 in the second repetition)**, prefill 555 → about 730 t/s, same output.
+UD-Q4_K_M under the new planner: 55.0 t/s (1 repetition, cache 8448, GTT 11.5 GiB). Spares stay at 6 there, because 16 would pin
+11.7 GiB, beyond the 11.2 measured stable.
+
+Starting point (UD-IQ4_XS, cache 8704): **64.1 t/s**, hit rate 88%, **10 promotions per step**, prefill 555 t/s at 7.3k tokens.
+
+| Change | Result | Kept |
+|---|---|---|
+| Expert IDs: one pinned copy queued behind the graph instead of 40 blocking reads | after_compute 2225 → 1108 µs; 63.8 → 65.7 t/s; md5 identical | yes |
+| `LLAMA_MOE_CACHE_SPARE` 6 / 16 / 32 | 66.1 / **67.8** / 67.5 t/s; GTT 8.65 / 9.3 / 10.3 GiB | 16 |
+| `LLAMA_MOE_CACHE_PROMOTE` 3 / 4 (default 2) | 66.9 / 65.3 | no |
+| Planner VRAM model from the GGUF (dense 2.05 GiB for IQ4_XS, not 3.3; KV 13 KiB/token; desktop use subtracted) | cache 8704 → 8960; peak 13.15 GiB (2.77 free); hit 90.4%; steady state +0.9% | yes |
+| Overhead allowance 0.45 → 0.30 GiB (peaks were 0.3–0.45 GiB below the prediction) | cache 9216; VRAM peak 13.29 of 15.92 (2.63 free); **68.6 t/s mean, 70.7 steady**, md5 identical | yes |
+| `-ub` 512 / 1024 / 2048 | prefill 568 / **723** / 928 t/s; VRAM peak +0 / +0.26 / +0.8 GiB; decode unchanged at 1024 | 1024 |
+| n-gram self-speculation on chat: off / ngram-simple / ngram-mod | 68.2 / 68.0 / 67.0 (output identical) | ngram-simple (+15% on code edits) |
+| Background promotions (own transfer-queue batches the graphs don't wait for; staged writeback → upload → publish) | after_compute 970 → 380 µs, but decode 66.3 → 66.6 (noise); hit rate −1 point | no (reverted) |
+
+**PCIe microbenchmark** (`pinned host → VRAM`, 1 GiB): shader copy 25.5 GB/s, `mul_mat_vec` Q4_K reading host weights 26.8,
+DMA (transfer queue) 28.4 host→VRAM and 28.6 VRAM→host, DMA in 0.5 MiB pieces 19.2; VRAM `mul_mat_vec` 292 GB/s. The link is
+PCIe 5.0 x16 and the IOMMU is in passthrough mode, so about 28 GB/s is this platform's limit for GPU reads of system RAM. No
+kernel or copy engine gets cold experts in faster, and background promotions only move the same bytes over the same link.
+
+**Re-quantized dense weights** (`./ampere.sh quantize`, perplexity on AMPERE's docs with 512-token chunks; imatrix from llama.cpp's docs):
+
+| UD-IQ4_XS variant | PPL | Δ | decode t/s (mean / steady) |
+|---|---|---|---|
+| original | 8.753 | – | 68.6 / 70.6 |
+| dense → q4_K, imatrix | 8.783 | +0.3% | (same types as below: 77.8 / 78.4) |
+| dense + output → q4_K, imatrix | 8.884 | +1.5% | 79.1 / 81.7 (cache 9728); 73.5 / 79.0 with the map repair (cache 9472) |
+| dense → q4_K, no imatrix | 9.276 | +6.0% | 77.8 / 78.4 |
+| dense + output → q4_K, no imatrix | 9.388 | +7.3% | 78.7 / 77.3 |
+
+The speedup has two parts: fewer dense bytes per token, and 0.4–0.5 GiB more VRAM for the expert bank (hit rate 89 → 92–93%).
+MTP acceptance drops a little (0.579 → 0.55–0.56). The first perplexity runs (6.33 / 6.95) used a different text and are not comparable.
+
+**Bug found:** a model without its own hot map loaded the profile's Q4_K_M seed. That seed's slots don't fit the IQ4_XS banks,
+which left about 2,600 slots empty and pinned 12.8 GiB of GTT (device-lost happens near 14). The engine now repairs such maps
+(GTT 8.65 GiB).

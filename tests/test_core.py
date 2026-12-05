@@ -62,3 +62,48 @@ class TestModelFiles(unittest.TestCase):
         self.assertEqual(a, "/s/qwen4_35b_a3b-Qwen4-35B-A3B-UD-IQ4_XS-hot.bin")
         self.assertNotEqual(a, b)
         self.assertEqual(model_shards("/nonexistent/x.gguf"), ["/nonexistent/x.gguf"])
+
+
+IQ4 = "/home/rat/models/Qwen4-35B-A3B-UD-Q4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+
+class TestPlannerV2(unittest.TestCase):
+    def test_kv_uses_measured_layout(self):
+        from ampere.planner.plan import kv_gib
+        p = load_profiles()["qwen4_35b_a3b"]
+        self.assertAlmostEqual(kv_gib(p, 32768, "q8_0") * 1024, 425.0, delta=1.0)   # 340 + 85 MiB logged by llama-server
+    def test_desktop_usage_and_ubatch_shrink_the_bank(self):
+        p = load_profiles()["qwen4_35b_a3b"]
+        idle = Hardware("t", 16.0, 0.5, 31.9, 20.0, 8, False, 8192, "", [], gtt_total_gib=15.2)
+        busy = Hardware("t", 16.0, 1.5, 31.9, 20.0, 8, False, 8192, "", [], gtt_total_gib=15.2)
+        a = make_plan(p, idle, UserConfig(ubatch=512), "m").cache_mib
+        self.assertEqual(a - make_plan(p, busy, UserConfig(ubatch=512), "m").cache_mib, 1024)
+        self.assertLess(make_plan(p, idle, UserConfig(ubatch=2048), "m").cache_mib, a)
+        pl = make_plan(p, idle, UserConfig(), "m")
+        self.assertEqual(pl.flags[pl.flags.index("-ub") + 1], "1024")
+        self.assertEqual(pl.env.get("LLAMA_MOE_CACHE_SPARE"), "16")
+    @unittest.skipUnless(__import__("os").path.exists(IQ4), "IQ4_XS model not present")
+    def test_dense_from_gguf(self):
+        from ampere.planner.plan import gguf_sizes, dense_vram_gib
+        g = gguf_sizes(IQ4)
+        self.assertAlmostEqual(dense_vram_gib({}, g) * 1024, 2054, delta=8)      # 'Vulkan0 model buffer size = 2053.92 MiB'
+        self.assertAlmostEqual(g["trunk_experts"] / 2**30, 16.25, delta=0.01)
+
+class TestQuantize(unittest.TestCase):
+    def test_groups(self):
+        from ampere.quantize import group_of
+        self.assertEqual(group_of("blk.3.attn_qkv_gate.weight", 40), "dense")
+        self.assertEqual(group_of("blk.3.ffn_up_exps.weight", 40), "experts")
+        self.assertEqual(group_of("blk.40.ffn_up_exps.weight", 40), "mtp")
+        self.assertEqual(group_of("output.weight", 40), "output")
+        for keep in ("per_layer_token_embd.weight", "token_embd.weight", "blk.0.attn_norm.weight", "blk.0.ffn_gate_inp.weight", "blk.3.indexer.q_proj.weight"):
+            self.assertIsNone(group_of(keep, 40), keep)
+    @unittest.skipUnless(__import__("os").path.exists(IQ4), "IQ4_XS model not present")
+    def test_plan_only_downgrades(self):
+        from ampere.quantize import plan
+        from ampere.planner.plan import model_shards
+        rows, before, after = plan(model_shards(IQ4), "q4_k", ["dense", "output", "experts"])
+        self.assertLess(after, before)
+        for name, cur, new, _, g in rows:
+            if new != cur: self.assertIn(cur, ("q8_0", "q6_K", "q5_K", "bf16", "f16", "f32"), name)
+            if cur in ("iq4_xs", "q4_K", "iq4_nl"): self.assertEqual(new, cur, name)   # never re-quantized sideways
+            if "per_layer_token_embd" in name: self.assertEqual(new, cur)

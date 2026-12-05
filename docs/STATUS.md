@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
-**Last updated:** 2026-12-05
+**Last updated:** 2026-12-05 (round 4)
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
@@ -102,3 +102,26 @@ The owner said "then lets go". Each of the lossless ideas was implemented or tes
   - Expert bytes are now read from the GGUF headers (`routed_experts_gib_from_gguf`), so the pinned estimate is right for any quant: 8.2 GiB for IQ4_XS, 10.7 for Q4_K_M.
   - The learned hot set is stored per model file (`~/.cache/ampere/<profile>-<model>-hot.bin`). The old shared file was copied to the IQ4_XS name.
 
+
+## Round 4 (2026-12-05): review findings implemented; 4-bit re-quantization tool
+The owner asked to "implement/fix all" items of the optimization review and for a tool to quantize weights to 4 bit. Numbers are in the bench doc, "Round 4".
+- **Kept, lossless, IQ4_XS chat decode 64.1 → about 68 t/s (steady state 70), prefill 555 → 730 t/s:**
+  - expert IDs read in one pinned copy (+3%);
+  - 16 spare cold entries per layer (+2.5%);
+  - planner VRAM model read from the GGUF and measured logs (bank +256 MiB);
+  - `-ub 1024` default (prefill +30%);
+  - `ngram-simple` by default (neutral on chat, +15% on code edits);
+  - restored the Q4_K_M learned map under its per-model name.
+- **Bug fixed:** a hot map that doesn't fit the model's banks (the seed on an IQ4_XS file) pinned 12.8 GiB of GTT. The engine now repairs it at load (8.65 GiB).
+- **New harness:** `./ampere.sh bench` (= `python3 -m ampere.bench.ab`) runs the planner's exact settings with repetitions, output md5, and VRAM/GTT peaks.
+- **New tool:** `./ampere.sh quantize|imatrix|ppl`. Measured on IQ4_XS, dense + lm_head to q4_K with an imatrix gives **79–82 t/s at +1.5% perplexity**. Without an imatrix the cost is +7.3%.
+  - A ready file is in `~/models-ampere/Qwen4-35B-A3B-UD-IQ4_XS-AMPERE-q4_K-dense+output-0000{1,2}-of-00002.gguf`, with the imatrix next to it.
+  - It is **not** a default (lossy, owner's choice).
+- **Measured dead ends (not kept):**
+  - PCIe: about 28 GB/s is the platform limit for every read path (shader, matvec, DMA), on Gen5 x16 with the IOMMU in passthrough.
+  - Background promotion copies: CPU time −0.6 ms per step, decode unchanged; reverted.
+  - `LLAMA_MOE_CACHE_PROMOTE` 3/4: slower.
+- **Next ideas:**
+  - Cut promotion traffic, which is PCIe-bound: about 10 per step today.
+  - Learn the hot map per quant from the first session (now automatic through the state file).
+  - Test the q4 file's quality on real tasks, beyond perplexity.
