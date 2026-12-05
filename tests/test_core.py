@@ -51,3 +51,14 @@ class TestChat(unittest.TestCase):
         self.assertEqual(chat_kwargs(p, "high", True), {"reasoning_effort": "high", "enable_thinking": True, "preserve_thinking": True})
         self.assertEqual(chat_kwargs(load_profiles()["generic"], "high"), {})
         with self.assertRaises(ValueError): chat_kwargs(p, "medium")
+
+
+class TestModelFiles(unittest.TestCase):
+    def test_state_file_per_model_and_shards(self):
+        from ampere.planner.plan import state_file, model_shards
+        prof = {"identity": {"id": "qwen4_35b_a3b"}}
+        a = state_file("/s", prof, "/m/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        b = state_file("/s", prof, "/m/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+        self.assertEqual(a, "/s/qwen4_35b_a3b-Qwen4-35B-A3B-UD-IQ4_XS-hot.bin")
+        self.assertNotEqual(a, b)
+        self.assertEqual(model_shards("/nonexistent/x.gguf"), ["/nonexistent/x.gguf"])

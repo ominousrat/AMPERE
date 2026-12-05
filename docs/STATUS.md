@@ -95,3 +95,10 @@ The owner said "then lets go". Each of the lossless ideas was implemented or tes
   - freeing VRAM by moving the monitors to the iGPU (then raise `--moe-cache-mib`);
   - multi-week custom fusion kernels for an estimated ≤ 5% each.
 
+## UD-IQ4_XS (2026-12-05)
+- **Owner-reported:** Qwen4-35B-A3B-UD-IQ4_XS gives **80–85 t/s** through `ampere run`, versus about 70 with UD-Q4_K_M. `[owner-reported, not re-measured]`
+  - The trunk routed experts are 16.25 GiB (Q4_K_M: 18.77), so more of them fit in the VRAM bank.
+- **Planner changes:**
+  - Expert bytes are now read from the GGUF headers (`routed_experts_gib_from_gguf`), so the pinned estimate is right for any quant: 8.2 GiB for IQ4_XS, 10.7 for Q4_K_M.
+  - The learned hot set is stored per model file (`~/.cache/ampere/<profile>-<model>-hot.bin`). The old shared file was copied to the IQ4_XS name.
+
