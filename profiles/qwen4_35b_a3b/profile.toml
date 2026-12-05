@@ -1,0 +1,47 @@
+schema_version = 1
+[identity]
+id = "qwen4_35b_a3b"
+display = "Qwen4-35B-A3B"
+tier = "optimized"
+
+[match]
+architecture = "qwen4exp"
+min_experts = 256
+expert_used = 8
+
+[layers]
+count = 40
+total_blocks = 41
+recurrent_key = "qwen4exp.attention.recurrent_layers"
+mtp_blocks = [40]
+
+[moe]
+experts = 256
+used = 8
+shared = 1
+
+[ngram]
+tensor = "per_layer_token_embd.weight"
+rows_per_token = 16
+modes = ["ram", "ssd"]
+default_mode = "ssd"
+
+[mtp]
+supported = true
+depth_default = 2
+depth_max = 8              # allowed by --mtp-depth; measured: 2 fastest (61.0), 3 slower (54.4); 4-8 untested, expected slower
+draft_vocab = 65536         # LLAMA_MTP_DRAFT_VOCAB (patch 0002): draft head over the first 64k tokens; output unchanged, +3-6% t/s
+requires_patch = []         # #30860 does not reproduce on pin 4066b9d (Vulkan+HIP, single slot); parallel>1 / depth>=2 on CUDA bugs (#30368, #33673) remain open
+
+[looping]
+supported = false
+
+[thinking]
+reasoning_effort = ["xhigh", "high", "low", "off"]
+preserve_thinking = true
+
+[memory]
+hot_dense_gib = 3.3          # measured from GGUF: everything except routed experts and the n-gram table
+routed_experts_gib = 18.77   # trunk routed experts (blk.0-39); GPU mode pins (this - cache) in RAM
+mtp_ctx_gib = 0.4            # MTP draft context buffers (measured: +0.38 GiB VRAM)
+kv_default = "q8_0"

@@ -1,0 +1,58 @@
+{"tg_ts": 40.4, "per_prompt": [38.0, 40.5, 38.9, 42.9, 41.7, 40.3], "draft_n": 0, "draft_acc": 0, "accept": null, "flavour": "vulkan", "depth": 0, "cache": 9000}
+{"tg_ts": 46.9, "per_prompt": [48.0, 45.5, 46.8, 52.1, 46.4, 42.5], "draft_n": 661, "draft_acc": 530, "accept": 0.802, "flavour": "vulkan", "depth": 1, "cache": 9000}
+{"tg_ts": 48.3, "per_prompt": [49.0, 48.1, 43.6, 51.7, 49.5, 47.8], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 44.0, "per_prompt": [42.2, 46.3, 41.8, 48.4, 45.0, 40.5], "draft_n": 1502, "draft_acc": 691, "accept": 0.46, "flavour": "vulkan", "depth": 3, "cache": 9000}
+{"tg_ts": 32.9, "per_prompt": [33.3, 32.1, 33.3, 32.9, 33.6, 32.4], "draft_n": 0, "draft_acc": 0, "accept": null, "flavour": "hip", "depth": 0, "cache": 9000}
+{"tg_ts": 47.1, "per_prompt": [48.0, 49.6, 45.3, 47.5, 54.6, 37.4], "draft_n": 881, "draft_acc": 558, "accept": 0.633, "flavour": "hip", "depth": 2, "cache": 9000}
+{"tg_ts": 48.0, "per_prompt": [49.7, 48.3, 46.6, 51.8, 48.2, 43.1], "draft_n": 1056, "draft_acc": 662, "accept": 0.627, "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 47.5, "per_prompt": [49.4, 48.3, 44.1, 51.0, 47.9, 44.3], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "-t 4", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 42.2, "per_prompt": [44.2, 42.2, 41.4, 41.0, 42.8, 41.7], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "-t 8", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 47.5, "per_prompt": [48.2, 44.6, 47.3, 55.3, 46.7, 42.6], "draft_n": 1110, "draft_acc": 637, "accept": 0.574, "extra": "-ctk f16 -ctv f16", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 48.4, "per_prompt": [46.5, 49.5, 45.6, 57.4, 43.8, 47.8], "draft_n": 1077, "draft_acc": 646, "accept": 0.6, "extra": "-fa off -ctk f16 -ctv f16", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 43.1, "per_prompt": [41.8, 43.2, 43.0, 45.0, 43.3, 42.2], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9000}
+{"tg_ts": 55.4, "per_prompt": [55.0, 56.6, 53.1, 58.3, 55.2, 54.2], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 40.8, "per_prompt": [40.3, 41.4, 40.6, 42.7, 40.5, 39.3], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9000}
+{"tg_ts": 48.5, "per_prompt": [48.4, 47.0, 46.1, 53.1, 50.5, 46.0], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 52.2, "per_prompt": [53.1, 50.9, 50.0, 55.9, 53.5, 49.6], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 8000}
+{"tg_ts": 55.6, "per_prompt": [56.9, 58.0, 53.7, 56.3, 56.6, 52.4], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 56.9, "per_prompt": [58.0, 59.5, 55.0, 58.6, 55.9, 54.7], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 10200}
+{"tg_ts": 33.6, "per_prompt": [33.6, 32.8, 33.8, 34.0, 33.8, 33.5], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "hip", "depth": 0, "cache": 9500}
+{"tg_ts": 49.7, "per_prompt": [48.3, 51.3, 48.7, 48.7, 53.4, 47.9], "draft_n": 881, "draft_acc": 558, "accept": 0.633, "extra": "", "flavour": "hip", "depth": 2, "cache": 9500}
+{"tg_ts": 33.3, "per_prompt": [33.7, 33.2, 33.9, 31.9, 33.5, 33.4], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "hip", "depth": 0, "cache": 9500}
+{"tg_ts": 50.5, "per_prompt": [48.0, 51.1, 48.8, 51.1, 54.5, 49.6], "draft_n": 881, "draft_acc": 558, "accept": 0.633, "extra": "", "flavour": "hip", "depth": 2, "cache": 9500}
+{"tg_ts": 34.1, "per_prompt": [34.8, 34.0, 34.4, 33.9, 34.1, 33.5], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "hip", "depth": 0, "cache": 9500}
+{"tg_ts": 50.5, "per_prompt": [51.3, 52.6, 50.1, 48.9, 55.1, 45.2], "draft_n": 881, "draft_acc": 558, "accept": 0.633, "extra": "", "flavour": "hip", "depth": 2, "cache": 9500}
+{"tg_ts": 52.8, "per_prompt": [49.7, 50.4, 51.8, 57.1, 56.4, 51.5], "draft_n": 661, "draft_acc": 530, "accept": 0.802, "extra": "", "flavour": "vulkan", "depth": 1, "cache": 9500}
+{"tg_ts": 51.5, "per_prompt": [50.2, 56.4, 48.2, 52.9, 52.8, 48.4], "draft_n": 1502, "draft_acc": 691, "accept": 0.46, "extra": "", "flavour": "vulkan", "depth": 3, "cache": 9500}
+{"tg_ts": 52.1, "per_prompt": [54.2, 46.7, 50.7, 54.2, 57.5, 49.1], "draft_n": 795, "draft_acc": 620, "accept": 0.78, "extra": "--spec-draft-p-min 0.5", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 46.8, "per_prompt": [51.0, 41.2, 46.7, 51.9, 53.0, 37.1], "draft_n": 891, "draft_acc": 630, "accept": 0.707, "extra": "--spec-draft-p-min 0.5", "flavour": "vulkan", "depth": 3, "cache": 9500}
+{"tg_ts": 47.7, "per_prompt": [45.8, 46.1, 46.4, 51.3, 51.2, 45.6], "draft_n": 640, "draft_acc": 549, "accept": 0.858, "extra": "--spec-draft-p-min 0.7", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 47.8, "per_prompt": [45.7, 45.6, 46.2, 50.8, 51.8, 46.6], "draft_n": 663, "draft_acc": 555, "accept": 0.837, "extra": "--spec-draft-p-min 0.7", "flavour": "vulkan", "depth": 3, "cache": 9500}
+{"tg_ts": 46.8, "per_prompt": [46.4, 47.2, 46.4, 48.6, 47.1, 45.3], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 55.6, "per_prompt": [59.9, 52.2, 53.2, 57.6, 57.3, 53.5], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 35.1, "per_prompt": [24.5, 36.5, 35.4, 37.2, 39.1, 37.7], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "--load-mode none", "flavour": "vulkan", "depth": 0, "cache": 0}
+{"tg_ts": 10.5, "per_prompt": [12.9, 8.7, 10.2, 12.1, 11.0, 8.1], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "-t 2", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 9.7, "per_prompt": [10.1, 7.7, 9.6, 10.9, 11.4, 8.2], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "-t 6", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 44.3, "per_prompt": [47.7, 51.4, 37.7, 41.8, 40.0, 47.3], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 44.5, "per_prompt": [48.8, 52.3, 38.4, 42.3, 38.5, 47.0], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 51.2, "per_prompt": [52.5, 63.2, 40.7, 51.4, 45.3, 54.3], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 53.5, "per_prompt": [52.1, 54.1, 52.3, 55.5, 53.5, 53.4], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 62.2, "per_prompt": [62.1, 66.1, 58.9, 64.4, 60.2, 61.3], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 48.6, "per_prompt": [49.9, 59.1, 39.7, 48.9, 43.2, 50.7], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 48.5, "per_prompt": [51.9, 58.8, 39.4, 48.1, 42.9, 50.1], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 48.8, "per_prompt": [52.3, 59.2, 39.7, 48.4, 43.2, 50.2], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 49.1, "per_prompt": [52.5, 59.3, 39.9, 48.8, 43.3, 50.8], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 57.0, "per_prompt": [56.4, 56.3, 54.5, 61.0, 57.3, 56.5], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 60.5, "per_prompt": [58.5, 59.6, 57.8, 65.3, 62.0, 59.9], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 60.7, "per_prompt": [59.0, 60.3, 57.8, 64.7, 62.0, 60.4], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 51.8, "per_prompt": [49.4, 51.8, 51.0, 53.7, 53.0, 52.1], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 59.7, "per_prompt": [56.8, 59.7, 57.1, 64.3, 60.9, 59.5], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 51.8, "per_prompt": [49.1, 51.6, 50.7, 54.4, 53.0, 52.1], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 59.1, "per_prompt": [57.9, 58.2, 54.3, 64.6, 60.0, 59.6], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 52.0, "per_prompt": [50.1, 51.8, 50.2, 54.5, 53.2, 52.3], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9500}
+{"tg_ts": 58.9, "per_prompt": [58.6, 56.6, 54.3, 62.9, 60.8, 60.1], "draft_n": 1069, "draft_acc": 659, "accept": 0.616, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9500}
+{"tg_ts": 51.2, "per_prompt": [49.3, 50.9, 49.3, 53.8, 52.4, 51.8], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "", "flavour": "vulkan", "depth": 0, "cache": 9000}
+{"tg_ts": 61.0, "per_prompt": [59.7, 58.8, 54.9, 65.9, 64.0, 62.5], "draft_n": 1081, "draft_acc": 653, "accept": 0.604, "extra": "", "flavour": "vulkan", "depth": 2, "cache": 9000}
+{"tg_ts": 54.4, "per_prompt": [52.5, 54.9, 47.9, 56.5, 59.7, 55.1], "draft_n": 1520, "draft_acc": 685, "accept": 0.451, "extra": "", "flavour": "vulkan", "depth": 3, "cache": 9000}
+{"tg_ts": 51.5, "per_prompt": [49.5, 51.2, 49.8, 54.1, 52.6, 52.0], "draft_n": 0, "draft_acc": 0, "accept": null, "extra": "-np 1", "flavour": "vulkan", "depth": 0, "cache": 9200}
+{"tg_ts": 60.9, "per_prompt": [61.0, 58.3, 54.7, 66.7, 64.6, 60.2], "draft_n": 1083, "draft_acc": 652, "accept": 0.602, "extra": "-np 1", "flavour": "vulkan", "depth": 2, "cache": 9200}

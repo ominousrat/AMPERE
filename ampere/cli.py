@@ -1,0 +1,36 @@
+"""ampere CLI:  python3 -m ampere profile list | profile check <gguf> | plan <gguf> [--backend ..] | run <gguf> ..."""
+import argparse, os, shlex, subprocess, sys
+from ampere.hw.detect import detect
+from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
+from ampere.planner.plan import make_plan, UserConfig
+
+def main():
+    a = argparse.ArgumentParser(prog="ampere"); sub = a.add_subparsers(dest="cmd", required=True)
+    pl = sub.add_parser("profile"); pl.add_argument("action", choices=["list", "check"]); pl.add_argument("gguf", nargs="?")
+    for n in ("plan", "run"):
+        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default="vulkan", choices=["vulkan", "hip", "cpu"])
+        s.add_argument("--vram-reserve", type=float, default=2.5); s.add_argument("--ngram", default="ssd", choices=["ssd", "ram"])
+        s.add_argument("--ctx", type=int, default=32768); s.add_argument("--no-mtp", action="store_true"); s.add_argument("--effort")
+        s.add_argument("--port", type=int, default=8080); s.add_argument("--no-gpu-mode", action="store_true")
+        s.add_argument("--mtp-depth", type=int, default=None, help="MTP draft tokens per step (profile default 2; 3 measured slower)")
+    o = a.parse_args()
+    if o.cmd == "profile" and o.action == "list":
+        for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
+        return 0
+    kv = read_gguf_kv(o.gguf); prof = resolve(kv)
+    if o.cmd == "profile":
+        bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
+        print("OK: profile assertions match the file" if not bad else "MISMATCH:\n  " + "\n  ".join(bad)); return 1 if bad else 0
+    hw = detect(); plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,
+        mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2)), o.gguf)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", {"hip": "ROCm0", "vulkan": "Vulkan0"}[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
+    mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
+    print(f"profile: {prof['identity']['display']}{mode}\ncache: {plan.cache_mib} MiB   env: {plan.env}")
+    for w in plan.warnings: print("WARNING:", w)
+    print("cmd:", shlex.join(cmd))
+    if plan.pinned_gib: print(f"GPU mode: {plan.pinned_gib:.1f} GiB of cold experts pinned in RAM (GTT {hw.gtt_total_gib:.1f} GiB)")
+    if o.cmd == "run":
+        if "LLAMA_MOE_CACHE_DUMP" in plan.env: os.makedirs(os.path.dirname(plan.env["LLAMA_MOE_CACHE_DUMP"]), exist_ok=True)
+        sys.stdout.flush(); os.execvpe(cmd[0], cmd, dict(os.environ, **plan.env))
+sys.exit(main())

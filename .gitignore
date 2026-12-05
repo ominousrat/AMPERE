@@ -1,0 +1,16 @@
+# build outputs (scripts/build.sh)
+build/
+
+# upstream llama.cpp: recreated by scripts/setup_llama.sh from third_party/llama.cpp.pin + patches/
+third_party/llama.cpp/
+
+# python
+__pycache__/
+*.pyc
+
+# raw server logs (results are kept in bench/*.jsonl and docs/research/)
+bench/*.log
+*.tmp
+
+# model files never go in the repo
+*.gguf

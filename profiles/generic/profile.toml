@@ -1,0 +1,14 @@
+schema_version = 1
+[identity]
+id = "generic"
+display = "Generic llama.cpp (Unoptimized)"
+tier = "generic"
+[match]
+architecture = "*"
+[mtp]
+supported = false
+[looping]
+supported = false
+[memory]
+hot_dense_gib = 0.0
+kv_default = "q8_0"

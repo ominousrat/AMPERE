@@ -1,0 +1,84 @@
+# STATUS (update at the end of every session)
+
+**Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
+**Last updated:** 2026-12-05
+
+## Done in Phase 1
+- Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
+- Machine and model inspection (no installs, no system changes, no GPU workload run): [hardware](research/hardware-ratstation.md), [model](research/model-qwen4-35b-a3b.md).
+- Upstream llama.cpp source review: [llamacpp-upstream.md](research/llamacpp-upstream.md). Scratch clone was in the session scratchpad (re-clone the pin when needed).
+- ROCm/RDNA4/Strix Halo/Strata research: [rocm-rdna4-and-prior-art.md](research/rocm-rdna4-and-prior-art.md).
+- Proposal: [ARCHITECTURE.md](ARCHITECTURE.md), [ADR-0001](decisions/ADR-0001-build-on-upstream-llamacpp.md).
+
+## Key findings the owner should know
+1. **AGENT.md's model description is slightly off:** the file has 41 blocks (40 + a MTP block), plus **hyper-connections** (4× residual, 0.34 GiB read every token) and a **KV-compressed sparse-attention indexer**. There's **no layer-looping support** in this model.
+2. **Upstream llama.cpp already has most of the machinery** (expert cache with a CRF policy, CPU-miss share, lazy n-gram mmap). Scope shrinks to tuning + ~6 patches.
+3. **Strata (Niko1221/Strata, MIT, 51k★) already does what the brief describes**, supports this model and RX 9060, and is reported at ~101 t/s on 16 GB vs ~48–63 for llama.cpp. The brief's "Strata-style" is that project.
+4. **Machine constraints:** 31.9 GB RAM (the binding limit), 3 monitors on the dev GPU, `ulimit -l` 8 MiB, **hipBLAS/rocBLAS/hipBLASLt/rocWMMA aren't installed**.
+5. **MTP is broken upstream for qwen4exp** (#30860 etc.).
+6. ROCm vs Vulkan on gfx1200 is a toss-up, so we'll measure.
+
+## Open questions for the owner (blocking Phase 2)
+1. **Approve ADR-0001** (patch series on upstream, Python control plane)? Or do you want a different stack?
+2. **Strata overlap:** do you want AMPERE to beat/replace Strata on your box, or are you OK using Strata as the speed baseline and AMPERE as the ggml-based tunable engine? (This changes how hard we push Phase 3.)
+3. **OK to install** `rocblas hipblas hipblaslt rocwmma` (pacman, sudo) and to raise `memlock` in `/etc/security/limits.d/`? Neither was done.
+4. **Quant:** stay on UD-Q4_K_M (32.8 GiB) or also test a smaller one (e.g. UD-IQ4_XS ≈ 63 t/s reported, 12.9 GB VRAM)?
+5. OK to run GPU benchmarks on the desktop GPU (risk: a hang kills the session; see ARCHITECTURE §6.1)? Suggest saving work first.
+
+## Next (Phase 2, after approval)
+See ARCHITECTURE §8.
+
+## Phase 2 progress (started 2026-12-05 on "keep going")
+- Pin: `third_party/llama.cpp.pin` = 4066b9d (shallow clone in `third_party/llama.cpp`, untracked build in `build/`).
+- `scripts/build.sh cpu|hip|vulkan` written.
+- **Blocked on sudo (open question 3 unanswered):** Vulkan needs `vulkan-headers spirv-headers`; HIP needs `rocblas hipblas hipblaslt rocwmma`; memlock limit unchanged. Only the CPU flavour can be built until approved.
+- CPU build used to verify the split GGUF loads on the pin (result below once known).
+- **[verified 2026-12-05]** CPU build of pin 4066b9d loads `/home/rat/models` split GGUF (auto-detects shard 2, `--lazy-mode on`) and generates coherent output ("The capital of France is **Paris**…"). No speed numbers recorded yet; RAM stayed within budget (~6 GB used + reclaimable page cache).
+- **Waiting on owner:** sudo approval for packages (see open question 3) before HIP/Vulkan builds and the benchmark harness can proceed.
+- bench harness: ampere/bench/run.py (dry-run verified); waiting on user to run the sudo pacman command
+- **[2026-12-05] Done:** packages installed + memlock file written (log out/in for it to apply); `hip` and `vulkan` flavours built at the pin; harness rewritten around llama-server (llama-bench lacks `--moe-cache-mib`); 14-config sweep run, no crashes. Results: [bench-phase2-baseline.md](research/bench-phase2-baseline.md). Best decode: Vulkan 41.9 t/s; best prefill: HIP 641 t/s.
+- **Still open for Phase 2:** profile #1 not yet wired through a planner (`ampere/` has only bench), long-context runs, cache hit-rate trace, MTP test, Strata head-to-head. Phase 3 should start with the hit-rate trace.
+
+## Phase 2 status: COMPLETE (2026-12-05), awaiting approval to start Phase 3
+Delivered: `profiles/{qwen4_35b_a3b,generic}`, `ampere/{hw,profiles,planner,cli}` (`python3 -m ampere profile list|check <gguf>`, `plan|run <gguf> --backend vulkan|hip|cpu`), 6 unit tests (`python3 -m unittest discover -s tests -t .`), benchmark harness, baselines + hit rates in [bench-phase2-baseline.md](research/bench-phase2-baseline.md), ARCHITECTURE §9 revision.
+Not done / honest gaps: no MTP test (broken upstream), no Strata head-to-head, no n-gram prefetch-timing measurement, only the 35B model checked, `ampere run` not actually launched end-to-end (plan output only), single-run noise.
+**Headline:** Vulkan 41.9 t/s decode (hit rate 94.5%), HIP 641 t/s prefill / 1376 at long context; decode is ~40% of the bandwidth roofline, so the next win is profiling, not a smarter cache.
+- chat_kwargs helper + tests added; `ampere run` verified end-to-end on Vulkan (chat works, ~32-37 t/s short replies).
+
+## MTP result (2026-12-05)
+MTP works on the pin (Vulkan+HIP). **Best: Vulkan depth 2 = 48.3 t/s (+19.5%); HIP depth 2 = 47.1 (+43%).** Target 60 t/s is 24% away. Plan in ARCHITECTURE §10: pinned expert uploads first (misses upload at ~8 GB/s vs ~50), then the per-layer sync. `ampere plan --mtp` still gates MTP off via `requires_patch=["P5"]`; **TODO: lift that gate (P5 not needed on this pin) and default depth 2.**
+
+## Optimization round 1 (2026-12-05): 48.3 -> **55.6 t/s** mean (Vulkan + MTP depth 2); target 60
+Patch `patches/0001-*` (pinned staging + pinned slot maps) applied to the working tree in `third_party/llama.cpp` and built for `build/vulkan` (HIP build not rebuilt with the latest edit; HIP is unaffected). `ampere plan` now enables MTP depth 2 by default (`--no-mtp` to disable). Details: bench doc "Optimization round 1" and ARCHITECTURE §11. Not rebuilt/re-measured: long context, HIP prefill.
+
+## 100 t/s investigation (2026-12-05) -- DECISION NEEDED
+Current best 55.6 t/s. Profiling shows 40 per-layer GPU<->CPU round trips cost ~9 of 22 ms/token. Zero-copy-by-config does not work (scheduler keeps CPU-buffer experts on the CPU). 100 t/s requires the sync-free redesign in ARCHITECTURE §12 (multi-day, risky: shader + scheduler changes, 19 GiB pinned RAM). Cheaper steps (~+10%) could reach ~60-62.
+
+## Optimization round 2 (2026-12-05): GPU-resident expert cache (the §12 redesign) — **61.0 t/s mean** (MTP d2, temp 0.7, reserve-compliant 9000 MiB)
+- **Built:** `patches/0002-gpu-resident-moe-cache.patch` (cumulative, includes 0001; see patches/README.md). Enabled by the planner by default on Vulkan.
+  - `ampere run <gguf>` sets `LLAMA_MOE_CACHE_GPU=1`, LOAD/DUMP of `~/.cache/ampere/qwen4_35b_a3b-hot.bin`, and `LLAMA_MTP_DRAFT_VOCAB=65536`.
+  - `--no-gpu-mode` falls back to the dynamic cache.
+  - 8 unit tests pass.
+- **Results** (details in the bench doc, "GPU mode"):
+  - no MTP: 46.8 → 51.2
+  - MTP d2: 55.6 → 61.0
+  - warm, repeated chat prompt through `ampere run`: 71.7
+  - Greedy output is byte-identical to the dynamic cache.
+- **Safety:** GPU mode pins about 11 GiB of RAM in GTT (15.2 GiB total).
+  - Going over the limit kills the server with device-lost (seen twice; the desktop survived).
+  - The planner checks GTT and RAM margins.
+  - VRAM peak is 13.7 GiB, within the 2.5 GiB reserve.
+- **100 t/s is not reached.** Decode is now GPU-bound:
+  - dense Q8_0 weights at roofline take 9.3 of 18.8 ms per token;
+  - MTP verify spends 7 ms on cold misses, capped by PCIe at 26.6 GB/s.
+  - Remaining levers are in ARCHITECTURE §13. The biggest is re-quantizing the Q8_0 dense weights (lossy) and **needs an owner decision**.
+- **Not done:** the HIP build doesn't have 0002 (GPU mode is Vulkan-only); long-context and prefill re-measure with 0002; prefill in GPU mode for batches of 33+ tokens falls back to host weights (prompt speed unchanged from the dynamic cache, untested at long context).
+- **Follow-ups the same day:**
+  - Prefill in GPU mode now reads the bank plus cold experts in place: 977 vs 648 t/s at 3k tokens, 570 vs 356 at 7k, output identical.
+  - The planner passes `-np 1` and checks GTT and RAM.
+  - `ampere run` was verified end-to-end (chat, MTP, GPU mode, state file written at exit).
+- **Owner decisions needed to go further** (100 t/s is not reachable with the current weights on this card):
+  1. Re-quantize the Q8_0 dense weights (2.4 GiB read per token) to Q6_K or Q5_K. Estimated +6–15%, lossy. Needs a derived GGUF, about 33 GB on disk.
+  2. A smaller expert quant (for example UD-IQ4_XS). A larger share of experts fits in VRAM, which means fewer PCIe misses; this is the main reason other engines report about 100 t/s on 16 GB.
+  3. Accept 61 t/s mean (72 on warm, repeated prompts) as the result for UD-Q4_K_M.
+- **Owner-reported head-to-head (2026-12-05):** AMPERE (`ampere run`, GPU mode + MTP) about **70 t/s** vs **Strata about 55 t/s** on the same machine, in real chat use. `[owner-reported, not re-measured by the agent; Strata's quant/settings not recorded]`
