@@ -2,9 +2,9 @@
 
 Apply **one** of the patches below. 0002 is cumulative and already includes 0001.
 
+`./ampere.sh build` does this automatically (fetch at the pin, apply 0002, build). By hand:
 ```
 cd third_party/llama.cpp && git apply ../../patches/0002-gpu-resident-moe-cache.patch
-cd ../.. && scripts/build.sh vulkan
 ```
 
 | Patch | What | Evidence |

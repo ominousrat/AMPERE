@@ -17,11 +17,16 @@ Greedy output is byte-identical to upstream's expert cache. Full measurements ar
 
 ## Setup
 
+Everything goes through one script, `ampere.sh`:
+
 ```bash
-scripts/build.sh vulkan    # fetches llama.cpp at the pinned SHA, applies patches/, builds into build/vulkan
-python3 -m ampere profile check /path/to/model-00001-of-00002.gguf
-python3 -m ampere run /path/to/model-00001-of-00002.gguf     # then open http://localhost:8080
+./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models)
+./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080
+./ampere.sh plan                 # show settings and command only
+./ampere.sh help                 # all commands: run plan build sync save test bench clean
 ```
+
+llama.cpp edits are saved into `patches/` automatically before each build (or with `./ampere.sh save`). After a `git pull` that changed the patch, the next run re-applies it.
 
 Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 3.10 or newer, and about 32 GB of RAM. Model files are not included.
 
@@ -41,6 +46,7 @@ Use `plan` instead of `run` to print the command without starting it.
 | `ampere/` | Python control plane: hardware detection, model profiles, memory planner, CLI, benchmarks |
 | `profiles/` | Model profiles (`qwen4_35b_a3b`, `generic`) |
 | `patches/` | llama.cpp patch series, explained in [patches/README.md](patches/README.md) |
+| `ampere.sh` | Single entry point: deps, llama.cpp fetch and patch sync, build, run, tests, bench |
 | `third_party/llama.cpp.pin` | Upstream SHA; the checkout itself is not committed |
 | `docs/` | Status, architecture, research, ADRs |
 | `tools/`, `tests/` | Helper scripts and unit tests (`python3 -m unittest discover -s tests -t .`) |

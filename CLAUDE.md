@@ -27,8 +27,9 @@ docs/STATUS.md           living progress log + next steps
 docs/ARCHITECTURE.md     architecture proposal / spec
 docs/research/           hardware, model, ROCm, llama.cpp findings
 docs/decisions/          ADR-NNNN-*.md
+ampere.sh                single entry point (deps, llama.cpp fetch + patch sync, build, run, test, bench)
 tools/                   standalone helper scripts (gguf_dump.py, ...)
 ```
 
 ## Upstream etiquette
-`third_party/llama.cpp` is pinned (not committed; `scripts/setup_llama.sh` recreates it from the pin + patches); our changes live in `patches/` — after editing llama.cpp, regenerate `patches/0002-*.patch` with `git -C third_party/llama.cpp diff` (a fork is exempt from upstream's AGENTS.md, but do NOT open upstream PRs/issues/comments or push anything without the owner's explicit confirmation, and never batch-submit).
+`third_party/llama.cpp` is pinned (not committed; `./ampere.sh` recreates it from the pin + patches); our changes live in `patches/` — after editing llama.cpp run `./ampere.sh save` (or any `./ampere.sh build/run`, which syncs both ways) and commit the patch (a fork is exempt from upstream's AGENTS.md, but do NOT open upstream PRs/issues/comments or push anything without the owner's explicit confirmation, and never batch-submit).

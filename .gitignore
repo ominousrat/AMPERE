@@ -14,3 +14,4 @@ bench/*.log
 
 # model files never go in the repo
 *.gguf
+third_party/.llama.cpp.applied
