@@ -125,3 +125,4 @@ The owner asked to "implement/fix all" items of the optimization review and for 
   - Cut promotion traffic, which is PCIe-bound: about 10 per step today.
   - Learn the hot map per quant from the first session (now automatic through the state file).
   - Test the q4 file's quality on real tasks, beyond perplexity.
+- **Owner-reported (2026-12-05):** the q4 file (IQ4_XS, dense + lm_head → q4_K with an imatrix) gives **90–95 t/s** in real use through `ampere run`, versus 79–82 in the 12-prompt bench, which starts from a frozen map and uses temp 0.7. `[owner-reported, not re-measured]`
