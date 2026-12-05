@@ -10,11 +10,12 @@
 #   ./ampere.sh bench [options]                A/B decode benchmark with the planner's exact settings (python3 -m ampere.bench.ab -h)
 #   ./ampere.sh quantize <model.gguf> [--to q4_K|iq4_xs|iq4_nl|q4_0] [--groups dense,output,experts,mtp] [--imatrix F] [--dry-run]
 #                                              re-quantize chosen weight groups to 4 bit (lossy; new file in ~/models-ampere)
+#   ./ampere.sh dflash2                         download + convert the DFlash2 draft for Qwen4-35B-A3B (~0.4 GB, ~/models-ampere)
 #   ./ampere.sh imatrix <model.gguf> [text]    importance matrix for quantize, written to ~/models-ampere (GPU; default text: llama.cpp's docs)
 #   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
+# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
 #                                    --backend vulkan|hip|cpu  --vram-reserve GiB  --port N
 # Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models.
 #
@@ -112,7 +113,8 @@ build() {
 }
 
 find_model() {
-    for a in "$@"; do [[ $a == *.gguf ]] && { echo "$a"; return; }; done
+    local prev=""
+    for a in "$@"; do [[ $a == *.gguf && $prev != --dflash2 ]] && { echo "$a"; return; }; prev=$a; done
     [ -n "${AMPERE_MODEL:-}" ] && { echo "$AMPERE_MODEL"; return; }
     local m
     m=$(ls "$HOME"/models/*-00001-of-*.gguf 2>/dev/null | head -1)
@@ -138,6 +140,7 @@ case $cmd in
         fi
         exec python3 -m ampere "$cmd" "$model" "${opts[@]+"${opts[@]}"}" ;;
     build) build "${1:-vulkan}" ;;
+    dflash2) sync_llama; exec python3 -m ampere.dflash2 setup "$@" ;;
     sync)  sync_llama; say "llama.cpp and $PATCH are in sync" ;;
     save)  [ -d "$LLAMA/.git" ] || die "no $LLAMA checkout"
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;

@@ -13,7 +13,9 @@ class UserConfig:
     mtp: bool = True
     mtp_depth: int = 2
     ubatch: int = 0                  # -ub; 0 = the profile's default. Bigger = faster prompt processing, more VRAM for compute
-    spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP each step
+    spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP/DFlash2 each step
+    dflash2: str | None = None       # path of a DFlash2 draft GGUF: block-draft speculation instead of MTP (profile [dflash2])
+    dflash2_n_max: int = 0           # draft tokens per step; 0 = the profile's default
     backend: str = "vulkan"          # vulkan | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
     threads: int = 6
     reasoning_effort: str | None = None
@@ -33,6 +35,10 @@ def kv_gib(profile, ctx, kv_type):
     Without that, the old conservative estimate (10 layers x 2 x 2 heads x 256, no compression credit)."""
     per_tok = profile.get("memory", {}).get("kv_elems_per_token", 10 * 2 * 2 * 256)
     return per_tok * ctx * KV_BYTES[kv_type] / 2**30
+
+def dflash2_gib(profile, draft_path):
+    """DFlash2 draft: its weights (file size) + KV, compute, the target feature buffer and the capture outputs (profile ctx_gib)."""
+    return os.path.getsize(draft_path) / 2**30 + profile.get("dflash2", {}).get("ctx_gib", 0.25)
 
 def mtp_gib(profile, ctx):
     """MTP draft context: compute + hidden-state buffers, plus its own KV (f16) for the MTP layer."""
@@ -129,7 +135,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
         ub = cfg.ubatch or profile.get("prefill", {}).get("ubatch_default", 512)
         ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
-        other = mem.get("overhead_gib", 0.7) + ub_extra + (mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0)
+        spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
+        other = mem.get("overhead_gib", 0.7) + ub_extra + spec
         budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
         p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
         if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
@@ -167,7 +174,15 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
             load = state if os.path.exists(state) else seed if os.path.exists(seed) else None
             if load: p.env["LLAMA_MOE_CACHE_LOAD"] = load
             p.pinned_gib = pinned
-    if cfg.mtp:
+    if cfg.dflash2:
+        d2 = profile.get("dflash2", {})
+        if not d2.get("supported"): raise ValueError(f"profile {profile['identity']['id']} has no DFlash2 draft")
+        n_max = cfg.dflash2_n_max or d2.get("n_max_default", 4)
+        if not 1 <= n_max <= 7: raise ValueError("DFlash2 n_max must be 1..7 (block size 8)")
+        f += ["-md", cfg.dflash2, "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(n_max),
+              "--spec-draft-n-ubatch", str(d2.get("n_ubatch", 128))]
+        if cfg.backend != "cpu": f += ["-ngld", "99", "-devd", {"hip": "ROCm0", "vulkan": "Vulkan0"}[cfg.backend]]
+    elif cfg.mtp:
         mtp = profile.get("mtp", {})
         if "P5" in mtp.get("requires_patch", []):
             p.warnings.append("MTP requested but disabled: upstream draft-mtp aborts on qwen4exp (#30860); needs patch P5")

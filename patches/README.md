@@ -35,6 +35,11 @@ Later additions (2026-12-05, round 4):
 - **Maps that don't fit are repaired at load.** Invalid or duplicate slots in a loaded map are dropped, and empty slots are filled. A map from another quant, such as the Q4_K_M seed used for an IQ4_XS model, left about 2,600 slots empty, which pinned 12.8 GiB of GTT, close to the device-lost limit. Now it's 8.7 GiB.
 - `LLAMA_MOE_CACHE_PROF=1` also prints the `after_compute` time and its writeback-sync part.
 
+DFlash2 (2026-12-06):
+
+- **Upstream PR #33695 is folded into 0002** (from its head bd04360, unmerged at the time). For DFlash2 drafts on Qwen4-35B-A3B, the target hands the draft the attention-mix input of each tapped layer, not the mean of the hyper-connection streams. With the stream mean, acceptance was 0.14–0.22 and decode was 57 t/s, slower than MTP. With the attention mix, code and math reach 105–115 t/s. It also fixes the converter: Qwen4's `set_vocab` failed when a draft borrowed it (`super(type, obj)` TypeError).
+- When the pin moves past the merged PR, drop these hunks from 0002.
+
 Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 2, 0 = static), `LLAMA_MOE_CACHE_HALF_LIFE` (steps; default 128), `LLAMA_MOE_CACHE_SPARE` (free cold entries per layer; default 6, the planner passes the profile's 16), `LLAMA_VK_HOSTW_UNCACHED` (no measurable effect).
 
 **Memory rule:** pinned memory is about (all routed experts − bank) + spares. It must stay well below `mem_info_gtt_total` (15.2 GiB here). Going over it gives "Not enough memory for command submission" and a device-lost error. The desktop survived this every time, but it kills the server.

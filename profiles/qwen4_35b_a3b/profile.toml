@@ -62,3 +62,21 @@ ubatch_extra_gib = { "512" = 0.0, "1024" = 0.26, "2048" = 0.80 }   # extra VRAM 
 
 [moe_cache]
 spare = 16                   # LLAMA_MOE_CACHE_SPARE: free pinned entries per layer; 16 vs 6: +2.5% t/s (fewer VRAM->host writebacks), +0.6 GiB GTT
+
+[dflash2]
+# Block-draft speculative decoding (`ampere run --dflash2`, set up with `./ampere.sh dflash2`). Replaces MTP (both need the draft context).
+# Needs the Qwen4 attention-mix capture (llama.cpp PR #33695, in patch 0002); without it acceptance collapses to ~0.15-0.2.
+# Measured 2026-12-06 (IQ4_XS+q4_K dense file, 6 prompts, 400 tokens): n4 89.6 / 92.0 t/s (temp 0 / 0.7) vs MTP d2 88.7 / 92.8;
+# code+math 105-115 (MTP 87-99), prose 66-90 (MTP 81-93). n7: 75.5 (prose collapses); n7 p-min 0.5: 87.7.
+supported = true
+name = "Qwen4-35B-A3B-DFlash2"
+repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
+revision = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+target_repo = "Qwen/Qwen4-35B-A3B"
+target_files = ["config.json", "generation_config.json", "tokenizer_config.json", "tokenizer-compat/chat_template.jinja",
+                "tokenizer-compat/merges.txt", "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json",
+                "tokenizer-compat/vocab.json"]
+target_layers = [20, 24, 28, 32, 36]   # HF target_layer_ids [19..35] + 1, as the converter writes them
+n_max_default = 4            # block is 8 (n_max <= 7); 4 is fastest on average here: wider drafts lose on prose
+n_ubatch = 128               # draft ubatch: 1024 (= -ub) reserves a 979 MiB full-vocab compute buffer, 128 needs 123 MiB; same t/s
+ctx_gib = 0.24               # VRAM besides the draft weights: KV 11 + compute 123 + feature buffer 80 + target capture 33 MiB (measured)

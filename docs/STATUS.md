@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
-**Last updated:** 2026-12-05 (round 4)
+**Last updated:** 2026-12-06 (DFlash2)
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
@@ -128,3 +128,22 @@ The owner asked to "implement/fix all" items of the optimization review and for 
 - **Owner-reported (2026-12-05):** the q4 file (IQ4_XS, dense + lm_head → q4_K with an imatrix) gives **90–95 t/s** in real use through `ampere run`, versus 79–82 in the 12-prompt bench, which starts from a frozen map and uses temp 0.7. `[owner-reported, not re-measured]`
 - **Owner-reported (2026-12-05):** a peak of **126.12 t/s** with the q4 file (IQ4_XS + q4_K dense/lm_head) through `ampere run`. A single reading; prompt, length and whether n-gram/MTP drafts hit heavily were not recorded, so treat it as a best case next to the typical 90–95. `[owner-reported, not re-measured]`
 - **Owner-reported (2026-12-05):** UD-IQ1_S gives **110–115 t/s** through `ampere run`. All of its trunk experts (6.89 GiB) fit the VRAM bank (9472 MiB planned), so there are no PCIe cold reads; only about 0.4 GiB of spares is pinned. Quality not measured yet (1-bit experts; compare with `./ampere.sh ppl`, IQ4_XS = 8.753). `[owner-reported, not re-measured]`
+
+## DFlash2 (2026-12-06): runnable, opt-in (`--dflash2`)
+The owner asked to make the engine run with DFlash2 and to find the right draft model.
+- **Draft:** RadixArk/Qwen4-35B-A3B-Dflash2, the official SGLang release, pinned at revision cb9d9b2. `./ampere.sh dflash2` downloads it and converts it to `~/models-ampere/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` with the pinned converter, using a private CPU-torch venv in `~/.cache/ampere/convert-venv`. The community GGUFs weren't used, because they come from other converters or forks.
+- **Engine:** the pin already had DFlash2. It also had a Qwen4 capture, but it was the wrong one: the mean of the hyper-connection streams, which gave 0.14–0.22 acceptance and 57 t/s. Upstream PR #33695, still open, captures the attention-mix input instead and fixes the converter's vocab borrowing. It is folded into patch 0002.
+- **Planner:** `--dflash2 [draft]` and `--dflash2-n-max N` (default 4).
+  - DFlash2 replaces MTP; n-gram still runs first.
+  - The draft is checked (architecture, selector, target layers).
+  - VRAM is budgeted from the draft's file size plus 0.24 GiB. With a draft ubatch of 128, compute is 123 MiB instead of 979.
+- **Results**, in [bench doc "DFlash2"](research/bench-phase2-baseline.md):
+  - Through `ampere run` with thinking on: 94–96 t/s against 89–92 for MTP.
+  - Without thinking: a tie on average. Code and math run at 105–115 t/s against MTP's 87–99; prose at 66–90 against 81–93.
+  - 16 unit tests pass.
+- **Not done:**
+  - Not the default yet. The gain is +4–6% on 2×6 prompts, and prose loses. This is the owner's call; flipping it is one line in cli/plan.
+  - The HIP build was not rebuilt or tested with DFlash2.
+  - No long-context test. Acceptance is reported to fall with context, since the draft sees a sliding window of 2048 tokens.
+  - No adaptive MTP↔DFlash2 switch. That is a possible next step: pick the drafter per request from recent acceptance.
+  - PR #33695 is unmerged. Drop its hunks from 0002 when the pin passes it.

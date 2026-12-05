@@ -197,3 +197,31 @@ MTP acceptance drops a little (0.579 → 0.55–0.56). The first perplexity runs
 **Bug found:** a model without its own hot map loaded the profile's Q4_K_M seed. That seed's slots don't fit the IQ4_XS banks,
 which left about 2,600 slots empty and pinned 12.8 GiB of GTT (device-lost happens near 14). The engine now repairs such maps
 (GTT 8.65 GiB).
+
+## DFlash2 (2026-12-06)
+
+Draft: RadixArk/Qwen4-35B-A3B-Dflash2 @ cb9d9b2 [from source: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2]. It is a 5-layer, 395M-parameter DFlash2 model with block 8 that taps target layers [20,24,28,32,36] (converter ids). It was converted with the pinned converter plus PR #33695: `./ampere.sh dflash2`.
+Setup: IQ4_XS + q4_K dense/output file, Vulkan, GPU mode, ctx 32k, `-ub 1024`, 6 prompts × 400 tokens (q.py: code, explainer, math, story, C code, list), reasoning off unless noted. Each run is a single pass, so expect about ±3% noise. [verified 2026-12-06]
+
+| config | bank MiB | temp 0 | temp 0.7 | notes |
+|---|---|---|---|---|
+| MTP d2 + ngram-simple (default) | 10496 | 88.7 | 92.8 | VRAM 13.64 GiB |
+| DFlash2 BF16 n7, **stream-mean capture (pin as-is)** | 9000 | 57.0 | – | acceptance 0.14–0.22: wrong tap |
+| DFlash2 BF16 n7, attn-mix capture (PR #33695) | 9000 | 75.5 | 77.4 | code/math 107–114; prose 49–63 |
+| DFlash2 BF16 n4 | 9000 | 87.6 | 89.9 | |
+| DFlash2 BF16 n7 p-min 0.5 | 9000 | 87.7 | 90.2 | |
+| DFlash2 BF16 n4 p-min 0.3 | 9000 | 87.9 | 87.6 | |
+| DFlash2 **Q8_0** n4 | 9000 | 89.6 | 92.0 | same text as BF16; VRAM −0.35 GiB |
+| DFlash2 Q8_0 n4 + ngram-simple | 9000 | 87.2 | 92.0 | n-gram rarely hits on these prompts |
+| DFlash2 Q8_0 n4, draft `-ub` 128 | 9000 | 89.8 | 92.0 | draft compute 979 → 123 MiB, VRAM 13.21 → 12.36; prefill 872 t/s both |
+
+Through `./ampere.sh run` (planner settings, thinking on, temp 0.7, two passes each):
+- MTP: 89.0 and 92.1 t/s.
+- `--dflash2`: 94.4 and 95.8 t/s, with a bank of 9728 MiB, VRAM 13.10 GiB and prefill 911 t/s.
+
+Findings:
+- The tap matters most. Upstream's qwen4exp hands DFlash drafts the mean of the 4 hyper-connection streams, but this draft was trained on the attention-mix input. PR #33695 fixes that.
+- Wide drafts lose on prose (acceptance of about 0.2 at n7), and each verified token on this machine can pull cold experts over PCIe. n4 is the best average.
+- By task, DFlash2 is +20–30% on code and math and −15–25% on prose against MTP. With thinking on (the default in `ampere run`) it is +4–6% overall.
+- Draft VRAM: weights 401 MiB (Q8_0) + KV 11 + compute 123 (at draft ubatch 128) + feature buffer 80 + target capture 33 = 0.64 GiB.
+- Greedy outputs differ between some configs, for example after about 100 tokens in the n7 p-min 0.5 run. This is batch-shape numerics (a different verify width changes the matmul reduction order), which MTP configs show as well. It is not a draft correctness bug, but it means the md5 identity check is only meaningful at a fixed verify width.

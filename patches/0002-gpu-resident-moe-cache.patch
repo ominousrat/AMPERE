@@ -16,6 +16,225 @@ index 7b9db42..2a08b54 100644
      }
  
      for (const auto & override : string_split<std::string>(value, ',')) {
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..4619766 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1115,8 +1115,9 @@ protected:
+         }
+ 
+         // turn on extraction of the target layers' input embeddings
++        const auto variant = llama_model_dflash_variant(model_dft);
+         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
++            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
+         }
+ 
+         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
+diff --git a/conversion/base.py b/conversion/base.py
+index 025dc47..bfd22a3 100644
+--- a/conversion/base.py
++++ b/conversion/base.py
+@@ -2167,11 +2167,24 @@ class TextModel(ModelBase):
+ 
+     # used for GPT-2 BPE and WordPiece vocabs
+     def get_vocab_base(self) -> tuple[list[str], list[int], str]:
++        return self.get_vocab_base_from_dir(self.dir_model)
++
++    def get_vocab_base_from_dir(self, tokenizer_dir: Path) -> tuple[list[str], list[int], str]:
+         tokens: list[str] = []
+         toktypes: list[int] = []
+ 
+-        from transformers import AutoTokenizer
+-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
++        import transformers
++
++        tokenizer_class = transformers.AutoTokenizer
++        tokenizer_config = tokenizer_dir / "tokenizer_config.json"
++        if not hasattr(transformers, "TokenizersBackend") and tokenizer_config.is_file() and (tokenizer_dir / "tokenizer.json").is_file():
++            with tokenizer_config.open(encoding="utf-8") as f:
++                config = json.load(f)
++            if config.get("tokenizer_class") == "TokenizersBackend" and not config.get("auto_map"):
++                # Transformers 4 uses PreTrainedTokenizerFast for this backend.
++                tokenizer_class = transformers.PreTrainedTokenizerFast
++
++        tokenizer = tokenizer_class.from_pretrained(tokenizer_dir)
+         assert tokenizer is not None
+         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
+         assert max(tokenizer.vocab.values()) < vocab_size
+@@ -2585,12 +2598,14 @@ class TextModel(ModelBase):
+ 
+     def _set_vocab_gpt2(self) -> None:
+         tokens, toktypes, tokpre = self.get_vocab_base()
++        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
++        self.write_vocab_gpt2(tokens, toktypes, tokpre, special_vocab)
++
++    def write_vocab_gpt2(self, tokens: list[str], toktypes: list[int], tokpre: str, special_vocab: gguf.SpecialVocab) -> None:
+         self.gguf_writer.add_tokenizer_model("gpt2")
+         self.gguf_writer.add_tokenizer_pre(tokpre)
+         self.gguf_writer.add_token_list(tokens)
+         self.gguf_writer.add_token_types(toktypes)
+-
+-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+         special_vocab.add_to_gguf(self.gguf_writer)
+ 
+     def _set_vocab_whitespace(self) -> None:
+diff --git a/conversion/qwen.py b/conversion/qwen.py
+index 02e4cb3..72c1a93 100644
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -895,7 +895,8 @@ class DFlashModel(Qwen3Model):
+         self._target_is_inkling2 = False
+         if self.target_model_dir is not None:
+             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
+-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
++            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
++            self._target_is_inkling2 = target_arch.startswith("Inkling2")
+             if self._target_is_inkling2:
+                 # the target GGUF keeps only the tokenizer rows of the padded vocab
+                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
+@@ -913,9 +914,6 @@ class DFlashModel(Qwen3Model):
+                 "Please provide the path to the target model directory containing the tokenizer."
+             )
+         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
+-        original_dir = self.dir_model
+-        self.dir_model = self.target_model_dir
+-
+         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
+         # own tokenizer logic, not the Qwen default).
+         from . import get_model_class
+@@ -924,14 +922,21 @@ class DFlashModel(Qwen3Model):
+         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+         target_cls = get_model_class(target_arch)
+ 
+-        if target_cls is not type(self):
+-            if target_arch == "NemotronHForCausalLM":
+-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
++        if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
++            from .qwen4exp import write_qwen4_vocab
++            write_qwen4_vocab(self, self.target_model_dir)
+         else:
+-            super().set_vocab()
+-
+-        self.dir_model = original_dir
++            original_dir = self.dir_model
++            self.dir_model = self.target_model_dir
++            try:
++                if target_cls is type(self):
++                    super().set_vocab()
++                else:
++                    if target_arch == "NemotronHForCausalLM":
++                        setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
++                    target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
++            finally:
++                self.dir_model = original_dir
+ 
+         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
+         if mask_token_id is not None:
+diff --git a/conversion/qwen4exp.py b/conversion/qwen4exp.py
+index 409fe40..b5bde10 100644
+--- a/conversion/qwen4exp.py
++++ b/conversion/qwen4exp.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import json
++from pathlib import Path
+ from typing import Iterable, cast
+ 
+ import torch
+@@ -9,11 +10,29 @@ from torch import Tensor
+ import gguf
+ import numpy as np
+ 
+-from .base import LazyTorchTensor, ModelBase
++from .base import LazyTorchTensor, ModelBase, TextModel
+ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
+ from .qwen3vl import Qwen3VLVisionModel
+ 
+ 
++def write_qwen4_vocab(model: TextModel, model_dir: Path) -> None:
++    tokenizer_dir = model_dir
++    compat = model_dir / "tokenizer-compat"
++    if not (model_dir / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
++        tokenizer_dir = compat
++
++    tokens, toktypes, tokpre = model.get_vocab_base_from_dir(tokenizer_dir)
++    # Qwen4 shares the Qwen3.5 fingerprint but uses tiktoken's ignore_merges.
++    tokenizer_json = tokenizer_dir / "tokenizer.json"
++    if tokpre == "qwen35" and tokenizer_json.is_file():
++        with tokenizer_json.open(encoding="utf-8") as f:
++            if json.load(f).get("model", {}).get("ignore_merges"):
++                tokpre = "qwen4"
++
++    special_vocab = gguf.SpecialVocab(tokenizer_dir, load_merges=True, config_dir=model_dir)
++    model.write_vocab_gpt2(tokens, toktypes, tokpre, special_vocab)
++
++
+ @ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                     "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                     "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+@@ -58,27 +77,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+         super().dequant_model()
+ 
+     def set_vocab(self):
+-        # no tokenizer.json at the root: load the one in tokenizer-compat/
+-        compat = self.dir_model / "tokenizer-compat"
+-        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+-            super().set_vocab()
+-            return
+-        dir_model = self.dir_model
+-        self.dir_model = compat
+-        try:
+-            super().set_vocab()
+-        finally:
+-            self.dir_model = dir_model
+-
+-    def get_vocab_base_pre(self, tokenizer) -> str:
+-        res = super().get_vocab_base_pre(tokenizer)
+-        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+-        tokenizer_json = self.dir_model / "tokenizer.json"
+-        if res == "qwen35" and tokenizer_json.is_file():
+-            with open(tokenizer_json, encoding="utf-8") as f:
+-                if json.load(f).get("model", {}).get("ignore_merges"):
+-                    res = "qwen4"
+-        return res
++        write_qwen4_vocab(self, self.dir_model)
+ 
+     def _has_fp8_source_scale(self, name: str) -> bool:
+         if ".ngram_embedding.shard_" in name:
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 3cd7704..5a62922 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -106,6 +106,26 @@ See:
+ 
+ - #27816, #30663
+ 
++#### Qwen4-35B-A3B
++
++Convert the original [RadixArk DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) using only the Qwen4 configuration and tokenizer from the target repository. Use a matching [Qwen4-35B-A3B GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) for inference.
++
++```bash
++hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
++    --local-dir qwen4-dflash2-hf
++hf download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer_config.json \
++    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt tokenizer-compat/tokenizer.json \
++    tokenizer-compat/tokenizer_config.json tokenizer-compat/vocab.json \
++    --local-dir qwen4-target-meta
++python convert_hf_to_gguf.py qwen4-dflash2-hf \
++    --target-model-dir qwen4-target-meta --outtype bf16 --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf
++
++llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
++    --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
++```
++
++The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
++
+ ### DSpark (`draft-dspark`)
+ 
+ [DSpark](https://arxiv.org/pdf/2607.05147) extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 index 778d012..6224b21 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
@@ -537,10 +756,55 @@ index c18c0bf..7ab37a1 100644
          num_iters++;
      }
  
+diff --git a/gguf-py/gguf/vocab.py b/gguf-py/gguf/vocab.py
+index 9b8b87c..a7de028 100644
+--- a/gguf-py/gguf/vocab.py
++++ b/gguf-py/gguf/vocab.py
+@@ -61,7 +61,7 @@ class SpecialVocab:
+     def __init__(
+         self, path: str | os.PathLike[str], load_merges: bool = False,
+         special_token_types: Iterable[str] | None = None,
+-        n_vocab: int | None = None,
++        n_vocab: int | None = None, *, config_dir: Path | None = None,
+     ):
+         self.special_token_ids = {}
+         self.add_special_token = {}
+@@ -79,6 +79,8 @@ class SpecialVocab:
+         else:
+             self.special_token_types = ('bos', 'eos', 'unk', 'sep', 'pad', 'cls', 'mask')
+         self._load(Path(path))
++        if config_dir is not None and config_dir != Path(path):
++            self._try_load_from_config_json(config_dir)
+ 
+     def __repr__(self) -> str:
+         return '<SpecialVocab with {} merges, special tokens {}, add special tokens {}>'.format(
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..7b95feb 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1201,6 +1201,9 @@ extern "C" {
+     // Set whether the context outputs the input embeddings of a specific layer
+     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+ 
++    // Enable the input feature at lid for the given DFlash variant. The regular setter restores the default layer input.
++    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
++
+     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+ 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 54b30f8..89baaca 100644
+index 54b30f8..e7f6c10 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
+@@ -211,7 +211,7 @@ llama_context::llama_context(
+     cparams.no_perf                 = params.no_perf;
+ 
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
++    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
+     cparams.embeddings_layer_inp_dev = false;
+     cparams.embeddings_nextn_dev     = false;
+     cparams.ctx_state_src            = nullptr;
 @@ -933,12 +933,19 @@ void llama_context::sched_reserve() {
              __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
  }
@@ -561,6 +825,22 @@ index 54b30f8..89baaca 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
+@@ -1437,12 +1444,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+     }
+ }
+ 
+-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
++void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
++    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, source);
+ 
+     GGML_ASSERT(lid <= model.hparams.n_layer());
+ 
+-    cparams.embeddings_layer_inp[lid] = enable;
++    cparams.embeddings_layer_inp[lid] = source;
+ 
+     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
+     sched_need_reserve = true;
 @@ -1820,6 +1827,9 @@ bool llama_context::set_adapter_cvec(
  }
  
@@ -616,6 +896,61 @@ index 54b30f8..89baaca 100644
      // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
  
      return status;
+@@ -4796,7 +4823,14 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+ }
+ 
+ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
+-    ctx->set_embeddings_layer_inp(lid, value);
++    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
++}
++
++void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
++    const auto & target = ctx->get_model();
++    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
++                          variant == LLAMA_DFLASH_VARIANT_DFLASH2;
++    ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
+ }
+ 
+ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..d953d7c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -123,7 +123,7 @@ struct llama_context {
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
++    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..38e5df7 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -7,6 +7,12 @@
+ 
+ #define LLAMA_MAX_SEQ 256
+ 
++enum llama_layer_input : uint8_t {
++    LLAMA_LAYER_INPUT_NONE,
++    LLAMA_LAYER_INPUT_DEFAULT,
++    LLAMA_LAYER_INPUT_ATTN_MIX,
++};
++
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
+     uint32_t n_ctx_seq;       // context for a single sequence
+@@ -59,7 +65,7 @@ struct llama_cparams {
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
+ 
+-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
++    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index e14fd2a..4c1fceb 100644
 --- a/src/llama-graph.cpp
@@ -1380,10 +1715,31 @@ index e2e9ada..d197f21 100644
      ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 6dd9c2a..7cb26d0 100644
+index 6dd9c2a..515705f 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -677,7 +677,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -505,7 +505,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const auto capture = cparams.embeddings_layer_inp[il];
++        if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -523,6 +524,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_attn_down_inject,
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (capture == LLAMA_LAYER_INPUT_ATTN_MIX) {
++            res->t_layer_inp[il] = cur;
++            cb(cur, "layer_inp", il);
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+@@ -677,7 +682,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -1403,3 +1759,205 @@ index 6dd9c2a..7cb26d0 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d..cf521dd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -230,6 +230,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+ endif()
+ 
+ llama_build(test-llama-archs.cpp)
++llama_test(test-llama-archs NAME test-qwen4-layer-capture LABEL behavior ARGS --qwen4-capture)
+ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+     llama_build(test-fp8.cpp)
+     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
+@@ -306,6 +307,12 @@ llama_test_cmd(python3
+     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+ )
++llama_test_cmd(python3
++    NAME test-conversion-vocab
++    LABEL "python behavior"
++    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
++    ARGS -m unittest discover -s tests -p test_conversion_vocab.py -v
++)
+ llama_test_cmd(python3
+     NAME test-kv-cache-scales
+     LABEL "python behavior"
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 479b5d2..fc14bf3 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -189,6 +189,7 @@ static void usage(char ** argv) {
+     LOG("  -v <N>                   Set log verbosity level\n");
+     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
++    LOG("  --qwen4-capture           Check Qwen4 layer features with fixed weights (CPU only)\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+@@ -2039,6 +2040,75 @@ static bool add_rpc_devices(const std::string & endpoints) {
+     return true;
+ }
+ 
++// Zero block weights keep the residual equal to the token embedding. The attention gate is sigmoid(0).
++static void fill_qwen4_capture_tensor(ggml_tensor * t, void *) {
++    float value = 0.0f;
++    if (strcmp(t->name, "token_embd.weight") == 0) {
++        value = 1.0f;
++    } else if (strstr(t->name, ".hc_attn_norm.weight") != nullptr) {
++        int layer;
++        GGML_ASSERT(sscanf(t->name, "blk.%d", &layer) == 1);
++        value = float(layer + 1);
++    }
++
++    if (value == 0.0f) {
++        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
++    } else if (t->type == GGML_TYPE_F32) {
++        std::vector<float> data(ggml_nelements(t), value);
++        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++    } else {
++        GGML_ASSERT(t->type == GGML_TYPE_F16);
++        std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(value));
++        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++    }
++}
++
++static int test_qwen4_capture() {
++    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false, 40);
++    auto mp = llama_model_default_params();
++    ggml_backend_dev_t cpu_only[] = { nullptr };
++    mp.devices = cpu_only;
++    mp.n_gpu_layers = 0;
++    llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_qwen4_capture_tensor, nullptr, mp));
++    GGML_ASSERT(model);
++    auto cp = llama_context_default_params();
++    cp.n_ctx = cp.n_batch = cp.n_ubatch = 8;
++    cp.n_threads = cp.n_threads_batch = 1;
++    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
++    GGML_ASSERT(ctx);
++
++    const int layers[] = {20, 24, 28, 32, 36};
++    const int n_embd = llama_model_n_embd(model.get());
++    llama_set_embeddings_layer_inp(ctx.get(), 21, true);
++    for (int pass = 0; pass < 3; ++pass) {
++        for (int layer : layers) {
++            if (pass == 2) {
++                llama_set_embeddings_layer_inp(ctx.get(), layer, true);
++            } else {
++                llama_set_embeddings_layer_inp_for_draft(ctx.get(), layer,
++                        pass == 1 ? LLAMA_DFLASH_VARIANT_DFLASH2 : LLAMA_DFLASH_VARIANT_DFLASH);
++            }
++        }
++        common_batch batch(ctx.get());
++        batch.add(1, pass, 0, true);
++        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++        const float * regular = llama_get_embeddings_layer_inp(ctx.get(), 21);
++        GGML_ASSERT(regular && std::abs(regular[0] - 1.0f) < 1e-4f);
++        for (int layer : layers) {
++            const float * row = llama_get_embeddings_layer_inp(ctx.get(), layer);
++            GGML_ASSERT(row);
++            const float expected = pass == 1 ? 0.5f * (layer + 1) / std::sqrt(1.0f + 1e-5f) : 1.0f;
++            for (int i = 0; i < n_embd; ++i) {
++                if (!(std::abs(row[i] - expected) < 1e-4f)) {
++                    LOG_ERR("Qwen4 capture pass %d, layer %d, column %d: expected %f, got %f\n", pass, layer, i, expected, row[i]);
++                    return 1;
++                }
++            }
++        }
++    }
++    return 0;
++}
++
+ int main(int argc, char ** argv) {
+     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
+     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
+@@ -2060,6 +2130,9 @@ int main(int argc, char ** argv) {
+         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+             usage(argv);
+             return 0;
++        } else if (strcmp(argv[i], "--qwen4-capture") == 0) {
++            common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
++            return test_qwen4_capture();
+         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
+             if (i + 1 < argc) {
+                 const std::string arch_name = argv[++i];
+diff --git a/tests/test_conversion_vocab.py b/tests/test_conversion_vocab.py
+new file mode 100644
+index 0000000..dd4965e
+--- /dev/null
++++ b/tests/test_conversion_vocab.py
+@@ -0,0 +1,73 @@
++"""Test vocabulary export with local tokenizers and no model weights."""
++
++import json
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from tokenizers import Tokenizer
++from tokenizers.models import BPE
++
++from conversion.base import TextModel, gguf
++from conversion.qwen import DFlashModel
++from conversion.qwen4exp import Qwen4ExpTextModel
++
++
++class TestQwen4VocabConversion(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.path = Path(directory.name)
++        self.target = self.path / "target"
++        self.target.mkdir()
++        (self.target / "config.json").write_text(json.dumps({
++            "model_type": "qwen4exp",
++            "architectures": ["Qwen4ExpForCausalLM"],
++            "num_hidden_layers": 1,
++            "mtp_num_hidden_layers": 1,
++            "vocab_size": 4,
++            "bos_token_id": 1,
++            "eos_token_id": 2,
++        }), encoding="utf-8")
++        compat = self.target / "tokenizer-compat"
++        compat.mkdir()
++        self.write_tokenizer(compat, "compat")
++
++    def write_tokenizer(self, path, token):
++        vocab = {"a": 0, "b": 1, "ab": 2, token: 3}
++        Tokenizer(BPE(vocab=vocab, merges=[("a", "b")], ignore_merges=True)).save(str(path / "tokenizer.json"))
++        (path / "tokenizer_config.json").write_text('{"tokenizer_class": "TokenizersBackend"}', encoding="utf-8")
++
++    def check_vocab(self, model, token):
++        model_dir = model.dir_model
++        # A tiny tokenizer cannot reproduce Qwen3.5's full-vocabulary fingerprint.
++        with patch.object(TextModel, "get_vocab_base_pre", return_value="qwen35"):
++            model.set_vocab()
++        kv = model.gguf_writer.kv_data[0]
++        self.assertEqual(kv["tokenizer.ggml.pre"].value, "qwen4")
++        self.assertEqual(kv["tokenizer.ggml.tokens"].value, ["a", "b", "ab", token])
++        self.assertEqual(kv["tokenizer.ggml.bos_token_id"].value, 1)
++        self.assertEqual(kv["tokenizer.ggml.eos_token_id"].value, 2)
++        self.assertEqual(model.dir_model, model_dir)
++
++    def test_target_prefers_root_tokenizer(self):
++        self.write_tokenizer(self.target, "root")
++        model = Qwen4ExpTextModel(self.target, gguf.LlamaFileType.MOSTLY_F16, self.path / "target.gguf")
++        self.check_vocab(model, "root")
++
++    def test_draft_reads_compat_tokenizer(self):
++        draft = self.path / "draft"
++        draft.mkdir()
++        (draft / "config.json").write_text(json.dumps({
++            "model_type": "dflash",
++            "architectures": ["DFlash2DraftModel"],
++            "num_hidden_layers": 1,
++            "vocab_size": 4,
++        }), encoding="utf-8")
++        model = DFlashModel(draft, gguf.LlamaFileType.MOSTLY_F16, self.path / "draft.gguf", target_model_dir=self.target)
++        self.check_vocab(model, "compat")
++
++
++if __name__ == "__main__":
++    unittest.main()

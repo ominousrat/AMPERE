@@ -107,3 +107,23 @@ class TestQuantize(unittest.TestCase):
             if new != cur: self.assertIn(cur, ("q8_0", "q6_K", "q5_K", "bf16", "f16", "f32"), name)
             if cur in ("iq4_xs", "q4_K", "iq4_nl"): self.assertEqual(new, cur, name)   # never re-quantized sideways
             if "per_layer_token_embd" in name: self.assertEqual(new, cur)
+
+class DFlash2(unittest.TestCase):
+    def test_replaces_mtp_and_takes_its_vram(self):
+        import os, tempfile
+        p = load_profiles()["qwen4_35b_a3b"]
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as d:
+            d.truncate(430 * 2**20)   # Q8_0 draft size
+            mtp = make_plan(p, HW, UserConfig(), "m"); d2 = make_plan(p, HW, UserConfig(dflash2=d.name), "m")
+            self.assertNotIn("draft-mtp", d2.flags); self.assertIn("draft-dflash2", d2.flags)
+            self.assertEqual(d2.flags[d2.flags.index("-md") + 1], d.name)
+            self.assertEqual(d2.flags[d2.flags.index("--spec-draft-n-max") + 1], "4")
+            self.assertEqual(d2.flags[d2.flags.index("--spec-draft-n-ubatch") + 1], "128")
+            self.assertEqual(d2.flags[d2.flags.index("-devd") + 1], "Vulkan0")
+            self.assertNotIn("LLAMA_MTP_DRAFT_VOCAB", d2.env)
+            # draft 0.42 + 0.24 GiB vs MTP 0.33 + 0.08 GiB: the bank shrinks by ~0.25 GiB
+            self.assertTrue(0 < mtp.cache_mib - d2.cache_mib <= 512)
+            with self.assertRaises(ValueError): make_plan(p, HW, UserConfig(dflash2=d.name, dflash2_n_max=8), "m")
+    def test_generic_profile_refuses(self):
+        p = load_profiles()["generic"]
+        with self.assertRaises(ValueError): make_plan(p, HW, UserConfig(dflash2=__file__), "m")

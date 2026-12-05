@@ -37,6 +37,7 @@ Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 
 `ampere run` options:
 - `--ctx N` sets the context length.
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
+- `--dflash2` uses DFlash2 block drafts instead of MTP (see below). `--dflash2-n-max N` (1–7, default 4) sets the draft length.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.
 - `--ubatch N` sets the prompt-processing batch (default 1024). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
 - `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
@@ -45,6 +46,20 @@ Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5).
 
 Use `plan` instead of `run` to print the command without starting it.
+
+## DFlash2 speculative decoding
+
+DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). It reads hidden states from five of the target's layers and proposes up to 7 tokens per step; the target verifies them, so the output is unchanged.
+
+```bash
+./ampere.sh dflash2                                   # once: downloads the draft (~0.8 GB) + Qwen4 tokenizer, converts to Q8_0 in ~/models-ampere
+./ampere.sh run ~/models-ampere/<model>-00001-of-00002.gguf --dflash2
+```
+
+- The draft is converted with the pinned llama.cpp converter (in a private venv, `~/.cache/ampere/convert-venv`), so it always matches the engine. Don't use downloaded DFlash2 GGUFs: several were made with converters that don't match.
+- Speed on the IQ4_XS + q4_K-dense file (6 prompts, 400 tokens): through `ampere run` with thinking on, **94–96 t/s vs 89–92 for MTP**. Without thinking it's a tie on average (89.6 vs 88.7 t/s), with a big split by task: code and math 105–115 t/s (MTP 87–99), prose 66–90 (MTP 81–93).
+- It needs 0.66 GiB of VRAM against MTP's 0.41, so the expert bank is about 256 MiB smaller. It replaces MTP; n-gram drafting still runs first.
+- It only works on Vulkan/HIP builds with patch 0002, which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
 
 ## Re-quantizing to 4 bit
 

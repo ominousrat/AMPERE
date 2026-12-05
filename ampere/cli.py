@@ -19,6 +19,9 @@ def main():
         s.add_argument("--ubatch", type=int, default=0, help="prompt-processing batch (-ub); profile default 1024; 2048 = faster prompts, smaller expert cache")
         s.add_argument("--spec-ngram", default=None, choices=["off", "ngram-mod", "ngram-simple", "ngram-map-k"],
                        help="n-gram self-speculation tried before MTP (profile default; helps when output copies the prompt)")
+        s.add_argument("--dflash2", nargs="?", const="auto", default=None, metavar="DRAFT_GGUF",
+                       help="DFlash2 block drafts instead of MTP (faster on code/math, slower on prose); draft from ./ampere.sh dflash2")
+        s.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (1..7, profile default 4)")
     o = a.parse_args()
     if o.cmd == "profile" and o.action == "list":
         for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
@@ -27,9 +30,16 @@ def main():
     if o.cmd == "profile":
         bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
         print("OK: profile assertions match the file" if not bad else "MISMATCH:\n  " + "\n  ".join(bad)); return 1 if bad else 0
+    if o.dflash2:
+        from ampere.dflash2 import find_draft, check_draft
+        if o.dflash2 == "auto":
+            o.dflash2 = find_draft(prof, o.gguf)
+            if not o.dflash2: print("no DFlash2 draft found for this model: run ./ampere.sh dflash2 first", file=sys.stderr); return 1
+        bad = check_draft(prof, o.dflash2)
+        if bad: print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
     hw = detect(); plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,
         mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2),
-        ubatch=o.ubatch, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")), o.gguf)
+        ubatch=o.ubatch, dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")), o.gguf)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", {"hip": "ROCm0", "vulkan": "Vulkan0"}[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
