@@ -1,0 +1,804 @@
+// AMPERE engine: a model-specific HIP inference engine for Qwen4-35B-A3B (qwen4exp) on RDNA4.
+// No ggml / llama.cpp at runtime. See docs/decisions/ADR-0002-custom-hip-engine.md.
+#include "engine.hpp"
+#include "gguf.hpp"
+#include "kernels.hpp"
+#include "mega.hpp"
+
+#include <algorithm>
+#include <sys/mman.h>
+#include <chrono>
+#include <cmath>
+#include <map>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#define HC(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { fprintf(stderr, "HIP error %s at %s:%d: %s\n", hipGetErrorString(e_), __FILE__, __LINE__, #x); abort(); } } while (0)
+
+namespace {
+
+const float kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+float fp16_to_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    float v;
+    if (e == 0) v = std::ldexp((float) m, -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else v = std::ldexp((float) (m | 0x400), (int) e - 25);
+    return s ? -v : v;
+}
+
+void scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+void deq_q5_k(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 176) {
+        const float d = fp16_to_f32(*(const uint16_t *) b), mn = fp16_to_f32(*(const uint16_t *) (b + 2));
+        const uint8_t * sc = b + 4, * qh = b + 16, * ql = b + 48;
+        int is = 0; uint8_t u1 = 1, u2 = 2, s, m;
+        for (int j = 0; j < 256; j += 64) {
+            scale_min_k4(is, sc, s, m); const float d1 = d * s, m1 = mn * m;
+            scale_min_k4(is + 1, sc, s, m); const float d2 = d * s, m2 = mn * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+            ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+        }
+    }
+}
+
+void deq_iq4_nl(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 32; ++i, b += 18) {
+        const float d = fp16_to_f32(*(const uint16_t *) b);
+        for (int j = 0; j < 16; ++j) { y[j] = d * kv_iq4nl[b[2 + j] & 0xf]; y[j + 16] = d * kv_iq4nl[b[2 + j] >> 4]; }
+        y += 32;
+    }
+}
+
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+}  // namespace
+
+struct Mat {           // a device matrix (one or more GGUF tensors stacked by rows)
+    uint8_t * d = nullptr;
+    int type = 0, K = 0, rows = 0;
+    size_t rb = 0;
+};
+
+struct Layer {
+    bool recr = false, ple = false;
+    // hyper-connection mixers
+    float * hc_attn_norm, * hc_ffn_norm;
+    Mat hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;
+    // gated delta net
+    Mat qkvz_ba, ssm_out;
+    float * conv_w = nullptr, * dt = nullptr, * ssm_a = nullptr, * ssm_norm = nullptr;
+    float * conv_state = nullptr, * state = nullptr;
+    // attention
+    Mat wqkv, wo;
+    float * q_norm = nullptr, * k_norm = nullptr;
+    __half * kc = nullptr, * vc = nullptr;
+    // ffn
+    Mat router;   // F32 [n_expert + 1 rows]: router, shared-expert gate
+    Mat sh_gate, sh_up, sh_down;
+    int te_gu = 0, te_d = 0; size_t rbe_gu = 0, rbe_d = 0;
+    const uint8_t ** gtab = nullptr, ** utab = nullptr, ** dtab = nullptr;  // device tables [n_expert]
+    // ple
+    Mat ple_kv; float * ple_nk = nullptr, * ple_nq = nullptr, * ple_nc = nullptr; __half * ple_cw = nullptr; float * ple_hist = nullptr;
+};
+
+using Inputs = mk::Inputs;
+
+struct ae_engine {
+    gguf::File f;
+    // hparams
+    int n_embd = 2048, hc = 4, n_layer = 40, n_vocab = 0, n_expert = 256, n_used = 8, n_ff_exp = 512, n_ff_sh = 512;
+    int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64, ssm_nk = 16, ssm_nv = 32, ssm_dk = 128, conv_k = 4, hc_lo = 256;
+    float eps = 1e-6f, rope_base = 1e7f;
+    int ctx = 4096, attn_splits = 16;
+    // ple
+    int ple_layer = 1, ple_ngram = 3, ple_per_gram = 8, ple_heads = 16, ple_dim = 128, ple_kern = 4; int64_t ple_eos = 0;
+    std::vector<int64_t> ple_mult, ple_off, ple_vocab;
+    const gguf::Tensor * t_ple = nullptr, * t_embd = nullptr;
+    std::vector<int> history;  // tokens fed so far (for the PLE n-grams)
+
+    std::vector<Layer> L;
+    float * hc_head_norm = nullptr; Mat head_down, head_up, output;
+
+    // scratch
+    float * res, * xn, * li_a, * li_f, * gate, * xm, * big, * conv_out, * gdn_o, * gdn_out, * blk_out, * qbuf, * part, * attn_out;
+    float * logits_r, * wts, * h, * ffn_out, * logits; int * ids; unsigned * counts;
+    Inputs * in = nullptr; Inputs * in_d = nullptr;
+    std::vector<float> logits_host;
+
+    hipStream_t st;
+    hipGraphExec_t g_full = nullptr, g_nohead = nullptr;
+    bool use_graph = true, use_mega = true; int mega_blocks = 0;
+    mk::Glob mg{}; mk::LayerD * Ld = nullptr; float * res1 = nullptr, * ple_kv = nullptr, * moe_w = nullptr; int * moe_ids = nullptr;
+    unsigned long long * amax = nullptr; unsigned * bar = nullptr;
+    std::vector<void *> dev_allocs; std::vector<void *> host_allocs;
+    size_t dev_bytes = 0, bank_bytes = 0, cold_bytes = 0; int n_hot = 0, n_cold = 0;
+    std::string model_path;
+    void (*dump_layer)(ae_engine *, int) = nullptr;
+    // AE_PROFILE=1: time launch groups with events (no graph), printed at exit
+    bool prof = false;
+    struct PE { const char * name; hipEvent_t a, b; };
+    std::vector<PE> pev; size_t pev_n = 0;
+    std::map<std::string, std::pair<double, long>> ptime;
+    const char * pcur = nullptr;
+    void P(const char * name) {
+        if (!prof) return;
+        if (pcur) { HC(hipEventRecord(pev[pev_n - 1].b, st)); }
+        pcur = name;
+        if (!name) return;
+        if (pev_n == pev.size()) { PE e{}; HC(hipEventCreate(&e.a)); HC(hipEventCreate(&e.b)); pev.push_back(e); }
+        pev[pev_n].name = name; HC(hipEventRecord(pev[pev_n].a, st)); ++pev_n;
+    }
+    void P_collect() {
+        if (!prof) return;
+        P(nullptr);
+        HC(hipStreamSynchronize(st));
+        for (size_t i = 0; i < pev_n; ++i) { float ms; HC(hipEventElapsedTime(&ms, pev[i].a, pev[i].b)); auto & t = ptime[pev[i].name]; t.first += ms; t.second++; }
+        pev_n = 0;
+    }
+    void P_print(int steps) {
+        if (!prof || steps == 0) return;
+        double tot = 0; for (auto & [k, v] : ptime) tot += v.first;
+        std::vector<std::pair<double, std::string>> v; for (auto & [k, x] : ptime) v.push_back({x.first, k});
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "ae profile (%d steps, %.3f ms/step in kernels):\n", steps, tot / steps);
+        for (auto & [ms, k] : v) fprintf(stderr, "  %-14s %8.3f ms/step %5.1f%%  (%ld launches)\n", k.c_str(), ms / steps, 100 * ms / tot, ptime[k].second / steps);
+    }
+    int prof_steps = 0;
+
+    template <class T> T * dalloc(size_t n) {
+        void * p; HC(hipMalloc(&p, n * sizeof(T))); HC(hipMemset(p, 0, n * sizeof(T)));
+        dev_allocs.push_back(p); dev_bytes += n * sizeof(T); return (T *) p;
+    }
+    void * dupload(const void * src, size_t n) {
+        void * p; HC(hipMalloc(&p, n)); HC(hipMemcpy(p, src, n, hipMemcpyHostToDevice)); dev_allocs.push_back(p); dev_bytes += n; return p;
+    }
+    float * f32(const std::string & name) {
+        const auto & t = f.need(name);
+        if (t.type != gguf::F32) throw std::runtime_error(name + " is not F32");
+        return (float *) dupload(t.data, t.nbytes);
+    }
+    // stack tensors with the same type and row length into one device matrix
+    Mat mat(std::initializer_list<std::string> names) {
+        Mat m; size_t tot = 0; std::vector<const gguf::Tensor *> ts;
+        for (auto & n : names) { ts.push_back(&f.need(n)); }
+        m.type = ts[0]->type; m.K = (int) ts[0]->ne[0]; m.rb = gguf::row_bytes(m.type, m.K);
+        for (auto * t : ts) {
+            if ((int) t->type != m.type || t->ne[0] != m.K) throw std::runtime_error("cannot stack " + t->name);
+            tot += t->nbytes; m.rows += (int) t->nrows();
+        }
+        HC(hipMalloc(&m.d, tot)); dev_allocs.push_back(m.d); dev_bytes += tot;
+        size_t o = 0;
+        for (auto * t : ts) { HC(hipMemcpy(m.d + o, t->data, t->nbytes, hipMemcpyHostToDevice)); o += t->nbytes; }
+        return m;
+    }
+    void mv(const Mat & m, const float * x, float * y, float alpha = 1.f, int accum = 0, int silu_x = 0, int rows = -1) {
+        k::launch_matvec(st, m.type, m.d, m.rb, m.K, x, y, rows < 0 ? m.rows : rows, alpha, accum, silu_x);
+    }
+
+    void load(const std::string & path, int ctx_, double reserve_gib);
+    void place_experts(double reserve_gib);
+    // adaptive expert cache (megakernel path): VRAM slots + pinned slots, moves applied between steps
+    struct Pend { int id, vs, victim, ps, stage; hipEvent_t ev; };
+    size_t x_per = 0, x_sg = 0, x_chunk = 1; std::vector<uint8_t *> x_bank; uint8_t * x_cold_h = nullptr, * x_cold_d = nullptr;
+    std::vector<int> x_vslot, x_pslot; std::vector<char> x_busy; std::vector<float> x_score; std::vector<int> x_spare, x_spare_next; std::vector<Pend> x_pend;
+    std::vector<hipEvent_t> x_events; hipStream_t x_cs = nullptr; bool x_on = false; int x_inflight = 64; float x_decay = 0.99f, x_hyst = 0.0f;
+    long x_hits = 0, x_miss = 0, x_prom = 0; int x_steps = 0;
+    uint8_t * x_vptr(int s) const { return x_bank[s / x_chunk] + (s % x_chunk) * x_per; }
+    void x_upd(int id, const uint8_t * base) {
+        if (in->n_upd >= 64) throw std::runtime_error("expert table update overflow");
+        in->upd[in->n_upd++] = mk::TabUpd{id / n_expert, id % n_expert, (unsigned long long) base};
+    }
+    void cache_step();
+    int prefetch_on = getenv("AE_PREFETCH") ? atoi(getenv("AE_PREFETCH")) : 1;
+    double st_t[4] = {}; long st_n = 0;   // host time per step: inputs, launch, kernel wait, cache bookkeeping
+    void cache_print() const {
+        if (x_hits + x_miss) fprintf(stderr, "ae: expert cache %.1f%% hits (%.1f misses/token), %ld promotions\n",
+                                     100.0 * x_hits / (x_hits + x_miss), (double) x_miss / std::max(1, x_steps), x_prom);
+        if (st_n) fprintf(stderr, "ae: host us/step: inputs %.1f, launch %.1f, kernel wait %.1f, cache %.1f\n", 1e6 * st_t[0] / st_n,
+                          1e6 * st_t[1] / st_n, 1e6 * st_t[2] / st_n, 1e6 * st_t[3] / st_n);
+    }
+    void record(bool head);
+    void build_graphs();
+    void build_mega();
+    std::vector<double> tr_sum = std::vector<double>(32, 0.0); std::vector<long> tr_n = std::vector<long>(32, 0); int tr_steps = 0;
+    unsigned long long * trace_h = nullptr;
+    static constexpr size_t TRN = 4096 + 2048 * 256;
+    std::vector<double> tr_amin = std::vector<double>(32, 0.0), tr_amax = tr_amin, tr_amean = tr_amin;
+    std::vector<long> tr_last = std::vector<long>(256, 0);
+    std::vector<int> lay_miss = std::vector<int>(64, 0);
+    double tr_mt[6] = {}; long tr_mn[6] = {}; double tr_dint[20 * 12] = {};
+    void trace_collect() {
+        HC(hipMemcpy(trace_h, mg.trace, TRN * 8, hipMemcpyDeviceToHost));
+        const int G = std::min(mega_blocks, 256);
+        int n_gu = 0, n_dn = 0;
+        for (int i = 1; i < 2048; ++i) {
+            if (trace_h[2 * i + 1] == 0 || trace_h[2 * i + 1] < trace_h[2 * i - 1]) break;
+            const int ph = (int) trace_h[2 * i];
+            const double t0 = (double) trace_h[2 * i - 1];
+            tr_sum[ph] += (trace_h[2 * i + 1] - t0) / 100.0;   // 100 MHz -> us
+            tr_n[ph]++;
+            const unsigned long long * a = trace_h + 4096 + (size_t) i * 256;
+            double mn = 1e30, mx = -1e30, sum = 0; int last = 0;
+            for (int b = 0; b < G; ++b) { const double v = (a[b] - t0) / 100.0; mn = std::min(mn, v); sum += v; if (v > mx) { mx = v; last = b; } }
+            tr_amin[ph] += mn; tr_amax[ph] += mx; tr_amean[ph] += sum / G; tr_last[last]++;
+            if (ph == 14 || ph == 15) {   // gate_up / down by the number of host-resident experts of the layer
+                const int il = ph == 14 ? n_gu++ : n_dn++;
+                const int m = il < n_layer ? std::min(lay_miss[il], 2) : 0;
+                tr_mt[(ph - 14) * 3 + m] += (trace_h[2 * i + 1] - t0) / 100.0; tr_mn[(ph - 14) * 3 + m]++;
+            }
+        }
+        {   // down-phase internal stamps of block 1 (accumulated over the layers): deltas
+            for (int ph = 0; ph < 20; ++ph) {
+                const unsigned long long * tp = trace_h + 4096 + 2047 * 256 + ph * 12;
+                for (int k = 1; k < 12 && tp[k]; ++k) tr_dint[ph * 12 + k] += (double) (tp[k] - tp[k - 1]) / 100.0;
+            }
+        }
+        HC(hipMemset(mg.trace, 0, TRN * 8));
+        ++tr_steps;
+    }
+    void trace_print() {
+        if (!tr_steps) return;
+        static const char * nm[] = {"start", "ple", "hc_down_attn", "hc_up_attn", "gdn_qkvz", "gdn_core", "gdn_out", "attn_qkv", "attn_prep",
+                                    "attn_split", "attn_out", "hc_down_ffn", "hc_up_ffn", "router", "topk+gate_up", "down", "head_hc_down",
+                                    "head_hc_up", "output"};
+        double tot = 0; for (int i = 0; i < 19; ++i) tot += tr_sum[i];
+        fprintf(stderr, "ae trace (%d steps, %.3f ms/step):\n", tr_steps, tot / tr_steps / 1000);
+        for (int i = 0; i < 19; ++i) if (tr_n[i]) fprintf(stderr, "  %-14s %7.3f ms/step %5.1f%%  %6.2f us/phase\n", nm[i], tr_sum[i] / tr_steps / 1000,
+                                                       100 * tr_sum[i] / tot, tr_sum[i] / tr_n[i]);
+        fprintf(stderr, "  block arrival after phase start (us): min / mean / max\n");
+        for (int i = 0; i < 19; ++i) if (tr_n[i]) fprintf(stderr, "  %-14s %7.2f %7.2f %7.2f\n", nm[i], tr_amin[i] / tr_n[i], tr_amean[i] / tr_n[i], tr_amax[i] / tr_n[i]);
+        for (int p = 0; p < 2; ++p) {
+            fprintf(stderr, "  %s by host experts in the layer:", p ? "down" : "gate_up");
+            for (int m = 0; m < 3; ++m) if (tr_mn[p * 3 + m]) fprintf(stderr, "  %d%s: %.2f us (%.1f%%)", m, m == 2 ? "+" : "", tr_mt[p * 3 + m] / tr_mn[p * 3 + m], 100.0 * tr_mn[p * 3 + m] / (tr_mn[p * 3] + tr_mn[p * 3 + 1] + tr_mn[p * 3 + 2]));
+            fprintf(stderr, "\n");
+        }
+        for (int ph = 0; ph < 19; ++ph) {
+            if (tr_dint[ph * 12 + 1] == 0) continue;
+            fprintf(stderr, "  %-14s internals (block 1, us/phase):", nm[ph]);
+            for (int k = 1; k < 12; ++k) fprintf(stderr, " %.2f", tr_dint[ph * 12 + k] / tr_n[ph]);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "  last-arriving block counts:");
+        for (int b = 0; b < 256; ++b) if (tr_last[b]) fprintf(stderr, " %d:%ld", b, tr_last[b]);
+        fprintf(stderr, "\n");
+    }
+    void set_inputs(int tok);
+    int step(int tok, bool head);
+    void save_counts();
+    std::string counts_path() const;
+};
+
+std::string ae_engine::counts_path() const {
+    std::string b = model_path.substr(model_path.find_last_of('/') + 1);
+    auto p = b.find("-00001-of-"); if (p != std::string::npos) b = b.substr(0, p);
+    if (b.size() > 5 && b.substr(b.size() - 5) == ".gguf") b = b.substr(0, b.size() - 5);
+    const char * home = getenv("HOME");
+    return std::string(home ? home : ".") + "/.cache/ampere/engine-" + b + "-counts.bin";
+}
+
+void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
+    model_path = path;
+    const double t0 = now();
+    f.open(path);
+    if (f.getv("general.architecture") == nullptr || f.getv("general.architecture")->s != "qwen4exp")
+        throw std::runtime_error("not a qwen4exp model");
+    const std::string a = "qwen4exp.";
+    n_embd = (int) f.geti(a + "embedding_length");
+    hc = (int) f.geti(a + "hyper_connection.count");
+    hc_lo = (int) f.geti(a + "hyper_connection.low_rank");
+    n_layer = (int) f.geti(a + "block_count") - (int) f.geti(a + "nextn_predict_layers", 0);
+    n_expert = (int) f.geti(a + "expert_count"); n_used = (int) f.geti(a + "expert_used_count");
+    n_ff_exp = (int) f.geti(a + "expert_feed_forward_length"); n_ff_sh = (int) f.geti(a + "expert_shared_feed_forward_length");
+    n_head = (int) f.geti(a + "attention.head_count"); n_kv = (int) f.geti(a + "attention.head_count_kv");
+    head_dim = (int) f.geti(a + "attention.key_length"); n_rot = (int) f.geti(a + "rope.dimension_count");
+    rope_base = (float) f.getf(a + "rope.freq_base"); eps = (float) f.getf(a + "attention.layer_norm_rms_epsilon");
+    ssm_dk = (int) f.geti(a + "ssm.state_size"); ssm_nk = (int) f.geti(a + "ssm.group_count"); ssm_nv = (int) f.geti(a + "ssm.time_step_rank");
+    conv_k = (int) f.geti(a + "ssm.conv_kernel");
+    ple_ngram = (int) f.geti(a + "ple.ngram_size"); ple_per_gram = (int) f.geti(a + "ple.heads_per_ngram");
+    ple_kern = (int) f.geti(a + "ple.conv_kernel"); ple_eos = f.geti(a + "ple.eos_token_id");
+    ple_dim = (int) f.geti(a + "embedding_length_per_layer_input");
+    ple_mult = f.getv(a + "ple.layer_multipliers")->ai; ple_off = f.getv(a + "ple.head_offsets")->ai; ple_vocab = f.getv(a + "ple.head_vocab_sizes")->ai;
+    ple_heads = (int) ple_off.size();
+    ple_layer = (int) f.getv(a + "ple.layers")->ai.at(0);
+    const auto & recr = f.getv(a + "attention.recurrent_layers")->ai;
+    if (n_embd != 2048 || hc != 4 || ssm_dk != 128 || head_dim != 256 || n_ff_exp != 512 || ple_heads * ple_dim != n_embd)
+        throw std::runtime_error("unexpected qwen4exp shape: the engine is specialised for Qwen4-35B-A3B");
+    ctx = ctx_;
+    t_embd = &f.need("token_embd.weight"); t_ple = &f.need("per_layer_token_embd.weight");
+    n_vocab = (int) t_embd->ne[1];
+    if (t_embd->type != gguf::Q5_K && t_embd->type != gguf::Q4_K) { /* host dequant only does Q5_K now */ }
+    if (t_embd->type != gguf::Q5_K) throw std::runtime_error("token_embd type not supported yet");
+    if (t_ple->type != gguf::IQ4_NL) throw std::runtime_error("per_layer_token_embd type not supported yet");
+    {   // random row gathers: no readahead around each fault
+        const uintptr_t a = (uintptr_t) t_ple->data, pg = a & ~(uintptr_t) 4095;
+        madvise((void *) pg, a + t_ple->nbytes - pg, MADV_RANDOM);
+    }
+
+    HC(hipSetDevice(0));
+    HC(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+
+    L.resize(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        Layer & l = L[il]; const std::string p = "blk." + std::to_string(il) + ".";
+        l.recr = recr.at(il) != 0; l.ple = il == ple_layer;
+        l.hc_attn_norm = f32(p + "hc_attn_norm.weight"); l.hc_ffn_norm = f32(p + "hc_ffn_norm.weight");
+        l.hc_attn_di = mat({p + "hc_attn_down_inject.weight"}); l.hc_attn_up = mat({p + "hc_attn_up.weight"});
+        l.hc_ffn_di = mat({p + "hc_ffn_down_inject.weight"}); l.hc_ffn_up = mat({p + "hc_ffn_up.weight"});
+        if (l.recr) {
+            l.qkvz_ba = mat({p + "attn_qkv_gate.weight", p + "ssm_beta_alpha.weight"});
+            l.ssm_out = mat({p + "ssm_out.weight"});
+            l.conv_w = f32(p + "ssm_conv1d.weight"); l.dt = f32(p + "ssm_dt.bias"); l.ssm_a = f32(p + "ssm_a");
+            l.ssm_norm = f32(p + "ssm_norm.weight");
+            const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+            l.conv_state = dalloc<float>((size_t) 2 * (conv_k - 1) * nch);   // [parity][k-1][nch]
+            l.state = dalloc<float>((size_t) ssm_nv * ssm_dk * ssm_dk);
+        } else {
+            l.wqkv = mat({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
+            l.wo = mat({p + "attn_output.weight"});
+            l.q_norm = f32(p + "attn_q_norm.weight"); l.k_norm = f32(p + "attn_k_norm.weight");
+            l.kc = dalloc<__half>((size_t) ctx * n_kv * head_dim); l.vc = dalloc<__half>((size_t) ctx * n_kv * head_dim);
+        }
+        l.router = mat({p + "ffn_gate_inp.weight", p + "ffn_gate_inp_shexp.weight"});
+        l.sh_gate = mat({p + "ffn_gate_shexp.weight"}); l.sh_up = mat({p + "ffn_up_shexp.weight"}); l.sh_down = mat({p + "ffn_down_shexp.weight"});
+        if (l.ple) {
+            l.ple_kv = mat({p + "ple_key.weight", p + "ple_value.weight"});
+            l.ple_nk = f32(p + "ple_norm_key.weight"); l.ple_nq = f32(p + "ple_norm_query.weight"); l.ple_nc = f32(p + "ple_norm_conv.weight");
+            const auto & cw = f.need(p + "ple_conv1d.weight");
+            if (cw.type != gguf::F16) throw std::runtime_error("ple_conv1d is not F16");
+            l.ple_cw = (__half *) dupload(cw.data, cw.nbytes);
+            l.ple_hist = dalloc<float>((size_t) (ple_kern - 1) * ple_ngram * hc * n_embd);
+        }
+    }
+    hc_head_norm = f32("output_hc_norm.weight");
+    head_down = mat({"output_hc_down.weight"}); head_up = mat({"output_hc_up.weight"});
+    output = mat({"output.weight"});
+
+    const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+    res = dalloc<float>(hc * n_embd); xn = dalloc<float>(hc * n_embd); gate = dalloc<float>(hc * n_embd);
+    li_a = dalloc<float>(hc_lo + hc); li_f = dalloc<float>(hc_lo + hc); xm = dalloc<float>(n_embd);
+    big = dalloc<float>(16384); conv_out = dalloc<float>(nch); gdn_o = dalloc<float>(ssm_nv * ssm_dk); gdn_out = dalloc<float>(ssm_nv * ssm_dk);
+    blk_out = dalloc<float>(n_embd); qbuf = dalloc<float>(n_head * head_dim);
+    part = dalloc<float>((size_t) n_head * attn_splits * (head_dim + 2)); attn_out = dalloc<float>(n_head * head_dim);
+    logits_r = dalloc<float>(n_expert + 1); wts = dalloc<float>(n_used + 1); ids = dalloc<int>(n_used);
+    h = dalloc<float>((n_used + 1) * 2 * n_ff_exp); ffn_out = dalloc<float>(n_embd); logits = dalloc<float>(n_vocab);
+    counts = dalloc<unsigned>((size_t) n_layer * n_expert);
+    HC(hipHostMalloc((void **) &in, sizeof(Inputs), hipHostMallocMapped)); memset(in, 0, sizeof(Inputs));
+    HC(hipHostGetDevicePointer((void **) &in_d, in, 0));
+    logits_host.resize(n_vocab);
+
+    const double t1 = now();
+    place_experts(reserve_gib);
+    fprintf(stderr, "ae: dense %.2f GiB in %.1fs, experts %d in VRAM (%.2f GiB) + %d pinned (%.2f GiB) in %.1fs\n",
+            dev_bytes / 1073741824.0, t1 - t0, n_hot, bank_bytes / 1073741824.0, n_cold, cold_bytes / 1073741824.0, now() - t1);
+    prof = getenv("AE_PROFILE") != nullptr;
+    const char * mode = getenv("AE_MODE");
+    use_mega = !(mode && strcmp(mode, "graph") == 0) && !prof;
+    use_graph = getenv("AE_NO_GRAPH") == nullptr && !prof;
+    if (use_mega) build_mega();
+    else if (use_graph) build_graphs();
+}
+
+void ae_engine::place_experts(double reserve_gib) {
+    // per expert: gate + up + down slices
+    std::vector<const gguf::Tensor *> tg(n_layer), tu(n_layer), td(n_layer);
+    size_t per = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        tg[il] = &f.need(p + "ffn_gate_exps.weight"); tu[il] = &f.need(p + "ffn_up_exps.weight"); td[il] = &f.need(p + "ffn_down_exps.weight");
+        L[il].te_gu = tg[il]->type; L[il].te_d = td[il]->type;
+        L[il].rbe_gu = gguf::row_bytes(tg[il]->type, tg[il]->ne[0]); L[il].rbe_d = gguf::row_bytes(td[il]->type, td[il]->ne[0]);
+        if (tg[il]->type != tu[il]->type) throw std::runtime_error("gate/up expert types differ");
+    }
+    auto esz = [&](int il) { return (tg[il]->nbytes + tu[il]->nbytes + td[il]->nbytes) / n_expert; };
+    for (int il = 0; il < n_layer; ++il) per = std::max(per, esz(il));
+
+    // score: own usage counts if saved, else the llama.cpp GPU-mode hot map, else expert order
+    std::vector<double> score((size_t) n_layer * n_expert, 0.0);
+    {
+        const char * hot = getenv("AE_HOT_MAP");
+        FILE * fc = hot ? nullptr : fopen(counts_path().c_str(), "rb"); bool ok = false;
+        if (fc) {
+            int32_t hdr[3];
+            if (fread(hdr, 4, 3, fc) == 3 && hdr[0] == 0x41454354 && hdr[1] == n_layer && hdr[2] == n_expert) {
+                std::vector<uint32_t> c((size_t) n_layer * n_expert);
+                if (fread(c.data(), 4, c.size(), fc) == c.size()) { for (size_t i = 0; i < c.size(); ++i) score[i] = c[i]; ok = true; }
+            }
+            fclose(fc);
+        }
+        if (!ok && hot) {
+            FILE * fh = fopen(hot, "rb");
+            int32_t hdr[3];
+            if (fh && fread(hdr, 4, 3, fh) == 3 && hdr[0] == 0x4d4f4543 && hdr[2] == n_expert) {
+                std::vector<int32_t> row(n_expert);
+                for (int il = 0; il < std::min<int>(hdr[1], n_layer); ++il)
+                    if (fread(row.data(), 4, n_expert, fh) == (size_t) n_expert)
+                        for (int e = 0; e < n_expert; ++e) score[(size_t) il * n_expert + e] = row[e] >= 0 ? 1.0 : 0.0;
+                ok = true;
+            }
+            if (fh) fclose(fh);
+        }
+        fprintf(stderr, "ae: expert ranking from %s\n", !ok ? "nothing (no counts / hot map)" : hot ? hot : counts_path().c_str());
+    }
+    size_t free_b, total_b; HC(hipMemGetInfo(&free_b, &total_b));
+    const double scratch = 0.25 * 1073741824.0;  // graph, workspace, fragmentation
+    double avail = (double) free_b - reserve_gib * 1073741824.0 - scratch;
+    if (const char * mx = getenv("AE_MAX_HOT")) avail = std::min(avail, atof(mx) * per);
+    long nh = avail > 0 ? (long) (avail / per) : 0;
+    nh = std::min<long>(nh, (long) n_layer * n_expert);
+
+    std::vector<int> order((size_t) n_layer * n_expert);
+    std::iota(order.begin(), order.end(), 0);
+    // tie-break spreads the bank evenly over layers and experts
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (score[a] != score[b]) return score[a] > score[b];
+        return (a % n_expert) < (b % n_expert);
+    });
+    x_on = getenv("AE_CACHE") == nullptr || atoi(getenv("AE_CACHE")) != 0;
+    const long spare = x_on ? std::min<long>(nh / 4, getenv("AE_CACHE_SPARE") ? atol(getenv("AE_CACHE_SPARE")) : 128) : 0;
+    if (getenv("AE_CACHE_INFLIGHT")) x_inflight = atoi(getenv("AE_CACHE_INFLIGHT"));
+    if (getenv("AE_CACHE_DECAY")) x_decay = (float) atof(getenv("AE_CACHE_DECAY"));
+    if (getenv("AE_CACHE_HYST")) x_hyst = (float) atof(getenv("AE_CACHE_HYST"));
+    std::vector<char> hot((size_t) n_layer * n_expert, 0);
+    for (long i = 0; i < nh - spare; ++i) hot[order[i]] = 1;
+    n_hot = (int) (nh - spare); n_cold = n_layer * n_expert - n_hot;
+    x_vslot.assign((size_t) n_layer * n_expert, -1); x_pslot.assign((size_t) n_layer * n_expert, -1);
+    x_score.assign((size_t) n_layer * n_expert, 0.f); x_busy.assign((size_t) n_layer * n_expert, 0);
+    for (size_t i = 0; i < score.size(); ++i) x_score[i] = (float) std::min(score[i], 1.0) * 0.5f;   // a small head start for the ranked set
+    for (long s = n_hot; s < nh; ++s) x_spare.push_back((int) s);
+
+    // one VRAM bank (in chunks of up to 1 GiB) and one pinned host bank
+    const size_t chunk_n = std::max<size_t>(1, (1ull << 30) / per);
+    std::vector<uint8_t *> bank;
+    for (long i = 0; i < nh; i += chunk_n) {
+        const size_t n = std::min<size_t>(chunk_n, nh - i);
+        void * p; HC(hipMalloc(&p, n * per)); dev_allocs.push_back(p); bank.push_back((uint8_t *) p); bank_bytes += n * per;
+    }
+    uint8_t * cold = nullptr, * cold_d = nullptr;
+    if (n_cold > 0) {
+        unsigned fl = hipHostMallocMapped | hipHostMallocPortable;
+        if (getenv("AE_COLD_COHERENT") == nullptr) fl |= hipHostMallocNonCoherent;
+        HC(hipHostMalloc((void **) &cold, (size_t) n_cold * per, fl)); host_allocs.push_back(cold);
+        HC(hipHostGetDevicePointer((void **) &cold_d, cold, 0));
+        cold_bytes = (size_t) n_cold * per;
+    }
+    std::vector<const uint8_t *> gt(n_expert), ut(n_expert), dt(n_expert);
+    long ih = 0, ic = 0;
+    std::vector<uint8_t> stage(per);
+    for (int il = 0; il < n_layer; ++il) {
+        const size_t sg = tg[il]->nbytes / n_expert, sd = td[il]->nbytes / n_expert;
+        for (int e = 0; e < n_expert; ++e) {
+            uint8_t * dst_d;
+            const bool is_hot = hot[(size_t) il * n_expert + e];
+            if (is_hot) { x_vslot[(size_t) il * n_expert + e] = (int) ih; dst_d = bank[ih / chunk_n] + (ih % chunk_n) * per; ++ih; }
+            else { x_pslot[(size_t) il * n_expert + e] = (int) ic; dst_d = cold_d + ic * per; }
+            if (is_hot) {
+                memcpy(stage.data(), tg[il]->data + e * sg, sg); memcpy(stage.data() + sg, tu[il]->data + e * sg, sg);
+                memcpy(stage.data() + 2 * sg, td[il]->data + e * sd, sd);
+                HC(hipMemcpy(dst_d, stage.data(), 2 * sg + sd, hipMemcpyHostToDevice));
+            } else {
+                uint8_t * dst_h = cold + ic * per; ++ic;
+                memcpy(dst_h, tg[il]->data + e * sg, sg); memcpy(dst_h + sg, tu[il]->data + e * sg, sg);
+                memcpy(dst_h + 2 * sg, td[il]->data + e * sd, sd);
+            }
+            gt[e] = dst_d; ut[e] = dst_d + sg; dt[e] = dst_d + 2 * sg;
+        }
+        L[il].gtab = (const uint8_t **) dupload(gt.data(), n_expert * sizeof(void *));
+        L[il].utab = (const uint8_t **) dupload(ut.data(), n_expert * sizeof(void *));
+        L[il].dtab = (const uint8_t **) dupload(dt.data(), n_expert * sizeof(void *));
+        if (tg[il]->nbytes / n_expert != tg[0]->nbytes / n_expert || td[il]->nbytes / n_expert != td[0]->nbytes / n_expert) x_on = false;
+    }
+    x_per = per; x_sg = tg[0]->nbytes / n_expert; x_chunk = chunk_n; x_bank = bank; x_cold_h = cold; x_cold_d = cold_d;
+    if (x_on) { HC(hipStreamCreateWithFlags(&x_cs, hipStreamNonBlocking)); }
+}
+
+// between steps: score the experts the step routed to, finish/start moves between the pinned and the VRAM slots
+void ae_engine::cache_step() {
+    ++x_steps;
+    in->n_upd = 0;
+    for (auto & s : x_score) s *= x_decay;
+    std::vector<int> cold_used;
+    for (int il = 0; il < n_layer; ++il)
+        for (int j = 0; j < n_used; ++j) {
+            const int id = il * n_expert + in->ids[il * 8 + j];
+            x_score[id] += 1.0f;
+            if (x_vslot[id] >= 0) ++x_hits; else { ++x_miss; cold_used.push_back(id); }
+            if (j == 0) lay_miss[il] = 0;
+            if (x_vslot[id] < 0) ++lay_miss[il];
+        }
+    if (!x_on) return;
+    // slots freed by the moves applied in the last step can be reused now
+    for (int s : x_spare_next) x_spare.push_back(s);
+    x_spare_next.clear();
+    auto victim = [&](int except) {
+        int best = -1; float bs = 1e30f;
+        for (size_t id = 0; id < x_vslot.size(); ++id) {
+            if (x_vslot[id] < 0 || (int) id == except) continue;
+            if (!x_busy[id] && x_score[id] < bs) { bs = x_score[id]; best = (int) id; }
+        }
+        return best;
+    };
+    for (size_t i = 0; i < x_pend.size();) {
+        Pend & p = x_pend[i];
+        if (in->n_upd >= 60) break;   // the step applies at most 64 table moves
+        if (hipEventQuery(p.ev) != hipSuccess) { ++i; continue; }
+        if (p.stage == 0) {                       // copy into VRAM done: switch the expert, send a victim to its pinned slot
+            x_upd(p.id, x_vptr(p.vs)); x_vslot[p.id] = p.vs;
+            p.ps = x_pslot[p.id]; x_pslot[p.id] = -1;
+            p.victim = victim(p.id);
+            if (p.victim < 0) { x_busy[p.id] = 0; x_events.push_back(p.ev); x_pend.erase(x_pend.begin() + i); continue; }
+            x_busy[p.victim] = 1;
+            HC(hipMemcpyAsync(x_cold_h + (size_t) p.ps * x_per, x_vptr(x_vslot[p.victim]), x_per, hipMemcpyDeviceToHost, x_cs));
+            HC(hipEventRecord(p.ev, x_cs));
+            p.stage = 1; ++x_prom; ++i;
+        } else {                                  // victim saved: point it at the pinned copy, free its VRAM slot after this step
+            x_upd(p.victim, x_cold_d + (size_t) p.ps * x_per);
+            x_spare_next.push_back(x_vslot[p.victim]);
+            x_vslot[p.victim] = -1; x_pslot[p.victim] = p.ps;
+            x_busy[p.id] = 0; x_busy[p.victim] = 0;
+            x_events.push_back(p.ev); x_pend.erase(x_pend.begin() + i);
+        }
+    }
+    if (cold_used.empty()) return;
+    std::sort(cold_used.begin(), cold_used.end(), [&](int a, int b) { return x_score[a] > x_score[b]; });
+    cold_used.erase(std::unique(cold_used.begin(), cold_used.end()), cold_used.end());
+    float min_hot = 1e30f;
+    for (size_t id = 0; id < x_vslot.size(); ++id) if (x_vslot[id] >= 0) min_hot = std::min(min_hot, x_score[id]);
+    for (int id : cold_used) {
+        if ((int) x_pend.size() >= x_inflight || x_spare.empty()) break;
+        if (x_score[id] <= min_hot * (1.0f + x_hyst)) break;
+        if (x_busy[id] || x_pslot[id] < 0) continue;
+        Pend p{}; p.id = id; x_busy[id] = 1; p.vs = x_spare.back(); x_spare.pop_back(); p.stage = 0;
+        if (x_events.empty()) { hipEvent_t ev; HC(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); x_events.push_back(ev); }
+        p.ev = x_events.back(); x_events.pop_back();
+        HC(hipMemcpyAsync(x_vptr(p.vs), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
+        HC(hipEventRecord(p.ev, x_cs));
+        x_pend.push_back(p);
+    }
+}
+
+// one decode step; the head (final mixer, output matrix, argmax) only when the token's logits are needed
+void ae_engine::record(bool head) {
+    const int n = n_embd;
+    P("hc_init"); k::launch_hc_init(st, res, in_d->emb, n, hc);
+    for (int il = 0; il < n_layer; ++il) {
+        Layer & l = L[il];
+        const float * prev_out = il == 0 ? nullptr : ffn_out;
+        if (l.ple) {
+            P("ple"); k::launch_hc_post(st, res, prev_out, li_f + hc_lo, n, hc);
+            mv(l.ple_kv, in_d->ple, big);
+            k::launch_ple(st, res, big, l.ple_nk, l.ple_nq, l.ple_nc, l.ple_cw, l.ple_hist, n, hc, ple_kern, ple_ngram, eps);
+            prev_out = nullptr;
+        }
+        P("hc_pre"); k::launch_hc_pre(st, res, prev_out, li_f + hc_lo, l.hc_attn_norm, xn, n, hc, eps);
+        P("hc_down"); mv(l.hc_attn_di, xn, li_a, 1.0f / hc);
+        P("hc_up"); mv(l.hc_attn_up, li_a, gate, 1.f, 0, 1);
+        P("hc_mix"); k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
+        if (l.recr) {
+            const int nqk = ssm_nk * ssm_dk, nv = ssm_nv * ssm_dk, nch = 2 * nqk + nv;
+            P("gdn_qkvz"); mv(l.qkvz_ba, xm, big);
+            P("gdn_core"); k::launch_ssm_conv(st, big, l.conv_state, l.conv_w, conv_out, nch);
+            k::launch_gdn(st, conv_out, big + nch + nv, l.dt, l.ssm_a, l.state, gdn_o, big + nch, l.ssm_norm, gdn_out, ssm_nk, ssm_nv, eps);
+            P("gdn_out"); mv(l.ssm_out, gdn_out, blk_out);
+        } else {
+            P("attn_qkv"); mv(l.wqkv, xm, big);
+            P("attn_core"); k::launch_attn(st, big, l.q_norm, l.k_norm, qbuf, l.kc, l.vc, &in_d->pos, part, attn_out, n_head, n_kv, head_dim, n_rot,
+                           rope_base, eps, attn_splits);
+            P("attn_out"); mv(l.wo, attn_out, blk_out);
+        }
+        P("hc_pre"); k::launch_hc_pre(st, res, blk_out, li_a + hc_lo, l.hc_ffn_norm, xn, n, hc, eps);
+        P("hc_down"); mv(l.hc_ffn_di, xn, li_f, 1.0f / hc);
+        P("hc_up"); mv(l.hc_ffn_up, li_f, gate, 1.f, 0, 1);
+        P("hc_mix"); k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
+        P("router"); mv(l.router, xm, logits_r);
+        P("topk"); k::launch_moe_topk(st, logits_r, n_expert, n_used, ids, wts, counts + (size_t) il * n_expert);
+        P("moe_gate_up"); k::launch_moe_gate_up(st, l.te_gu, l.sh_gate.type, l.gtab, l.utab, l.sh_gate.d, l.sh_up.d, ids, xm, h, n_ff_exp, l.rbe_gu, l.sh_gate.rb, n_used);
+        P("moe_down"); k::launch_moe_down(st, l.te_d, l.sh_down.type, l.dtab, l.sh_down.d, ids, wts, h, ffn_out, n_ff_exp, n, l.rbe_d, l.sh_down.rb, n_used);
+        if (dump_layer) dump_layer(this, il);
+    }
+    if (!head) return;  // prompt tokens: the residual restarts from the embedding at the next token
+    P("head_mix"); k::launch_hc_pre(st, res, ffn_out, li_f + hc_lo, hc_head_norm, xn, n, hc, eps);
+    mv(head_down, xn, li_a, 1.0f / hc);
+    mv(head_up, li_a, gate, 1.f, 0, 1);
+    k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
+    P("output"); mv(output, xm, logits);
+    P("argmax");
+    k::launch_argmax(st, logits, n_vocab, &in_d->tok);
+}
+
+void ae_engine::build_graphs() {
+    for (int hd = 0; hd < 2; ++hd) {
+        hipGraph_t g;
+        HC(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
+        record(hd == 1);
+        HC(hipStreamEndCapture(st, &g));
+        HC(hipGraphInstantiate(hd ? &g_full : &g_nohead, g, nullptr, nullptr, 0));
+        HC(hipGraphDestroy(g));
+    }
+}
+
+
+static mk::MatD md(const Mat & m) { return mk::MatD{m.d, m.type, m.K, m.rows, (unsigned) m.rb}; }
+
+void ae_engine::build_mega() {
+    std::vector<mk::LayerD> ld(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        const Layer & l = L[il]; mk::LayerD & d = ld[il];
+        d = mk::LayerD{};
+        d.recr = l.recr; d.ple = l.ple;
+        d.hc_attn_norm = l.hc_attn_norm; d.hc_ffn_norm = l.hc_ffn_norm;
+        d.hc_attn_di = md(l.hc_attn_di); d.hc_attn_up = md(l.hc_attn_up); d.hc_ffn_di = md(l.hc_ffn_di); d.hc_ffn_up = md(l.hc_ffn_up);
+        d.qkvz_ba = md(l.qkvz_ba); d.ssm_out = md(l.ssm_out);
+        d.conv_w = l.conv_w; d.dt = l.dt; d.ssm_a = l.ssm_a; d.ssm_norm = l.ssm_norm; d.conv_state = l.conv_state; d.state = l.state;
+        d.wqkv = md(l.wqkv); d.wo = md(l.wo); d.q_norm = l.q_norm; d.k_norm = l.k_norm; d.kc = l.kc; d.vc = l.vc;
+        d.router = md(l.router); d.sh_gate = md(l.sh_gate); d.sh_up = md(l.sh_up); d.sh_down = md(l.sh_down);
+        d.te_gu = l.te_gu; d.te_d = l.te_d; d.rbe_gu = (unsigned) l.rbe_gu; d.rbe_d = (unsigned) l.rbe_d;
+        d.gtab = l.gtab; d.utab = l.utab; d.dtab = l.dtab;
+        d.ple_kv = md(l.ple_kv); d.ple_nk = l.ple_nk; d.ple_nq = l.ple_nq; d.ple_nc = l.ple_nc; d.ple_cw = l.ple_cw; d.ple_hist = l.ple_hist;
+    }
+    Ld = (mk::LayerD *) dupload(ld.data(), ld.size() * sizeof(mk::LayerD));
+    res1 = dalloc<float>(hc * n_embd); ple_kv = dalloc<float>(hc * n_embd + n_embd);
+    moe_w = dalloc<float>(n_used + 1); moe_ids = dalloc<int>(n_used);
+    amax = dalloc<unsigned long long>(1); bar = dalloc<unsigned>(1);
+    mg.attn_cnt = dalloc<int>(64);
+    mg.li_s = dalloc<float>(256);
+    mk::Glob & g = mg;
+    g.n_layer = n_layer; g.n_expert = n_expert; g.n_used = n_used; g.n_head = n_head; g.n_kv = n_kv; g.n_rot = n_rot;
+    g.nk = ssm_nk; g.nv = ssm_nv; g.n_vocab = n_vocab; g.attn_splits = attn_splits; g.ple_kern = ple_kern; g.ple_dil = ple_ngram;
+    g.eps = eps; g.rope_base = rope_base; g.L = Ld;
+    g.head_down = md(head_down); g.head_up = md(head_up); g.output = md(output); g.head_norm = hc_head_norm;
+    g.res0 = res; g.res1 = res1; g.xn = xn; g.li_a = li_a; g.li_f = li_f; g.xm = xm; g.big = big; g.gdn_o = gdn_o; g.blk_out = blk_out;
+    g.qbuf = qbuf; g.part = part; g.logits_r = logits_r; g.h = h; g.ffn_out = ffn_out; g.logits = logits; g.ple_kv = ple_kv;
+    g.exp_sg = (unsigned) x_sg;
+    g.moe_w = moe_w; g.moe_ids = moe_ids; g.counts = counts; g.amax = amax; g.bar = bar; g.in = in_d;
+    hipDeviceProp_t pr; HC(hipGetDeviceProperties(&pr, 0));
+    const int per_cu = mk::max_blocks_per_cu();
+    // leave room for the desktop's own waves: a block that cannot become resident would stall every grid barrier
+    int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::max(1, std::min(per_cu - 2, 4));
+    mega_blocks = std::max(1, std::min(want, pr.multiProcessorCount * per_cu));
+    if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
+    fprintf(stderr, "ae: megakernel %d blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, pr.multiProcessorCount, per_cu);
+}
+
+void ae_engine::set_inputs(int tok) {
+    if (tok < 0 || tok >= n_vocab) throw std::runtime_error("token out of range");
+    deq_q5_k(t_embd->data + (size_t) tok * gguf::row_bytes(t_embd->type, n_embd), in->emb, n_embd);
+    // PLE n-gram rows: ctx[0] = tok, ctx[s] = s-th predecessor; an EOS (or the sequence start) cuts the window
+    std::vector<int64_t> c(ple_ngram);
+    c[0] = tok; bool cut = false;
+    for (int s = 1; s < ple_ngram; ++s) {
+        const int i = (int) history.size() - s;
+        const int64_t t = cut || i < 0 ? -1 : history[i];
+        cut = cut || t < 0 || t == ple_eos;
+        c[s] = cut ? ple_eos : t;
+    }
+    const size_t rb = gguf::row_bytes(t_ple->type, ple_dim);
+    int64_t rows[64]; int nr = 0;
+    for (int ng = 2; ng <= ple_ngram; ++ng) {
+        uint64_t mixed = (uint64_t) c[0] * (uint64_t) ple_mult[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) c[j] * (uint64_t) ple_mult[j];
+        for (int g = 0; g < ple_per_gram; ++g) {
+            const int hi = (ng - 2) * ple_per_gram + g;
+            rows[nr++] = (int64_t) (mixed % (uint64_t) ple_vocab[hi]) + ple_off[hi];
+        }
+    }
+    // the table (11+ GiB) is mostly not in the page cache: start all the reads at once instead of faulting them in one by one
+    for (int i = 0; i < nr; ++i) {
+        const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[i] * rb), pg = a & ~(uintptr_t) 4095;
+        madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+    }
+    for (int i = 0; i < nr; ++i) deq_iq4_nl(t_ple->data + (size_t) rows[i] * rb, in->ple + i * ple_dim, ple_dim);
+    in->pos = (int) history.size();
+    history.push_back(tok);
+}
+
+int ae_engine::step(int tok, bool head) {
+    if ((int) history.size() >= ctx) throw std::runtime_error("context full");
+    const double ts0 = now();
+    set_inputs(tok);
+    if (use_mega && !dump_layer) {
+        mg.want_head = head ? 1 : 0;
+        mg.prefetch = prefetch_on;
+        const double ts1 = now();
+        mk::launch_decode(st, mg, mega_blocks);
+        const double ts2 = now();
+        {
+            const double t0 = now();
+            while (hipStreamQuery(st) == hipErrorNotReady) {
+                if (now() - t0 > 5.0) {
+                    fprintf(stderr, "ae: step stuck (err=%d), last barrier per block:", in->err);
+                    for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
+                    fprintf(stderr, "\n");
+                    abort();
+                }
+            }
+        }
+        HC(hipStreamSynchronize(st));
+        if (in->err) throw std::runtime_error("megakernel barrier timeout (blocks not co-resident?)");
+        const double ts3 = now();
+        cache_step();
+        const double ts4 = now();
+        st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; st_t[3] += ts4 - ts3; ++st_n;
+        if (mg.trace) trace_collect();
+        return head ? in->tok : -1;
+    }
+    if (use_graph) HC(hipGraphLaunch(head ? g_full : g_nohead, st));
+    else { record(head); if (prof) { P_collect(); ++prof_steps; } }
+    HC(hipStreamSynchronize(st));
+    return head ? in->tok : -1;
+}
+
+void ae_engine::save_counts() {
+    if (getenv("AE_LEARN") == nullptr) return;   // only learn the expert ranking when asked (benchmarks stay comparable)
+    std::vector<uint32_t> c((size_t) n_layer * n_expert);
+    HC(hipMemcpy(c.data(), counts, c.size() * 4, hipMemcpyDeviceToHost));
+    // add to the saved counts
+    std::vector<uint32_t> old(c.size(), 0);
+    FILE * fo = fopen(counts_path().c_str(), "rb");
+    if (fo) { int32_t hdr[3]; if (fread(hdr, 4, 3, fo) == 3 && hdr[0] == 0x41454354 && hdr[1] == n_layer && hdr[2] == n_expert) { if (fread(old.data(), 4, old.size(), fo) != old.size()) std::fill(old.begin(), old.end(), 0); } fclose(fo); }
+    uint64_t tot = 0; for (size_t i = 0; i < c.size(); ++i) { c[i] += old[i]; tot += c[i]; }
+    if (tot == 0) return;
+    const std::string p = counts_path(), tmp = p + ".tmp";
+    FILE * fw = fopen(tmp.c_str(), "wb"); if (!fw) return;
+    const int32_t hdr[3] = {0x41454354, n_layer, n_expert};
+    fwrite(hdr, 4, 3, fw); fwrite(c.data(), 4, c.size(), fw);
+    if (fclose(fw) == 0) rename(tmp.c_str(), p.c_str());
+}
+
+// ------------------------------------------------------------------ C API
+
+extern "C" {
+
+ae_engine * ae_load(const char * path, int ctx, double reserve_gib) {
+    try { auto * e = new ae_engine(); e->load(path, ctx, reserve_gib); return e; }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_load: %s\n", ex.what()); return nullptr; }
+}
+int ae_step(ae_engine * e, int tok, int want_logits) {
+    try { return e->step(tok, want_logits != 0); }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_step: %s\n", ex.what()); return -2; }
+}
+const float * ae_logits(ae_engine * e) {
+    HC(hipMemcpy(e->logits_host.data(), e->logits, e->n_vocab * sizeof(float), hipMemcpyDeviceToHost));
+    return e->logits_host.data();
+}
+int ae_n_vocab(ae_engine * e) { return e->n_vocab; }
+int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
+void ae_reset(ae_engine * e) {
+    e->history.clear();
+    for (auto & l : e->L) {
+        if (l.recr) {
+            HC(hipMemset(l.conv_state, 0, sizeof(float) * 2 * (e->conv_k - 1) * (2 * e->ssm_nk * e->ssm_dk + e->ssm_nv * e->ssm_dk)));
+            HC(hipMemset(l.state, 0, sizeof(float) * e->ssm_nv * e->ssm_dk * e->ssm_dk));
+        }
+        if (l.ple) HC(hipMemset(l.ple_hist, 0, sizeof(float) * (e->ple_kern - 1) * e->ple_ngram * e->hc * e->n_embd));
+    }
+}
+void ae_free(ae_engine * e) {
+    if (!e) return;
+    e->P_print(e->prof_steps);
+    e->trace_print();
+    e->cache_print();
+    e->save_counts();
+    for (void * p : e->dev_allocs) (void) hipFree(p);
+    for (void * p : e->host_allocs) (void) hipHostFree(p);
+    delete e;
+}
+void ae_set_dump(ae_engine * e, void (*fn)(ae_engine *, int)) { e->dump_layer = fn; e->use_graph = fn == nullptr && getenv("AE_NO_GRAPH") == nullptr; }
+const float * ae_debug_res(ae_engine * e, float * host) {  // the hc residual [hc][n_embd]
+    HC(hipStreamSynchronize(e->st));
+    HC(hipMemcpy(host, e->res, sizeof(float) * e->hc * e->n_embd, hipMemcpyDeviceToHost));
+    return host;
+}
+void ae_info(ae_engine * e, double * out) {  // dense GiB, bank GiB, cold GiB, hot experts, cold experts
+    out[0] = e->dev_bytes / 1073741824.0; out[1] = e->bank_bytes / 1073741824.0; out[2] = e->cold_bytes / 1073741824.0;
+    out[3] = e->n_hot; out[4] = e->n_cold;
+}
+
+}  // extern "C"
