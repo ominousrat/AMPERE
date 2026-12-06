@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
-**Last updated:** 2026-12-06 (DFlash2)
+**Last updated:** 2026-12-06 (ROCm branch)
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
@@ -147,3 +147,22 @@ The owner asked to make the engine run with DFlash2 and to find the right draft 
   - No long-context test. Acceptance is reported to fall with context, since the draft sees a sliding window of 2048 tokens.
   - No adaptive MTP↔DFlash2 switch. That is a possible next step: pick the drafter per request from recent acceptance.
   - PR #33695 is unmerged. Drop its hunks from 0002 when the pin passes it.
+
+## ROCm support (2026-12-06, branch `rocm`)
+The owner asked for ROCm support with the newest ROCm in a new branch. ROCm 10.2.0 is the newest stable release and was already installed, so no system change was needed.
+- **Done:**
+  - GPU mode on HIP: `ROCm_HostW` pinned buffer type and the host-weights hook.
+  - MUL_MAT_ID id −1 = skip implemented in the CUDA/HIP backend. This was upstream's known gap (TAG_MUL_MAT_ID_SKIP); without it, GPU mode faulted the GPU. Upstream's skip tests now run on ROCm and pass: MUL_MAT_ID 1307/1307, ADD_ID 73/73.
+  - Planner: `--backend hip` gets GPU mode and 0.4 GiB of extra VRAM headroom.
+  - `ampere.sh bench --backend hip --dflash2`.
+  - ROCm version check (≥ 10.2).
+- **Result:** every feature works on HIP. Output is identical to HIP's dynamic cache, and MTP, DFlash2 and n-gram drafting run. Vulkan stays faster on this card, so it remains the default:
+  - decode: 87.5 vs 54 t/s;
+  - prefill: 833 vs 722 t/s.
+  - The cause is per-op overhead on a graph of about 6,100 ops, plus slower RDNA4 matvec kernels in the HIP backend. Details are in the bench doc, "ROCm 10.2 / HIP".
+- **Not done:**
+  - A per-kernel profile: rocprofiler isn't installed and needs sudo.
+  - Tuning the RDNA4 MMVQ table for the 32-CU Navi 44.
+  - rocWMMA flash attention, untested.
+- **Housekeeping:** HIP GPU faults write `gpucore.*` dumps of up to 13 GB into the working directory. Three from this session were deleted, and `gpucore.*` was added to `.gitignore`.
+- **Pre-existing, not ours:** `test-backend-ops` MUL_MAT f16 with n=2105344 fails on ROCm (ERR 0.0043) on the untouched `main` build too.

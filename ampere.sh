@@ -46,7 +46,12 @@ check_deps() {
     case $1 in
         vulkan) need glslc shaderc "Vulkan shaders"
                 [ -f /usr/include/vulkan/vulkan.h ] || die "missing Vulkan headers. Install: sudo pacman -S vulkan-headers spirv-headers";;
-        hip)    [ -d /opt/rocm ] || die "missing ROCm. Install: sudo pacman -S rocm-hip-sdk rocblas hipblas hipblaslt rocwmma";;
+        hip)    [ -d /opt/rocm ] || die "missing ROCm. Install: sudo pacman -S rocm-hip-sdk rocblas hipblas hipblaslt rocwmma"
+                local v; v=$(cat /opt/rocm/.info/version 2>/dev/null || echo 0)
+                # 10.2 is the newest stable ROCm (2026-12) and the one AMPERE's HIP path is tested with (gfx1200, GPU mode)
+                if [ "$(printf '%s\n' "10.2.0" "${v%%-*}" | sort -V | head -1)" != "10.2.0" ]; then
+                    say "WARNING: ROCm $v is older than 10.2 (tested version); update: sudo pacman -Syu rocm-hip-sdk"
+                fi;;
     esac
 }
 

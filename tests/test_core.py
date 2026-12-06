@@ -40,7 +40,8 @@ class T(unittest.TestCase):
         small = Hardware("t", 16.0, 1.0, 31.9, 20.0, 8, False, 8192, "", [], gtt_total_gib=8.0)
         pl2 = make_plan(p, small, UserConfig(ctx=4096), "m")
         self.assertNotIn("LLAMA_MOE_CACHE_GPU", pl2.env); self.assertTrue(any("GPU mode disabled" in w for w in pl2.warnings))
-        self.assertNotIn("LLAMA_MOE_CACHE_GPU", make_plan(p, ok, UserConfig(ctx=4096, backend="hip"), "m").env)
+        self.assertIn("LLAMA_MOE_CACHE_GPU", make_plan(p, ok, UserConfig(ctx=4096, backend="hip"), "m").env)   # ROCm_HostW (rocm branch)
+        self.assertNotIn("LLAMA_MOE_CACHE_GPU", make_plan(p, ok, UserConfig(ctx=4096, backend="cpu"), "m").env)
 if __name__ == "__main__": unittest.main()
 
 class TestChat(unittest.TestCase):
@@ -127,3 +128,12 @@ class DFlash2(unittest.TestCase):
     def test_generic_profile_refuses(self):
         p = load_profiles()["generic"]
         with self.assertRaises(ValueError): make_plan(p, HW, UserConfig(dflash2=__file__), "m")
+
+class Rocm(unittest.TestCase):
+    def test_hip_gets_gpu_mode_and_a_smaller_bank(self):
+        p = load_profiles()["qwen4_35b_a3b"]
+        hw = Hardware("t", 16.0, 1.0, 31.9, 20.0, 8, False, 8192, "", [], gtt_total_gib=15.2)
+        vk = make_plan(p, hw, UserConfig(backend="vulkan"), "m"); hip = make_plan(p, hw, UserConfig(backend="hip"), "m")
+        self.assertEqual(hip.env.get("LLAMA_MOE_CACHE_GPU"), "1")
+        self.assertIn(vk.cache_mib - hip.cache_mib, (256, 512))   # 0.40 GiB on the 256 MiB grid
+        self.assertEqual(hip.env["HIP_VISIBLE_DEVICES"], "0")

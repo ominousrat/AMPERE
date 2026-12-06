@@ -16,7 +16,7 @@ class UserConfig:
     spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP/DFlash2 each step
     dflash2: str | None = None       # path of a DFlash2 draft GGUF: block-draft speculation instead of MTP (profile [dflash2])
     dflash2_n_max: int = 0           # draft tokens per step; 0 = the profile's default
-    backend: str = "vulkan"          # vulkan | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
+    backend: str = "vulkan"          # vulkan | hip | cpu   (hip = ROCm 10.2; GPU mode, MTP and DFlash2 on both)
     threads: int = 6
     reasoning_effort: str | None = None
     gpu_mode: bool = True            # Vulkan: GPU-resident expert cache (patch 0002), cold experts read from pinned RAM over PCIe
@@ -137,6 +137,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
         spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
         other = mem.get("overhead_gib", 0.7) + ub_extra + spec
+        if cfg.backend == "hip": other += mem.get("hip_extra_gib", 0.4)   # ROCm runtime + larger compute buffers (measured peak)
         budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
         p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
         if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
@@ -154,7 +155,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     else:
         f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
-    if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib"):
+    # GPU mode: Vulkan (Vulkan_HostW) and HIP/ROCm (ROCm_HostW, patch 0002); the GTT guard is kept for both (conservative on HIP)
+    if cfg.backend in ("vulkan", "hip") and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib"):
         spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
         exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
         pinned = gpu_mode_pinned_gib(profile, p.cache_mib, exp_gib, spare, sizes)

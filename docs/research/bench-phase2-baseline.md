@@ -225,3 +225,19 @@ Findings:
 - By task, DFlash2 is +20–30% on code and math and −15–25% on prose against MTP. With thinking on (the default in `ampere run`) it is +4–6% overall.
 - Draft VRAM: weights 401 MiB (Q8_0) + KV 11 + compute 123 (at draft ubatch 128) + feature buffer 80 + target capture 33 = 0.64 GiB.
 - Greedy outputs differ between some configs, for example after about 100 tokens in the n7 p-min 0.5 run. This is batch-shape numerics (a different verify width changes the matmul reduction order), which MTP configs show as well. It is not a draft correctness bug, but it means the md5 identity check is only meaningful at a fixed verify width.
+
+## ROCm 10.2 / HIP (2026-12-06, branch `rocm`)
+
+ROCm 10.2.0 (HIP 7.17, AMD clang 24) is the newest stable release [from source: https://rocm.docs.amd.com/en/latest/about/release-notes.html] and was already installed. Setup: IQ4_XS + q4_K dense file, planner settings, `./ampere.sh bench` (2 reps × 6 chat prompts, 256 tokens, temp 0.7), bank 9984 MiB on both backends. [verified 2026-12-06]
+
+| | Vulkan | HIP |
+|---|---|---|
+| decode, MTP d2 + ngram-simple | **87.5 t/s** (VRAM 13.32) | 54.0 t/s (VRAM 13.69) |
+| decode, DFlash2 n4 | – | 44.3 t/s (acceptance 0.40) |
+| prefill, 7.3k tokens | **833 t/s** | 722 t/s |
+| hit rate | 93.0% | 93.0% |
+
+- HIP GPU mode with no drafting reaches 36–38 t/s, the same as HIP's dynamic cache (39–41). The cache isn't the limit: after_compute is 0.45 ms per step, and the cold reads are about 2 ms per token.
+- HIP graphs are on and reused (3 graphs per step). The graph splits are the same on both backends (2 per decode step).
+- Decode is about 6,100 nodes per step. The HIP backend's per-op cost and its slower RDNA4 matvec kernels explain the gap. `test-backend-ops perf`, 4096×14336, 1 token, cache-resident: q4_K 64 vs 40 µs, q6_K 119 vs 91, IQ4_XS 48 vs 39, q8_0 173 vs 168 (ROCm vs Vulkan).
+- `rocprofiler` isn't installed (it needs sudo), so there's no per-kernel breakdown.

@@ -42,6 +42,7 @@ Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 
 - `--ubatch N` sets the prompt-processing batch (default 1024). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
 - `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
 - `--no-gpu-mode` switches to upstream's dynamic cache.
+- `--backend vulkan|hip` picks the GPU backend (default `vulkan`; see the ROCm section).
 - `--effort off|low|high|xhigh` sets the thinking effort.
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5).
 
@@ -60,6 +61,24 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 - Speed on the IQ4_XS + q4_K-dense file (6 prompts, 400 tokens): through `ampere run` with thinking on, **94–96 t/s vs 89–92 for MTP**. Without thinking it's a tie on average (89.6 vs 88.7 t/s), with a big split by task: code and math 105–115 t/s (MTP 87–99), prose 66–90 (MTP 81–93).
 - It needs 0.66 GiB of VRAM against MTP's 0.41, so the expert bank is about 256 MiB smaller. It replaces MTP; n-gram drafting still runs first.
 - It only works on Vulkan/HIP builds with patch 0002, which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
+
+## ROCm (HIP) backend
+
+```bash
+./ampere.sh run ~/models-ampere/<model>-00001-of-00002.gguf --backend hip      # ROCm 10.2 (newest stable), RX 9060 XT = gfx1200
+```
+
+- GPU mode (the VRAM expert bank plus cold experts read in place from pinned RAM), MTP, DFlash2 and n-gram drafting all work on HIP, with output identical to HIP's dynamic cache.
+- **Vulkan is still faster on this card**, and stays the default.
+
+  | | Vulkan | ROCm 10.2 |
+  |---|---|---|
+  | Decode, chat, MTP d2 | 87.5 t/s | 54 t/s |
+  | Prompt processing (7.3k tokens) | 833 t/s | 722 t/s |
+
+  A decode step of this model is about 6,100 small ops (hyper-connections, the indexer). The HIP backend pays more per op than Vulkan, and its RDNA4 matvec kernels are 1.2–1.6× slower in isolation.
+- HIP uses about 0.4 GiB more VRAM, and the planner shrinks the expert bank to match.
+- `ampere.sh` warns when ROCm is older than 10.2.
 
 ## Re-quantizing to 4 bit
 

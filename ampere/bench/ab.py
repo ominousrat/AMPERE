@@ -48,6 +48,8 @@ def main():
     a.add_argument("--extra", default=""); a.add_argument("--pp", action="store_true"); a.add_argument("--no-mtp", action="store_true")
     a.add_argument("--spec-ngram", default=None, help="default: the profile's"); a.add_argument("--mtp-depth", type=int, default=2); a.add_argument("--temp", type=float, default=0.7); a.add_argument("--ubatch", type=int, default=0)
     a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
+    a.add_argument("--backend", default="vulkan", choices=["vulkan", "hip"])
+    a.add_argument("--dflash2", nargs="?", const="auto", default=None, help="DFlash2 draft instead of MTP (path, or auto)")
     o = a.parse_args()
 
     for _ in range(60):   # the previous run's server may still be exiting
@@ -56,7 +58,11 @@ def main():
     else: sys.exit("a llama-server is already running")
     prof = resolve(read_gguf_kv(o.model)); hw = detect()
     o.spec_ngram = o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")
-    plan = make_plan(prof, hw, UserConfig(ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
+    if o.dflash2 == "auto":
+        from ampere.dflash2 import find_draft
+        o.dflash2 = find_draft(prof, o.model)
+    plan = make_plan(prof, hw, UserConfig(ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch,
+                                          backend=o.backend, dflash2=o.dflash2), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
     if o.cache is not None: flags[flags.index("--moe-cache-mib") + 1] = str(o.cache)
     # frozen starting map, no dump
@@ -69,7 +75,7 @@ def main():
     env.setdefault("LLAMA_MOE_CACHE_PROF", "1")   # prints the GPU-mode hit rate / promotions every 256 steps
     for kv in o.env:
         k, _, v = kv.partition("="); env[k] = v
-    cmd = [str(ROOT/"build/vulkan/bin/llama-server")] + flags + ["-dev", "Vulkan0", "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
+    cmd = [str(ROOT/f"build/{o.backend}/bin/llama-server")] + flags + ["-dev", {"hip": "ROCm0", "vulkan": "Vulkan0"}[o.backend], "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rec = {"label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,

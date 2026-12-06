@@ -54,6 +54,7 @@ overhead_gib = 0.30          # compute 148-276 MiB + recurrent state 68 + rotati
 mtp_ctx_gib = 0.33           # MTP draft context: compute 261 MiB + h_nextn 64 MiB
 mtp_kv_elems_per_token = 1280 # its KV: 64 + 16 MiB at 32k, f16
 kv_default = "q8_0"
+hip_extra_gib = 0.40         # HIP/ROCm 10.2 peaks 0.37 GiB above Vulkan at the same bank (13.69 vs 13.32 GiB, decode with MTP, 2026-12-06)
 
 [prefill]
 ubatch_default = 1024        # -ub: prompt processing 568 / 723 / 928 t/s at 512 / 1024 / 2048 (7.3k-token prompt, IQ4_XS, GPU mode);

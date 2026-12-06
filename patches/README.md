@@ -40,6 +40,18 @@ DFlash2 (2026-12-06):
 - **Upstream PR #33695 is folded into 0002** (from its head bd04360, unmerged at the time). For DFlash2 drafts on Qwen4-35B-A3B, the target hands the draft the attention-mix input of each tapped layer, not the mean of the hyper-connection streams. With the stream mean, acceptance was 0.14–0.22 and decode was 57 t/s, slower than MTP. With the attention mix, code and math reach 105–115 t/s. It also fixes the converter: Qwen4's `set_vocab` failed when a draft borrowed it (`super(type, obj)` TypeError).
 - When the pin moves past the merged PR, drop these hunks from 0002.
 
+ROCm / HIP (2026-12-06, branch `rocm`):
+
+- **`ROCm_HostW` buffer type.** Pinned memory from `hipHostMalloc` (mapped, coherent; `LLAMA_CUDA_HOSTW_NONCOHERENT=1` measured no faster), exported through the same `ggml_backend_host_weights_buffer_type` hook as Vulkan. A discrete device accepts it in `supports_buft`. Kernels read it through the host pointer; the allocation fails if the device maps it at a different address. GPU mode on HIP gives greedy output byte-identical to the dynamic cache.
+- **MUL_MAT_ID with id −1 = skip** (the `ggml.h` semantics: the row is zeroed) is now implemented in the CUDA/HIP backend. Upstream had exempted CUDA/ROCm from these tests (`TAG_MUL_MAT_ID_SKIP`):
+  - in-kernel skip in `mul_mat_vec_q`, `mul_mat_vec_q_moe` and `mul_mat_vec_f`. Before, the id was cast to `uint32` and the GPU faulted;
+  - the MMQ/MMF compaction (`mmid.cu`) gives skipped slots no column, and the last expert marks the uncovered seam tiles empty;
+  - `ids_src1` is pre-filled (0 for the forward map, −1 for the inverse map), and the dedup scatter skips −1;
+  - a zeroing pass after the batched paths, and the host fallback handles skipped slots;
+  - the per-tensor scale epilogue leaves skipped rows at 0 (0·inf would be NaN);
+  - ADD_ID with id −1 adds nothing.
+- `tests/test-backend-ops.cpp` no longer exempts CUDA/ROCm from the skip cases. On ROCm0: MUL_MAT_ID 1307/1307, of which 203 are skip cases; ADD_ID 73/73. MUL_MAT is 2874/2875: the one failure (f16, n=2105344, ERR 0.0043) happens identically on an untouched build of `main`, with rocBLAS and hipBLASLt alike. It is pre-existing.
+
 Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 2, 0 = static), `LLAMA_MOE_CACHE_HALF_LIFE` (steps; default 128), `LLAMA_MOE_CACHE_SPARE` (free cold entries per layer; default 6, the planner passes the profile's 16), `LLAMA_VK_HOSTW_UNCACHED` (no measurable effect).
 
 **Memory rule:** pinned memory is about (all routed experts − bank) + spares. It must stay well below `mem_info_gtt_total` (15.2 GiB here). Going over it gives "Not enough memory for command submission" and a device-lost error. The desktop survived this every time, but it kills the server.
