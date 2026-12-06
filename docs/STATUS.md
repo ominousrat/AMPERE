@@ -166,3 +166,29 @@ The owner asked for ROCm support with the newest ROCm in a new branch. ROCm 10.2
   - rocWMMA flash attention, untested.
 - **Housekeeping:** HIP GPU faults write `gpucore.*` dumps of up to 13 GB into the working directory. Three from this session were deleted, and `gpucore.*` was added to `.gitignore`.
 - **Pre-existing, not ours:** `test-backend-ops` MUL_MAT f16 with n=2105344 fails on ROCm (ERR 0.0043) on the untouched `main` build too.
+
+## Own HIP engine (2026-12-06, branch `engine`)
+The owner asked for "a more model and hardware focused ground up implementation that is faster than llama.cpp ... an own backend". The decision is recorded in [ADR-0002](decisions/ADR-0002-custom-hip-engine.md); it supersedes ADR-0001 on this branch only. Code, design and usage: [engine/README.md](../engine/README.md).
+- **Done:**
+  - A standalone HIP decoder (`engine/`), with no ggml or llama.cpp at runtime. Each token is one persistent megakernel launch.
+  - An adaptive expert cache: a VRAM bank in front of a pinned host bank.
+  - A Python front end, `engine/ampere_engine.py`: tokenizer, chat prompt, streaming, `--bench`.
+- **Results** on the IQ4_XS + q4_K file: greedy, the 6 bench prompts given raw, n=256, 2 reps, same hot map. `[verified 2026-12-06]`
+  - Engine **88.7 t/s** mean (89.9 on the 2nd rep), against llama.cpp Vulkan without MTP or n-gram at **78.8** (80.1): **+12%**.
+  - Logits match an fp32 numpy reference: KL ≈ 0, relative RMS 5e-5.
+- **The speed came from:**
+  - barrier polling backoff;
+  - PLE page-fault prefetch;
+  - constant, LDS and global address spaces;
+  - removing spills with a 192 VGPR budget;
+  - LDS-staged inputs;
+  - the IQ4_XS +128 lookup table;
+  - 40 blocks.
+  - Each is measured in the engine README.
+- **Not done:**
+  - batched prefill (prompt runs at about 80 t/s);
+  - sampling;
+  - MTP and DFlash2 speculation, needed to beat llama.cpp's speculative modes (87.5 with MTP, about 95 with DFlash2 and thinking on);
+  - overlapping the host work with the kernel;
+  - a server or API.
+- **Next step proposed:** multi-token verify (a small-N matmul through the megakernel) plus the MTP head (blk.40). This is the path to more than 100 t/s.

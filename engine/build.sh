@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 ROCM=${ROCM_PATH:-/opt/rocm}
 ARCH=${AE_ARCH:-gfx1200}
 mkdir -p build
-FLAGS="-O3 -std=c++20 --offload-arch=$ARCH -fPIC -Wall -Wno-unused-result -DAE_WPE=8 -DAE_DR=4 -DAE_SLEEP=32"
+FLAGS="-O3 -std=c++20 --offload-arch=$ARCH -fPIC -Wall -Wno-unused-result"
 "$ROCM/bin/hipcc" $FLAGS -c src/kernels.hip -o build/kernels.o
 "$ROCM/bin/hipcc" $FLAGS -c src/engine.hip -o build/engine.o
 "$ROCM/bin/hipcc" $FLAGS -c src/mega.hip -o build/mega.o

@@ -661,7 +661,8 @@ void ae_engine::build_mega() {
     hipDeviceProp_t pr; HC(hipGetDeviceProperties(&pr, 0));
     const int per_cu = mk::max_blocks_per_cu();
     // leave room for the desktop's own waves: a block that cannot become resident would stall every grid barrier
-    int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::max(1, std::min(per_cu - 2, 4));
+    // measured on the RX 9060 XT (16 WGPs, 4 fit): 32 -> 84, 40 -> 86.5, 48 -> 84.5 t/s; 56+ were not all co-resident with the desktop
+    int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::clamp(2 * per_cu - 3, 2, 5) / 2;
     mega_blocks = std::max(1, std::min(want, pr.multiProcessorCount * per_cu));
     if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
     fprintf(stderr, "ae: megakernel %d blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, pr.multiProcessorCount, per_cu);

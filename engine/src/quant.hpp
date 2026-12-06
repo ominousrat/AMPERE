@@ -44,6 +44,14 @@ __device__ __forceinline__ uint32_t iq4_lookup4(uint32_t idx) {  // idx: 4 byte 
     const uint32_t m = ((idx & 0x08080808u) >> 3) * 0xffu;
     return (hi & m) | (lo & ~m);
 }
+// the same table + 128 (all values fit a uint8): bytes convert with one v_cvt_f32_ubyteN, the offset is taken out with the x sums
+__device__ __forceinline__ uint32_t iq4u_lookup4(uint32_t idx) {
+    const uint32_t sel = idx & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0x766a5d4fu, 0x3f2d1801u, sel);
+    const uint32_t hi = __builtin_amdgcn_perm(0xf1d9c5b5u, 0xa6998d81u, sel);
+    const uint32_t m = ((idx & 0x08080808u) >> 3) * 0xffu;
+    return (hi & m) | (lo & ~m);
+}
 __device__ __forceinline__ float sb(uint32_t v, int i) { return (float) (int8_t) (v >> (8 * i)); }
 __device__ __forceinline__ float ub(uint32_t v, int i) { return (float) ((v >> (8 * i)) & 0xff); }
 
@@ -117,7 +125,7 @@ template <> struct Dot<Q5_K> {
 };
 
 template <> struct Dot<IQ4_XS> {
-    static __device__ __forceinline__ float f(const uint8_t * row, int c, const float * x, float, float) {
+    static __device__ __forceinline__ float f(const uint8_t * row, int c, const float * x, float xs0, float xs1) {
         G8 * rg = (G8 *) row;
         G8 * b = rg + (c >> 2) * 136; const int p = c & 3;
         const float d = h2f(b);
@@ -127,23 +135,20 @@ template <> struct Dot<IQ4_XS> {
         G2 * qp = (G2 *) (b + 8 + 32 * p);
         const uint2 u0 = qp[0], u1 = qp[1], u2 = qp[2], u3 = qp[3];
         const uint32_t q[8] = {u0.x, u0.y, u1.x, u1.y, u2.x, u2.y, u3.x, u3.y};
-#ifdef AE_FAKEDOT
-        return d * (float) (ls0 + ls1) * x[0] + __uint_as_float((q[0] ^ q[1] ^ q[2] ^ q[3] ^ q[4] ^ q[5] ^ q[6] ^ q[7]) & 0x3f000000u);
-#endif
-        float a = 0.f, h = 0.f;
+        float a = 0.f, h = 0.f;   // sums of (kvalue + 128) * x
 #pragma unroll
         for (int i = 0; i < 4; ++i) {   // sub-block 0: bytes 0..15, low nibbles -> x[0..15], high -> x[16..31]
-            const uint32_t lo = iq4_lookup4(q[i] & 0x0f0f0f0fu), hi = iq4_lookup4((q[i] >> 4) & 0x0f0f0f0fu);
+            const uint32_t lo = iq4u_lookup4(q[i] & 0x0f0f0f0fu), hi = iq4u_lookup4((q[i] >> 4) & 0x0f0f0f0fu);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { a = fmaf(sb(lo, j), x[4 * i + j], a); a = fmaf(sb(hi, j), x[16 + 4 * i + j], a); }
+            for (int j = 0; j < 4; ++j) { a = fmaf(ub(lo, j), x[4 * i + j], a); a = fmaf(ub(hi, j), x[16 + 4 * i + j], a); }
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint32_t lo = iq4_lookup4(q[4 + i] & 0x0f0f0f0fu), hi = iq4_lookup4((q[4 + i] >> 4) & 0x0f0f0f0fu);
+            const uint32_t lo = iq4u_lookup4(q[4 + i] & 0x0f0f0f0fu), hi = iq4u_lookup4((q[4 + i] >> 4) & 0x0f0f0f0fu);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { h = fmaf(sb(lo, j), x[32 + 4 * i + j], h); h = fmaf(sb(hi, j), x[48 + 4 * i + j], h); }
+            for (int j = 0; j < 4; ++j) { h = fmaf(ub(lo, j), x[32 + 4 * i + j], h); h = fmaf(ub(hi, j), x[48 + 4 * i + j], h); }
         }
-        return d * ((ls0 - 32) * a + (ls1 - 32) * h);
+        return d * ((ls0 - 32) * (a - 128.f * xs0) + (ls1 - 32) * (h - 128.f * xs1));
     }
 };
 

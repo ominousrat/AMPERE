@@ -6,11 +6,14 @@
 #include <cstring>
 #include "quant.hpp"
 
+#ifndef AE_SHFIRST
+#define AE_SHFIRST 0
+#endif
 #ifndef AE_SPF
 #define AE_SPF 0   // s_prefetch_data showed no effect on gfx1200 (scalar cache only?)
 #endif
 #ifndef AE_SLEEP
-#define AE_SLEEP 1   // barrier poll interval (s_sleep units of 64 clocks)
+#define AE_SLEEP 8   // barrier poll interval (s_sleep units of 64 clocks): 1 congested the L2 channel of the counter (75 vs 81 t/s)
 #endif
 
 namespace mk {
@@ -32,7 +35,10 @@ struct Smem {
     float red[64];
     float sc[HC], inv[HC], gate[HC], ig[HC];
     int ids[16]; float wts[16];
-    const uint8_t * gb[8], * ub[8];   // the routed experts' gate / up bases (resolved once per phase)
+    const uint8_t * gb[8], * ub[8];
+    float lg[NT] __attribute__((aligned(16)));   // router logits (topk)
+    float cv[8 * (NT / 32)]; int ci[8 * (NT / 32)];   // per-wave top-8 candidates
+    unsigned long long tps[12]; int tp_ph, tp_n;   // AE_TRACE in-phase stamps   // the routed experts' gate / up bases (resolved once per phase)
     float sm[8], sl[8];
     int last;
     float xs[9 * NFF];   // the phase's input vector, staged once per block (instead of every thread reading it from L2)
@@ -54,9 +60,10 @@ __device__ __forceinline__ int uni(int v) { return __builtin_amdgcn_readfirstlan
 enum Ph { PH_START, PH_PLE, PH_HCD_A, PH_HCU_A, PH_QKVZ, PH_GDN, PH_GDN_OUT, PH_QKV, PH_APREP, PH_ASPLIT, PH_AOUT,
           PH_HCD_F, PH_HCU_F, PH_ROUTER, PH_GATEUP, PH_DOWN, PH_HEAD_HCD, PH_HEAD_HCU, PH_OUTPUT, PH_N };
 // AE_TRACE: in-phase timestamps of block 1 (accumulated over the layers), slots [ph][12]
-#define TPI(ph) unsigned long long * tp_ = (g.trace && blockIdx.x == 1 && threadIdx.x == 0) ? g.trace + 4096 + 2047 * 256 + (ph) * 12 : nullptr; int tpi_ = 0; \
-    if (tp_) tp_[tpi_++] += wall_clock64();
-#define TP(dep) do { if (tp_ && tpi_ < 12) tp_[tpi_++] += (unsigned long long) ((dep) != 12345.f) * wall_clock64(); } while (0)
+// (kept in LDS, added to g.trace by the next barrier: a global read-modify-write per stamp would distort the intervals)
+#define TPI(ph) const bool tp_ = g.trace && blockIdx.x == 1 && threadIdx.x == 0; \
+    if (tp_) { s.tp_ph = (ph); s.tp_n = 1; s.tps[0] = wall_clock64(); }
+#define TP(dep) do { if (tp_ && s.tp_n < 12) s.tps[s.tp_n++] = (unsigned long long) ((dep) != 12345.f) * wall_clock64(); } while (0)
 
 // L2 prefetch of this block's first rows of the next phase's matrix, issued while the barrier spins (waves 1..7)
 __device__ __forceinline__ unsigned pf_range(const uint8_t * p, unsigned bytes) {
@@ -94,6 +101,11 @@ __device__ __forceinline__ void gsync(unsigned & target, int ph = 0, const MatD 
     __syncthreads();
     unsigned pfa = 0;
     if (g.prefetch && pm && threadIdx.x >= 32) pfa = pf_mat(pm, C, hcup);
+    if (g.trace && blockIdx.x == 1 && threadIdx.x == 0 && s.tp_n > 0) {
+        unsigned long long * d = g.trace + 4096 + 2047 * 256 + s.tp_ph * 12;
+        for (int k = 0; k < s.tp_n; ++k) d[k] += s.tps[k];
+        s.tp_n = 0;
+    }
     if (threadIdx.x == 0) {
         if (blockIdx.x < 256) __hip_atomic_store(&g.in->prog[blockIdx.x], (int) (target / gridDim.x), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         if (g.trace && blockIdx.x < 256) g.trace[4096 + (target / gridDim.x) * 256 + blockIdx.x] = wall_clock64();
@@ -537,40 +549,61 @@ __device__ __attribute__((noinline)) void attn_out(const LayerD & l) {
 
 // ---------------------------------------------------------------- MoE
 // softmax top-k on wave 0 -> s.ids / s.wts (normalised), s.wts[k] = sigmoid(shared gate)
+// router top-k: every thread ranks one logit against all (lower index wins ties, as a sequential arg-max would); the
+// renormalised top-k softmax only needs the k selected logits. Also stages xm for gate_up (independent loads, overlapped).
 __device__ __attribute__((noinline)) void topk(unsigned * counts, int il) {
-    if (threadIdx.x < 32) {
-        const int lane = threadIdx.x;
-        const int per = g.n_expert / 32;   // 8
-        float v[8];
-        float m = -FLT_MAX;
-        for (int i = 0; i < per; ++i) { v[i] = g.logits_r[lane * per + i]; m = fmaxf(m, v[i]); }
-        m = wmax(m);
-        float tot = 0.f;
-        for (int i = 0; i < per; ++i) { v[i] = __expf(v[i] - m); tot += v[i]; }
-        tot = wsum<32>(tot);
-        float sum = 0.f;
-        for (int j = 0; j < g.n_used; ++j) {
-            float bv = -1.f; int bi = 0;
-            for (int i = 0; i < per; ++i) if (v[i] > bv) { bv = v[i]; bi = lane * per + i; }
-#pragma unroll
-            for (int msk = 16; msk > 0; msk >>= 1) {
-                const float ov = __shfl_xor(bv, msk, 32); const int oi = __shfl_xor(bi, msk, 32);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if (bi / per == lane) v[bi % per] = -1.f;
-            if (lane == 0) { s.ids[j] = bi; s.wts[j] = bv / tot; }
-            sum += bv / tot;
+    TPI(PH_GATEUP);
+    const int t = threadIdx.x, ne = g.n_expert, nu = g.n_used;
+    const float v = t < ne ? g.logits_r[t] : -FLT_MAX;
+    TP(v);
+    for (int i = t; i < E / 4; i += NT) ((float4 *) s.xs)[i] = ((const float4 *) g.xm)[i];
+    s.lg[t] = v;
+    __syncthreads();
+    TP(s.lg[5]);
+    // 1) every wave sorts its 32 logits (bitonic, best first: larger value, then lower index)
+    const int lane = t & 31, w = t >> 5;
+    float bv = v; int bi = t;
+#pragma unroll 1
+    for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll 1
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float ov = __shfl_xor(bv, j, 32); const int oi = __shfl_xor(bi, j, 32);
+            const bool ob = ov > bv || (ov == bv && oi < bi);
+            const bool keep_best = ((lane & j) == 0) == ((lane & k) == 0 || k == 32);
+            if (keep_best ? ob : !ob) { bv = ov; bi = oi; }
         }
-        if (lane < g.n_used) s.wts[lane] /= sum;
-        if (lane == 0) s.wts[g.n_used] = sigm(g.logits_r[g.n_expert]);
+    }
+    TP(bv);
+    if (lane < 8) { s.cv[w * 8 + lane] = bv; s.ci[w * 8 + lane] = bi; }
+    __syncthreads();
+    TP(s.cv[3]);
+    // 2) wave 0 ranks the 8 waves' top-8 candidates
+    if (w == 0) {
+        const int nc = 8 * (NT / 32);
+        for (int c0 = lane; c0 < nc; c0 += 32) {
+            const float cv = s.cv[c0]; const int ci = s.ci[c0];
+            int rank = 0;
+#pragma unroll 8
+            for (int j = 0; j < nc; ++j) { const float o = s.cv[j]; rank += (o > cv) | ((o == cv) & (s.ci[j] < ci)); }
+            if (rank < nu) { s.ids[rank] = ci; s.wts[rank] = cv; }
+        }
     }
     __syncthreads();
-    if (blockIdx.x == 0 && threadIdx.x < g.n_used) {
-        g.moe_ids[threadIdx.x] = s.ids[threadIdx.x];
-        g.in->ids[il * 8 + threadIdx.x] = s.ids[threadIdx.x];
-        if (counts) counts[s.ids[threadIdx.x]]++;
+    TP(s.wts[0]);
+    if (t < 32) {
+        const float x = t < nu ? s.wts[t] : -FLT_MAX;
+        const float m = wmax(x), e = t < nu ? __expf(x - m) : 0.f, sum = wsum<32>(e);
+        if (t < nu) s.wts[t] = e / sum;
+        if (t == 0) s.wts[nu] = sigm(g.logits_r[ne]);
     }
-    if (blockIdx.x == 0 && threadIdx.x <= g.n_used) g.moe_w[threadIdx.x] = s.wts[threadIdx.x];
+    __syncthreads();
+    if (blockIdx.x == 0 && t < nu) {
+        g.moe_ids[t] = s.ids[t];
+        g.in->ids[il * 8 + t] = s.ids[t];
+        if (counts) counts[s.ids[t]]++;
+    }
+    if (blockIdx.x == 0 && t <= nu) g.moe_w[t] = s.wts[t];
+    TP(s.wts[1]);
 }
 
 // gu[slot][0..NFF) = gate rows, gu[slot][NFF..2NFF) = up rows (raw); the shared expert is slot n_used
@@ -578,17 +611,24 @@ template <int TE, int TS>
 __device__ void gate_up_t(const LayerD & l) {
     const int nr = g.n_used * 2 * NFF;
     if (threadIdx.x < g.n_used) { const int e = s.ids[threadIdx.x]; s.gb[threadIdx.x] = l.gtab[e]; s.ub[threadIdx.x] = l.utab[e] - (size_t) NFF * l.rbe_gu; }
-    stage(g.xm, E);
+    __syncthreads();   // xm was staged by topk
     auto xl = XS_LOADER;
+#if AE_SHFIRST
+    mv_r<TS, 32>(2 * NFF, xl,
+        [&](int r) { return r < NFF ? l.sh_gate.d + (size_t) r * l.sh_gate.rb : l.sh_up.d + (size_t) (r - NFF) * l.sh_up.rb; },
+        [&](int r, float v) { g.h[nr + r] = v; });
+#endif
     mv_r<TE, 32>(nr, xl,
         [&](int r) {
             const int slot = r / (2 * NFF), rr = r % (2 * NFF);
             return (rr < NFF ? s.gb[slot] : s.ub[slot]) + (size_t) rr * l.rbe_gu;
         },
         [&](int r, float v) { g.h[r] = v; });
+#if !AE_SHFIRST
     mv_r<TS, 32>(2 * NFF, xl,
         [&](int r) { return r < NFF ? l.sh_gate.d + (size_t) r * l.sh_gate.rb : l.sh_up.d + (size_t) (r - NFF) * l.sh_up.rb; },
         [&](int r, float v) { g.h[nr + r] = v; });
+#endif
 }
 
 #ifndef AE_DR
@@ -730,10 +770,11 @@ __device__ __attribute__((noinline)) void mv_output() {
 
 // ---------------------------------------------------------------- the kernel
 #ifndef AE_WPE
-#define AE_WPE 12
+#define AE_WPE 8   // waves per EU: 192 VGPRs per thread (12 -> 120 VGPRs spilled heavily)
 #endif
 __global__ __launch_bounds__(NT, AE_WPE) void decode(int want_head) {
     unsigned target = 0;
+    if (threadIdx.x == 0) s.tp_n = 0;
     const int pos = g.in->pos;
     const int par = pos & 1;
     float * res[2] = {g.res0, g.res1};
