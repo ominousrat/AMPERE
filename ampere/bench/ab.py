@@ -14,7 +14,9 @@ Results: one JSON line per run in bench/ab.jsonl.
 import argparse, hashlib, json, os, pathlib, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
 from ampere.hw.detect import detect
 from ampere.profiles.registry import read_gguf_kv, resolve
-from ampere.planner.plan import make_plan, UserConfig, state_file
+from ampere.planner.plan import make_plan, UserConfig, state_file, default_vram_reserve, DEVICES
+from ampere.hw.detect import physical_cores, _nvidia
+from ampere.splits import resolve_split
 from ampere.bench.mtp import PROMPTS as CHAT, _edit_prompts
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]; PORT = 18084
@@ -30,9 +32,12 @@ class Peaks(threading.Thread):
     def run(self):
         d = self.card + "/device/"
         while not self.stop:
-            try:
+            if not self.card:
+                nv = _nvidia(); self.vram = max(self.vram, int(nv[2] * 2**30) if nv else 0)
+            else:
+              try:
                 self.vram = max(self.vram, int(open(d + "mem_info_vram_used").read())); self.gtt = max(self.gtt, int(open(d + "mem_info_gtt_used").read()))
-            except OSError: pass
+              except OSError: pass
             time.sleep(0.2)
 
 def pp_prompt():
@@ -48,7 +53,10 @@ def main():
     a.add_argument("--extra", default=""); a.add_argument("--pp", action="store_true"); a.add_argument("--no-mtp", action="store_true")
     a.add_argument("--spec-ngram", default=None, help="default: the profile's"); a.add_argument("--mtp-depth", type=int, default=2); a.add_argument("--temp", type=float, default=0.7); a.add_argument("--ubatch", type=int, default=0)
     a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
+    a.add_argument("--backend", default=None, choices=["vulkan", "cuda"])
+    a.add_argument("--dflash2", action="store_true", help="DFlash2 drafts instead of MTP")
     o = a.parse_args()
+    o.model = resolve_split(o.model)
 
     for _ in range(60):   # the previous run's server may still be exiting
         if subprocess.run(["pgrep", "-x", "llama-server"], capture_output=True).returncode != 0: break
@@ -56,7 +64,13 @@ def main():
     else: sys.exit("a llama-server is already running")
     prof = resolve(read_gguf_kv(o.model)); hw = detect()
     o.spec_ngram = o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")
-    plan = make_plan(prof, hw, UserConfig(ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
+    o.backend = o.backend or ("cuda" if hw.vendor == "nvidia" else "vulkan")
+    draft = None
+    if o.dflash2:
+        from ampere.dflash2 import find_draft
+        draft = find_draft(prof, o.model) or sys.exit("no DFlash2 draft: run ./ampere.sh dflash2")
+        o.no_mtp = True
+    plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
     if o.cache is not None: flags[flags.index("--moe-cache-mib") + 1] = str(o.cache)
     # frozen starting map, no dump
@@ -69,10 +83,11 @@ def main():
     env.setdefault("LLAMA_MOE_CACHE_PROF", "1")   # prints the GPU-mode hit rate / promotions every 256 steps
     for kv in o.env:
         k, _, v = kv.partition("="); env[k] = v
-    cmd = [str(ROOT/"build/vulkan/bin/llama-server")] + flags + ["-dev", "Vulkan0", "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
+    cmd = [str(ROOT/f"build/{o.backend}/bin/llama-server")] + flags + ["-dev", DEVICES[o.backend], "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
+    (ROOT/"bench").mkdir(exist_ok=True)
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    rec = {"label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
+    rec = {"dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
            "env": o.env, "extra": o.extra, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
     try:
         t0 = time.time()

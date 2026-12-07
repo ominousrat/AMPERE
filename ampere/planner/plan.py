@@ -16,7 +16,7 @@ class UserConfig:
     spec_ngram: str = "off"          # off | ngram-mod | ngram-simple | ngram-map-k: n-gram self-speculation, tried before MTP/DFlash2 each step
     dflash2: str | None = None       # path of a DFlash2 draft GGUF: block-draft speculation instead of MTP (profile [dflash2])
     dflash2_n_max: int = 0           # draft tokens per step; 0 = the profile's default
-    backend: str = "vulkan"          # vulkan | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
+    backend: str = "vulkan"          # vulkan | cuda | hip | cpu   (Phase 2 baseline: vulkan decodes faster, hip prefills faster)
     threads: int = 6
     reasoning_effort: str | None = None
     gpu_mode: bool = True            # Vulkan: GPU-resident expert cache (patch 0002), cold experts read from pinned RAM over PCIe
@@ -27,6 +27,7 @@ class EnginePlan:
     flags: list[str] = field(default_factory=list); env: dict[str, str] = field(default_factory=dict)
     cache_mib: int = 0; warnings: list[str] = field(default_factory=list); pinned_gib: float = 0.0
 
+DEVICES = {"cuda": "CUDA0", "hip": "ROCm0", "vulkan": "Vulkan0"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
 
 def kv_gib(profile, ctx, kv_type):
@@ -127,22 +128,33 @@ def state_file(state_dir, profile, model_path):
     stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", os.path.basename(model_path))
     return os.path.join(os.path.expanduser(state_dir), f"{profile['identity']['id']}-{stem}-hot.bin")
 
+def default_vram_reserve(hw):
+    """VRAM left free on top of what is in use now: 2.5 GiB, but 0.5 on cards up to 8 GiB (2.5 would leave no expert cache)."""
+    return 0.5 if 0 < hw.vram_total_gib <= 8.5 else 2.5
+
+CUDA_EXTRA_GIB = 0.5     # CUDA context + temporary buffers outside ggml's logged ones (RTX 3050: OOM on a long prompt without it)
+
+def default_ubatch(profile, hw):
+    """The profile's -ub, at most 512 on cards up to 8 GiB (the bigger compute buffers don't fit)."""
+    ub = profile.get("prefill", {}).get("ubatch_default", 512)
+    return min(ub, 512) if 0 < hw.vram_total_gib <= 8.5 else ub
+
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
     sizes = gguf_sizes(model_path, profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
     if cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
         dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
-        ub = cfg.ubatch or profile.get("prefill", {}).get("ubatch_default", 512)
+        ub = cfg.ubatch or default_ubatch(profile, hw)
         ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
         spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
-        other = mem.get("overhead_gib", 0.7) + ub_extra + spec
+        other = mem.get("overhead_gib", 0.7) + ub_extra + spec + (CUDA_EXTRA_GIB if cfg.backend == "cuda" else 0.0)
         budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
         p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
         if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
         if hw.vram_used_gib > 3.0: p.warnings.append(f"other processes use {hw.vram_used_gib:.1f} GiB of VRAM: the expert cache is smaller (start AMPERE before heavy GPU apps)")
     # -np 1: one local user; the recurrent state of 4 slots costs ~200 MiB of VRAM that the expert cache can use
-    ub = cfg.ubatch or profile.get("prefill", {}).get("ubatch_default", 512)
+    ub = cfg.ubatch or default_ubatch(profile, hw)
     f = ["-m", model_path, "-np", "1", "-t", str(cfg.threads), "-c", str(cfg.ctx), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
     f += ["--lazy-mode", "on" if cfg.ngram_mode == "ssd" else "off"]
     if cfg.ngram_mode == "ram":
@@ -153,7 +165,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     if cfg.backend == "cpu": f += ["-ngl", "0"]
     else:
         f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
-        p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
+        if cfg.backend == "cuda": p.env["CUDA_VISIBLE_DEVICES"] = "0"
+        else: p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
     if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib"):
         spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
         exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
@@ -181,7 +194,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         if not 1 <= n_max <= 7: raise ValueError("DFlash2 n_max must be 1..7 (block size 8)")
         f += ["-md", cfg.dflash2, "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(n_max),
               "--spec-draft-n-ubatch", str(d2.get("n_ubatch", 128))]
-        if cfg.backend != "cpu": f += ["-ngld", "99", "-devd", {"hip": "ROCm0", "vulkan": "Vulkan0"}[cfg.backend]]
+        if cfg.backend != "cpu": f += ["-ngld", "99", "-devd", DEVICES[cfg.backend]]
     elif cfg.mtp:
         mtp = profile.get("mtp", {})
         if "P5" in mtp.get("requires_patch", []):

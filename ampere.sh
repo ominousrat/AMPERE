@@ -3,7 +3,7 @@
 #
 #   ./ampere.sh [run] [model.gguf] [options]   build if needed, then start the server + web UI (default command)
 #   ./ampere.sh plan  [model.gguf] [options]   print the planned settings and command, start nothing
-#   ./ampere.sh build [vulkan|hip|cpu]         sync llama.cpp with patches/, then build (default vulkan)
+#   ./ampere.sh build [vulkan|cuda|hip|cpu]    sync llama.cpp with patches/, then build (default cuda on NVIDIA, else vulkan)
 #   ./ampere.sh sync                           only the llama.cpp <-> patches/ sync (no build)
 #   ./ampere.sh save                           store edits made in third_party/llama.cpp into patches/
 #   ./ampere.sh test                           unit tests
@@ -16,7 +16,7 @@
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
 # Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
-#                                    --backend vulkan|hip|cpu  --vram-reserve GiB  --port N
+#                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
 # Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with
@@ -46,6 +46,7 @@ check_deps() {
     case $1 in
         vulkan) need glslc shaderc "Vulkan shaders"
                 [ -f /usr/include/vulkan/vulkan.h ] || die "missing Vulkan headers. Install: sudo pacman -S vulkan-headers spirv-headers";;
+        cuda)   [ -x /opt/cuda/bin/nvcc ] || command -v nvcc >/dev/null || die "missing CUDA. Install: sudo pacman -S cuda";;
         hip)    [ -d /opt/rocm ] || die "missing ROCm. Install: sudo pacman -S rocm-hip-sdk rocblas hipblas hipblaslt rocwmma";;
     esac
 }
@@ -99,7 +100,8 @@ build() {
         cpu)    ;;
         hip)    args=(-DGGML_HIP=ON -DGPU_TARGETS=gfx1200 -DCMAKE_PREFIX_PATH=/opt/rocm);;
         vulkan) args=(-DGGML_VULKAN=ON);;
-        *) die "unknown backend '$f' (vulkan|hip|cpu)";;
+        cuda)   args=(-DGGML_CUDA=ON); [ -x /opt/cuda/bin/nvcc ] && args+=(-DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc);;
+        *) die "unknown backend '$f' (vulkan|cuda|hip|cpu)";;
     esac
     check_deps "$f"
     sync_llama
@@ -117,16 +119,16 @@ find_model() {
     for a in "$@"; do [[ $a == *.gguf && $prev != --dflash2 ]] && { echo "$a"; return; }; prev=$a; done
     [ -n "${AMPERE_MODEL:-}" ] && { echo "$AMPERE_MODEL"; return; }
     local m
-    m=$(ls "$HOME"/models/*-00001-of-*.gguf 2>/dev/null | head -1)
+    m=$(ls "$HOME"/models/*-00001-of-*.gguf "$HOME"/Documents/model/*/*-00001-of-*.gguf 2>/dev/null | head -1 || true)
     [ -z "$m" ] && m=$(ls "$HOME"/models/*.gguf 2>/dev/null | head -1)
-    [ -n "$m" ] || die "no model given and none found in ~/models (pass a .gguf path or set AMPERE_MODEL)"
+    [ -n "$m" ] || die "no model given and none found in ~/models or ~/Documents/model (pass a .gguf path or set AMPERE_MODEL)"
     echo "$m"
 }
 
-backend_of() {  # value of --backend in the run options, default vulkan
+backend_of() {  # value of --backend in the run options; default cuda on an NVIDIA-only machine, else vulkan
     local prev=""
     for a in "$@"; do [ "$prev" = --backend ] && { echo "$a"; return; }; prev=$a; done
-    echo vulkan
+    if [ ! -e /dev/kfd ] && command -v nvidia-smi >/dev/null; then echo cuda; else echo vulkan; fi
 }
 
 cmd=${1:-run}; [ $# -gt 0 ] && shift
@@ -139,7 +141,7 @@ case $cmd in
             die "a llama-server is already running (one at a time: GPU memory). Stop it first: pkill -x llama-server"
         fi
         exec python3 -m ampere "$cmd" "$model" "${opts[@]+"${opts[@]}"}" ;;
-    build) build "${1:-vulkan}" ;;
+    build) build "${1:-$(backend_of)}" ;;
     dflash2) sync_llama; exec python3 -m ampere.dflash2 setup "$@" ;;
     sync)  sync_llama; say "llama.cpp and $PATCH are in sync" ;;
     save)  [ -d "$LLAMA/.git" ] || die "no $LLAMA checkout"

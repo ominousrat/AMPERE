@@ -147,3 +147,18 @@ The owner asked to make the engine run with DFlash2 and to find the right draft 
   - No long-context test. Acceptance is reported to fall with context, since the draft sees a sliding window of 2048 tokens.
   - No adaptive MTP↔DFlash2 switch. That is a possible next step: pick the drafter per request from recent acceptance.
   - PR #33695 is unmerged. Drop its hunks from 0002 when the pin passes it.
+
+## NVIDIA laptop (2026-12-07): runs on CUDA
+Owner request: run on a laptop with an RTX 3050 6 GB, 16 GB RAM, Ryzen 5 7235HS (4C/8T), with `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF` IQ3_XXS in `~/Documents/model/`.
+- **Model** `[verified 2026-12-07]`: qwen4exp, profile assertions match. Dense VRAM set 1.81 GiB, trunk experts 11.28 GiB, n-gram table 10.73 GiB. The repo targets the alesha-pro Strata fork `[from source: https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF]`, but the GGUF loads in our pin. The n-gram shard has a non-standard name; `ampere/splits.py` links both under split names in `~/models-ampere/` (originals untouched).
+- **Changes:** `cuda` backend in `ampere.sh`/planner/bench (default on NVIDIA-only machines); NVIDIA detection through nvidia-smi; on cards up to 8 GiB: VRAM reserve 0.5 GiB on top of current use (deliberate exception to the 2.5 GiB rule, which is about the 9060 XT), ctx 16384, `-ub` 512; 0.5 GiB extra CUDA headroom; threads = physical cores (max 6).
+- **Results** `[verified 2026-12-07, but with a game and Discord/Steam running, so a lower bound]`: CUDA + MTP d2 decodes at about 5-12 t/s (varies by prompt). A 7.3k-token prompt completed at 13 t/s. With `-ub 1024` and no extra headroom the same prompt ran out of VRAM.
+- **Not done:** CUDA without MTP, Vulkan on this laptop (built, never benchmarked), a clean run on an idle machine, the slow long-prompt path (to try: `--no-op-offload`, `--moe-cache-cpu-share`, smaller `-ub`). GPU mode (patch 0002) stays off here: Vulkan-only, and its pinned experts don't fit 16 GB of RAM.
+- The AMD machine's behaviour should be unchanged (unit tests pass) `[not re-run on the 9060 XT]`.
+
+### DFlash2 on the laptop, and idle-machine numbers (2026-12-07)
+`[verified 2026-12-07]`, game closed, CUDA, ctx 16384, 6 chat prompts x 2 reps, 96 tokens, temp 0.7, second-rep mean:
+- DFlash2 (`--dflash2`, Q8_0 draft converted on this machine): works, **18.2 t/s**, acceptance 0.37, VRAM peak 5.10 GiB, expert cache 1536 MiB.
+- MTP d2 (default): **21.0 t/s**, acceptance 0.54, VRAM peak 5.18 GiB, cache 1792 MiB. MTP stays the default. Per-prompt spread is large (7-30 t/s); code-only prompts not compared.
+- Long prompt (7.3k tokens) with DFlash2: no OOM, 148 t/s first pass, 345 t/s second. This replaces the 13 t/s above, which was measured with the game running.
+- `ampere.bench.ab` has a `--dflash2` option.

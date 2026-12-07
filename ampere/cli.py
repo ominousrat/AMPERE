@@ -1,8 +1,9 @@
 """ampere CLI:  python3 -m ampere profile list | profile check <gguf> | plan <gguf> [--backend ..] | run <gguf> ..."""
 import argparse, os, shlex, subprocess, sys
-from ampere.hw.detect import detect
+from ampere.hw.detect import detect, physical_cores
+from ampere.splits import resolve_split
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
-from ampere.planner.plan import make_plan, UserConfig
+from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, DEVICES
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "quantize":
@@ -11,9 +12,9 @@ def main():
     a = argparse.ArgumentParser(prog="ampere"); sub = a.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("profile"); pl.add_argument("action", choices=["list", "check"]); pl.add_argument("gguf", nargs="?")
     for n in ("plan", "run"):
-        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default="vulkan", choices=["vulkan", "hip", "cpu"])
-        s.add_argument("--vram-reserve", type=float, default=2.5); s.add_argument("--ngram", default="ssd", choices=["ssd", "ram"])
-        s.add_argument("--ctx", type=int, default=32768); s.add_argument("--no-mtp", action="store_true"); s.add_argument("--effort")
+        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default=None, choices=["vulkan", "cuda", "hip", "cpu"], help="default: cuda on NVIDIA, else vulkan")
+        s.add_argument("--vram-reserve", type=float, default=None, help="GiB; default 2.5, 0.5 on cards up to 8 GiB"); s.add_argument("--ngram", default="ssd", choices=["ssd", "ram"])
+        s.add_argument("--ctx", type=int, default=None, help="default 32768, 16384 on cards up to 8 GiB"); s.add_argument("--no-mtp", action="store_true"); s.add_argument("--effort")
         s.add_argument("--port", type=int, default=8080); s.add_argument("--no-gpu-mode", action="store_true")
         s.add_argument("--mtp-depth", type=int, default=None, help="MTP draft tokens per step (profile default 2; 3 measured slower)")
         s.add_argument("--ubatch", type=int, default=0, help="prompt-processing batch (-ub); profile default 1024; 2048 = faster prompts, smaller expert cache")
@@ -26,6 +27,7 @@ def main():
     if o.cmd == "profile" and o.action == "list":
         for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
         return 0
+    if o.cmd != "profile": o.gguf = resolve_split(o.gguf)
     kv = read_gguf_kv(o.gguf); prof = resolve(kv)
     if o.cmd == "profile":
         bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
@@ -37,11 +39,15 @@ def main():
             if not o.dflash2: print("no DFlash2 draft found for this model: run ./ampere.sh dflash2 first", file=sys.stderr); return 1
         bad = check_draft(prof, o.dflash2)
         if bad: print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
-    hw = detect(); plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,
+    hw = detect()
+    o.backend = o.backend or ("cuda" if hw.vendor == "nvidia" else "vulkan")
+    if o.vram_reserve is None: o.vram_reserve = default_vram_reserve(hw)
+    o.ctx = o.ctx or (16384 if 0 < hw.vram_total_gib <= 8.5 else 32768)
+    plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, threads=min(6, physical_cores()), mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,
         mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2),
         ubatch=o.ubatch, dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")), o.gguf)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", {"hip": "ROCm0", "vulkan": "Vulkan0"}[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
+    cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
     print(f"profile: {prof['identity']['display']}{mode}\ncache: {plan.cache_mib} MiB   env: {plan.env}")
     for w in plan.warnings: print("WARNING:", w)
