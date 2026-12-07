@@ -17,7 +17,7 @@
 #
 # Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
 #                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
-# Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models.
+# Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with
 # patches/0002-*.patch. The sync is two-way and runs before every build:
@@ -125,10 +125,10 @@ find_model() {
     echo "$m"
 }
 
-backend_of() {  # value of --backend in the run options; default cuda on an NVIDIA-only machine, else vulkan
+backend_of() {  # value of --backend in the options, else picked from the detected GPU
     local prev=""
     for a in "$@"; do [ "$prev" = --backend ] && { echo "$a"; return; }; prev=$a; done
-    if [ ! -e /dev/kfd ] && command -v nvidia-smi >/dev/null; then echo cuda; else echo vulkan; fi
+    python3 -c "from ampere.hw.detect import detect; from ampere.planner.plan import default_backend; print(default_backend(detect()))"
 }
 
 cmd=${1:-run}; [ $# -gt 0 ] && shift
@@ -147,12 +147,12 @@ case $cmd in
     save)  [ -d "$LLAMA/.git" ] || die "no $LLAMA checkout"
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;
     test)  python3 -m unittest discover -s tests -t . ;;
-    bench) build vulkan
+    bench) build "$(backend_of "$@")"
            pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
            exec python3 -m ampere.bench.ab "$@" ;;
     quantize)
         [ $# -ge 1 ] || die "usage: ./ampere.sh quantize <model.gguf> [options] (see --help of: python3 -m ampere quantize -h)"
-        build vulkan; exec python3 -m ampere quantize "$@" ;;
+        build "$(backend_of)"; exec python3 -m ampere quantize "$@" ;;
     imatrix|ppl)
         model=$(find_model "$@"); text=${2:-}
         if [ -z "$text" ]; then   # calibration (imatrix) and evaluation (ppl) use different texts
@@ -162,15 +162,17 @@ case $cmd in
         fi
         outdir=${AMPERE_QUANT_DIR:-$HOME/models-ampere}; mkdir -p "$outdir"   # never write next to the original model
         imat="$outdir/$(basename "${model%.gguf}" | sed -E 's/-[0-9]{5}-of-[0-9]{5}$//').imatrix.gguf"
-        build vulkan
+        backend=$(backend_of); build "$backend"
+        model=$(python3 -c "import sys; from ampere.splits import resolve_split; print(resolve_split(sys.argv[1]))" "$model")
         pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
         # the planner's GPU settings (expert cache, VRAM reserve), without MTP, at a 512-token context
         mapfile -t gpu < <(python3 -c "
-import sys; from ampere.hw.detect import detect; from ampere.profiles.registry import read_gguf_kv, resolve; from ampere.planner.plan import make_plan, UserConfig
-p = make_plan(resolve(read_gguf_kv(sys.argv[1])), detect(), UserConfig(ctx=512, mtp=False, spec_ngram='off'), sys.argv[1])
-i = p.flags.index('-ngl'); print('\n'.join(p.flags[i:i+5] if '--moe-cache-mib' in p.flags else p.flags[i:i+3]))" "$model")
-        env HIP_VISIBLE_DEVICES=0 "build/vulkan/bin/llama-$([ "$cmd" = ppl ] && echo perplexity || echo imatrix)" -m "$model" -f "$text" -c 512 -b 512 \
-            -fa on -dev Vulkan0 "${gpu[@]}" $([ "$cmd" = imatrix ] && echo "-o $imat --output-frequency 1000") ;;
+import sys; from ampere.hw.detect import detect; from ampere.profiles.registry import read_gguf_kv, resolve; from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, DEVICES
+hw = detect(); b = sys.argv[2]
+p = make_plan(resolve(read_gguf_kv(sys.argv[1])), hw, UserConfig(ctx=512, mtp=False, spec_ngram='off', backend=b, vram_reserve_gib=default_vram_reserve(hw)), sys.argv[1])
+i = p.flags.index('-ngl'); print('\n'.join(p.flags[i:i+5] if '--moe-cache-mib' in p.flags else p.flags[i:i+3])); print('-dev'); print(DEVICES[b])" "$model" "$backend")
+        env HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 "build/$backend/bin/llama-$([ "$cmd" = ppl ] && echo perplexity || echo imatrix)" -m "$model" -f "$text" -c 512 -b 512 \
+            -fa on "${gpu[@]}" $([ "$cmd" = imatrix ] && echo "-o $imat --output-frequency 1000") ;;
     clean) rm -rf build; say "removed build/" ;;
     -h|--help|help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command '$cmd' (run|plan|build|sync|save|test|bench|quantize|imatrix|ppl|clean|help)" ;;

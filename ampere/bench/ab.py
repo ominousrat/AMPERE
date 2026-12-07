@@ -14,7 +14,7 @@ Results: one JSON line per run in bench/ab.jsonl.
 import argparse, hashlib, json, os, pathlib, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
 from ampere.hw.detect import detect
 from ampere.profiles.registry import read_gguf_kv, resolve
-from ampere.planner.plan import make_plan, UserConfig, state_file, default_vram_reserve, DEVICES
+from ampere.planner.plan import make_plan, UserConfig, state_file, default_vram_reserve, default_backend, DEVICES
 from ampere.hw.detect import physical_cores, _nvidia
 from ampere.splits import resolve_split
 from ampere.bench.mtp import PROMPTS as CHAT, _edit_prompts
@@ -64,7 +64,7 @@ def main():
     else: sys.exit("a llama-server is already running")
     prof = resolve(read_gguf_kv(o.model)); hw = detect()
     o.spec_ngram = o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")
-    o.backend = o.backend or ("cuda" if hw.vendor == "nvidia" else "vulkan")
+    o.backend = o.backend or default_backend(hw)
     draft = None
     if o.dflash2:
         from ampere.dflash2 import find_draft

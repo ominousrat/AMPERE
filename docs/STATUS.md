@@ -1,7 +1,8 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
-**Last updated:** 2026-12-06 (DFlash2)
+**Last updated:** 2026-12-07 (NVIDIA/CUDA support, docs)
+**Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA (NVIDIA RTX 3050 6 GB laptop, see "NVIDIA laptop" below).
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
@@ -153,7 +154,8 @@ Owner request: run on a laptop with an RTX 3050 6 GB, 16 GB RAM, Ryzen 5 7235HS 
 - **Model** `[verified 2026-12-07]`: qwen4exp, profile assertions match. Dense VRAM set 1.81 GiB, trunk experts 11.28 GiB, n-gram table 10.73 GiB. The repo targets the alesha-pro Strata fork `[from source: https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF]`, but the GGUF loads in our pin. The n-gram shard has a non-standard name; `ampere/splits.py` links both under split names in `~/models-ampere/` (originals untouched).
 - **Changes:** `cuda` backend in `ampere.sh`/planner/bench (default on NVIDIA-only machines); NVIDIA detection through nvidia-smi; on cards up to 8 GiB: VRAM reserve 0.5 GiB on top of current use (deliberate exception to the 2.5 GiB rule, which is about the 9060 XT), ctx 16384, `-ub` 512; 0.5 GiB extra CUDA headroom; threads = physical cores (max 6).
 - **Results** `[verified 2026-12-07, but with a game and Discord/Steam running, so a lower bound]`: CUDA + MTP d2 decodes at about 5-12 t/s (varies by prompt). A 7.3k-token prompt completed at 13 t/s. With `-ub 1024` and no extra headroom the same prompt ran out of VRAM.
-- **Not done:** CUDA without MTP, Vulkan on this laptop (built, never benchmarked), a clean run on an idle machine, the slow long-prompt path (to try: `--no-op-offload`, `--moe-cache-cpu-share`, smaller `-ub`). GPU mode (patch 0002) stays off here: Vulkan-only, and its pinned experts don't fit 16 GB of RAM.
+- Docs (README, ARCHITECTURE §15, patches/README, CLAUDE.md) now cover NVIDIA.
+- **Not done:** `bench`/`quantize`/`imatrix`/`ppl` now pick the build from the detected GPU; on CUDA `ppl` and `quantize --dry-run` ran `[verified 2026-12-07]`, `imatrix`, a full `quantize` and `./ampere.sh bench` were not run. CUDA without MTP, Vulkan on this laptop (built, never benchmarked), a clean run on an idle machine, the slow long-prompt path (to try: `--no-op-offload`, `--moe-cache-cpu-share`, smaller `-ub`). GPU mode (patch 0002) stays off here: Vulkan-only, and its pinned experts don't fit 16 GB of RAM.
 - The AMD machine's behaviour should be unchanged (unit tests pass) `[not re-run on the 9060 XT]`.
 
 ### DFlash2 on the laptop, and idle-machine numbers (2026-12-07)
@@ -162,3 +164,10 @@ Owner request: run on a laptop with an RTX 3050 6 GB, 16 GB RAM, Ryzen 5 7235HS 
 - MTP d2 (default): **21.0 t/s**, acceptance 0.54, VRAM peak 5.18 GiB, cache 1792 MiB. MTP stays the default. Per-prompt spread is large (7-30 t/s); code-only prompts not compared.
 - Long prompt (7.3k tokens) with DFlash2: no OOM, 148 t/s first pass, 345 t/s second. This replaces the 13 t/s above, which was measured with the game running.
 - `ampere.bench.ab` has a `--dflash2` option.
+
+### Custom-kernel request for the laptop (2026-12-07): no CUDA port
+The owner asked for the AMD-style custom path (patch 0002 GPU mode) on the 3050. `[verified 2026-12-07]`, same bench settings as above, second-rep means:
+- Vulkan plain: 17.0 t/s. Vulkan + GPU mode forced (`LLAMA_MOE_CACHE_GPU=1`, spare 4): about 19.4 t/s (from the server log), VRAM-bank hit rate 51%. About 10 GiB pinned; MemAvailable fell below 0.9 GiB and a watchdog killed the server before the bench finished. **Not usable on 16 GB; keep it off.**
+- A CUDA port of 0002 would need the same pinned set, so it was not written.
+- CUDA `--moe-cache-cpu-share` 0.25 / 0.5 / 1.0: 12.8 / 9.1 / 8.6 t/s. Keep the default 0.
+- **Noise:** a repeat of the CUDA default gave 15.3 t/s against 21.0 earlier. Single runs here vary by about 30% (cause not investigated), so CUDA vs Vulkan vs GPU mode is not settled.

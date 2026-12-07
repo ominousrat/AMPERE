@@ -261,3 +261,6 @@ The §12 design is built and measured in `patches/0002`. Numbers are in the benc
 - **PCIe is fixed at about 28 GB/s for GPU reads of system RAM** on this AM5 + RX 9060 XT box, by every path: shaders, matvec, and copy-engine DMA, at PCIe 5.0 x16 with the IOMMU in passthrough. Cold-expert reads and promotions share that budget, so moving promotions to a background queue saves CPU time but not wall time; it was built, measured and reverted.
 - What still moves decode speed is **fewer bytes on PCIe or in VRAM per token**: a bigger bank (planner accuracy, smaller dense weights) or a smaller quant. On IQ4_XS, the opt-in `ampere quantize` (dense + lm_head → q4_K with an imatrix) gives +15% for +1.5% perplexity.
 - The host side is now small: `after_compute` takes about 1 ms per step, of which about 0.6 ms waits for VRAM→host writebacks of evicted experts that have no pinned copy.
+
+## 15. NVIDIA / CUDA backend (2026-12-07)
+`cuda` is a third GPU flavour next to `vulkan` and `hip`, and the default on NVIDIA-only machines. It uses llama.cpp's expert cache; GPU mode (§13) is not available there. The planner detects the card through nvidia-smi and adjusts defaults for cards up to 8 GiB. `[verified 2026-12-07]` on one RTX 3050 6 GB laptop; results in [STATUS.md](STATUS.md), "NVIDIA laptop".

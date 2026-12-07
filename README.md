@@ -1,8 +1,8 @@
 # AMPERE
 
-AMPERE is a local inference engine for large MoE models on AMD GPUs. It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan, with HIP as an option) plus a patch series. Model profile #1 is **Qwen4-35B-A3B** (UD-Q4_K_M, 32.8 GiB) running on a 16 GB RX 9060 XT.
+AMPERE is a local inference engine for large MoE models on AMD and NVIDIA GPUs. It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (Vulkan or HIP on AMD, CUDA on NVIDIA) plus a patch series. Model profile #1 is **Qwen4-35B-A3B** (UD-Q4_K_M, 32.8 GiB) running on a 16 GB RX 9060 XT.
 
-The main idea is a **GPU-resident expert cache**:
+The main idea, on AMD with Vulkan, is a **GPU-resident expert cache** (NVIDIA uses llama.cpp's expert cache, see [NVIDIA](#nvidia-cuda)):
 - The hot experts live in VRAM, and the GPU reads the rest from pinned system RAM over PCIe.
 - A decode step runs as one GPU graph, with no CPU round trips.
 - Repeatedly used experts are promoted into VRAM between steps, and the learned hot set is kept across runs.
@@ -19,12 +19,33 @@ at +1.5% perplexity.
 
 Greedy output is byte-identical to upstream's expert cache. Full measurements are in [docs/research/bench-phase2-baseline.md](docs/research/bench-phase2-baseline.md).
 
+## NVIDIA (CUDA)
+
+AMPERE also runs on NVIDIA cards. It was tested on one laptop: **RTX 3050 6 GB**, 16 GB RAM, Ryzen 5 7235HS, with Qwen4-35B-A3B [GSQ-RCO IQ3_XXS](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF).
+
+| CUDA, ctx 16384, 6 chat prompts, temp 0.7 | Decode | Draft acceptance | VRAM peak |
+|---|---|---|---|
+| MTP depth 2 (default) | 21.0 t/s | 0.54 | 5.18 GiB |
+| DFlash2 (`--dflash2`) | 18.2 t/s | 0.37 | 5.10 GiB |
+
+Speed varies a lot between prompts (7–30 t/s). A 7.3k-token prompt with DFlash2 processed at 148 t/s on the first pass and 345 t/s on the second. These numbers are not comparable with the AMD ones above: the card, model file and settings all differ.
+
+```bash
+sudo pacman -S cuda                                   # once
+./ampere.sh run /path/to/model-00001-of-00002.gguf    # picks CUDA on an NVIDIA-only machine; or pass --backend cuda
+```
+
+- On cards up to 8 GiB the defaults change: 0.5 GiB VRAM reserve (instead of 2.5), context 16384, `-ub` at most 512.
+- The GPU-resident expert cache (patch 0002's GPU mode) is Vulkan-only and tested only on AMD. CUDA uses llama.cpp's expert cache.
+- A second shard published under its own name (`*ngram*.gguf`) is linked under the expected split name in `~/models-ampere`. The originals are not touched.
+- `bench`, `quantize`, `imatrix` and `ppl` also use the CUDA build on NVIDIA.
+
 ## Setup
 
 Everything goes through one script, `ampere.sh`:
 
 ```bash
-./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models)
+./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models or ~/Documents/model/*/)
 ./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080
 ./ampere.sh plan                 # show settings and command only
 ./ampere.sh help                 # all commands: run plan build sync save test bench quantize imatrix ppl clean
@@ -32,18 +53,19 @@ Everything goes through one script, `ampere.sh`:
 
 llama.cpp edits are saved into `patches/` automatically before each build (or with `./ampere.sh save`). After a `git pull` that changed the patch, the next run re-applies it.
 
-Requirements: Vulkan headers, SPIR-V headers and shaderc (RADV is fine), Python 3.10 or newer, and about 32 GB of RAM. Model files are not included.
+Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shaderc on AMD (RADV is fine) or CUDA on NVIDIA. The AMD setup above needs about 32 GB of RAM; the NVIDIA laptop ran a smaller quant in 16 GB. Model files are not included.
 
 `ampere run` options:
+- `--backend vulkan|cuda|hip|cpu` picks the build (default: CUDA on NVIDIA, else Vulkan).
 - `--ctx N` sets the context length.
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
 - `--dflash2` uses DFlash2 block drafts instead of MTP (see below). `--dflash2-n-max N` (1–7, default 4) sets the draft length.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.
-- `--ubatch N` sets the prompt-processing batch (default 1024). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
+- `--ubatch N` sets the prompt-processing batch (default 1024, 512 on cards up to 8 GiB). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
 - `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
 - `--no-gpu-mode` switches to upstream's dynamic cache.
 - `--effort off|low|high|xhigh` sets the thinking effort.
-- `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5).
+- `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5, 0.5 on cards up to 8 GiB).
 
 Use `plan` instead of `run` to print the command without starting it.
 
@@ -59,7 +81,7 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 - The draft is converted with the pinned llama.cpp converter (in a private venv, `~/.cache/ampere/convert-venv`), so it always matches the engine. Don't use downloaded DFlash2 GGUFs: several were made with converters that don't match.
 - Speed on the IQ4_XS + q4_K-dense file (6 prompts, 400 tokens): through `ampere run` with thinking on, **94–96 t/s vs 89–92 for MTP**. Without thinking it's a tie on average (89.6 vs 88.7 t/s), with a big split by task: code and math 105–115 t/s (MTP 87–99), prose 66–90 (MTP 81–93).
 - It needs 0.66 GiB of VRAM against MTP's 0.41, so the expert bank is about 256 MiB smaller. It replaces MTP; n-gram drafting still runs first.
-- It only works on Vulkan/HIP builds with patch 0002, which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
+- It needs a build with patch 0002 (`ampere.sh` always applies it; run on Vulkan and CUDA, not tested on HIP), which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
 
 ## Re-quantizing to 4 bit
 
@@ -88,4 +110,4 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 
 ## Safety notes
 
-GPU mode pins about 11 GiB of system RAM in amdgpu GTT. The planner checks the GTT size and RAM margins and falls back to the dynamic cache if they are too small.
+GPU mode (AMD, Vulkan) pins about 11 GiB of system RAM in amdgpu GTT. The planner checks the GTT size and RAM margins and falls back to the dynamic cache if they are too small.

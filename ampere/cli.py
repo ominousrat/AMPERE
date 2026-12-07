@@ -3,7 +3,7 @@ import argparse, os, shlex, subprocess, sys
 from ampere.hw.detect import detect, physical_cores
 from ampere.splits import resolve_split
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
-from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, DEVICES
+from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, DEVICES
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "quantize":
@@ -40,7 +40,7 @@ def main():
         bad = check_draft(prof, o.dflash2)
         if bad: print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
     hw = detect()
-    o.backend = o.backend or ("cuda" if hw.vendor == "nvidia" else "vulkan")
+    o.backend = o.backend or default_backend(hw)
     if o.vram_reserve is None: o.vram_reserve = default_vram_reserve(hw)
     o.ctx = o.ctx or (16384 if 0 < hw.vram_total_gib <= 8.5 else 32768)
     plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, threads=min(6, physical_cores()), mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,

@@ -96,13 +96,16 @@ def main(argv=None):
     a.add_argument("--imatrix-exclude", default="", help="comma list of name substrings that do not use the imatrix")
     a.add_argument("--out", default=os.path.expanduser("~/models-ampere")); a.add_argument("--dry-run", action="store_true")
     a.add_argument("--threads", type=int, default=os.cpu_count() or 8); a.add_argument("--name", help="output stem (default: <input stem>-AMPERE-<to>-<groups>)")
-    a.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build/vulkan/bin/llama-quantize"))
+    a.add_argument("--bin", help="llama-quantize to use (default: the build for the detected GPU)")
     o = a.parse_args(argv)
     groups = [g.strip() for g in o.groups.split(",") if g.strip()]
     bad = [g for g in groups if g not in GROUPS]
     if bad: a.error(f"unknown group(s) {bad}; choose from {GROUPS}")
-    from ampere.planner.plan import model_shards
-    shards = model_shards(o.gguf)
+    from ampere.hw.detect import detect
+    from ampere.planner.plan import model_shards, default_backend
+    from ampere.splits import resolve_split
+    o.bin = o.bin or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f"build/{default_backend(detect())}/bin/llama-quantize")
+    shards = model_shards(resolve_split(o.gguf))
     rows, before, after = plan(shards, o.to, groups)
     conv = [r for r in rows if r[1] != r[2]]
     by = {}
@@ -123,7 +126,7 @@ def main(argv=None):
     if o.dry_run:
         print(f"would write {os.path.join(o.out, stem)}{'-0000N-of-%05d' % len(shards) if len(shards) > 1 else ''}.gguf"); return 0
     if not os.path.exists(o.bin): sys.exit(f"{o.bin} missing: run ./ampere.sh build (it builds llama-quantize too)")
-    models_dir = os.path.realpath(os.path.dirname(shards[0]))
+    models_dir = os.path.dirname(os.path.realpath(shards[0]))
     out_dir = os.path.realpath(os.path.expanduser(o.out))
     if out_dir == models_dir: sys.exit("refusing to write next to the original model (--out must be another folder)")
     os.makedirs(out_dir, exist_ok=True)

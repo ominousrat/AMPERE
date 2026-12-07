@@ -128,6 +128,10 @@ def state_file(state_dir, profile, model_path):
     stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", os.path.basename(model_path))
     return os.path.join(os.path.expanduser(state_dir), f"{profile['identity']['id']}-{stem}-hot.bin")
 
+def default_backend(hw):
+    """The one place that picks the build for the detected GPU (cli, bench, quantize and ampere.sh all use it)."""
+    return "cuda" if hw.vendor == "nvidia" else "vulkan"
+
 def default_vram_reserve(hw):
     """VRAM left free on top of what is in use now: 2.5 GiB, but 0.5 on cards up to 8 GiB (2.5 would leave no expert cache)."""
     return 0.5 if 0 < hw.vram_total_gib <= 8.5 else 2.5

@@ -13,9 +13,9 @@ Read these, in order, before doing anything:
 - **Phased execution.** Work only on the current phase in STATUS.md. Stop for owner approval at each phase boundary.
 - **Facts over assumptions.** The brief's description of the model was partly wrong vs. the actual GGUF (see `docs/research/model-qwen4-35b-a3b.md`). Always check the real file metadata (`tools/gguf_dump.py`) before relying on an architectural claim.
 - **Mark uncertainty.** In docs, tag claims as `[verified <date>]`, `[from source: <url>]`, or `[unverified]`.
-- **Do not hand-write GEMM kernels** in Phase 1–2 (owner constraint). Compute goes through ggml (HIP first, Vulkan fallback).
+- **Do not hand-write GEMM kernels** in Phase 1–2 (owner constraint). Compute goes through ggml (HIP first, Vulkan fallback; CUDA on NVIDIA).
 - **Model files** live in `/home/rat/models` (~33 GiB, read-only for us). Never modify or move them.
-- **Desktop safety.** The RX 9060 XT drives all three monitors. Any test that fills VRAM must honor the VRAM reserve (default 2.5 GiB).
+- **Desktop safety.** The RX 9060 XT drives all three monitors. Any test that fills VRAM must honor the VRAM reserve (default 2.5 GiB; the planner uses 0.5 GiB on cards up to 8 GiB, e.g. the NVIDIA test laptop).
 - **Hardware isolation.** ROCm also enumerates the iGPU (gfx1036). Always run with `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` pinned to the 9060 XT.
 
 ## Layout
