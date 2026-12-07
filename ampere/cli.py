@@ -23,6 +23,8 @@ def main():
         s.add_argument("--dflash2", nargs="?", const="auto", default=None, metavar="DRAFT_GGUF",
                        help="DFlash2 block drafts instead of MTP (faster on code/math, slower on prose); draft from ./ampere.sh dflash2")
         s.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (1..7, profile default 4)")
+        s.add_argument("--moe-cache-cpu-share", type=float, nargs="?", const=0.5, default=None, metavar="F",
+                       help="share of expert-cache misses computed on the CPU, 0..1 (no value: 0.5)")
     o = a.parse_args()
     if o.cmd == "profile" and o.action == "list":
         for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
@@ -47,6 +49,9 @@ def main():
         mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2),
         ubatch=o.ubatch, dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")), o.gguf)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if o.moe_cache_cpu_share is not None:
+        if not 0 <= o.moe_cache_cpu_share <= 1: print("--moe-cache-cpu-share must be 0..1", file=sys.stderr); return 1
+        plan.flags += ["--moe-cache-cpu-share", str(o.moe_cache_cpu_share)]
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
     print(f"profile: {prof['identity']['display']}{mode}\ncache: {plan.cache_mib} MiB   env: {plan.env}")
