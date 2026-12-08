@@ -15,7 +15,7 @@ The main idea, on AMD with Vulkan, is a **GPU-resident expert cache** (NVIDIA us
 
 **UD-IQ4_XS** (same card, `ampere run` settings, 12 chat prompts × 256 tokens): 68.6 t/s decode, about 730 t/s prompt processing
 (7.3k tokens). Re-quantized with `./ampere.sh quantize` (dense weights and lm_head to q4_K, with an importance matrix): **79–82 t/s**
-at +1.5% perplexity.
+at +1.5% perplexity. In real chat use the owner reports 90–95 t/s with that file (not re-measured).
 
 Greedy output is byte-identical to upstream's expert cache. Full measurements are in [docs/research/bench-phase2-baseline.md](docs/research/bench-phase2-baseline.md).
 
@@ -28,7 +28,14 @@ AMPERE also runs on NVIDIA cards. It was tested on one laptop: **RTX 3050 6 GB**
 | MTP depth 2 (default) | 21.0 t/s | 0.54 | 5.18 GiB |
 | DFlash2 (`--dflash2`) | 18.2 t/s | 0.37 | 5.10 GiB |
 
-Speed varies a lot between prompts (7–30 t/s). A 7.3k-token prompt with DFlash2 processed at 148 t/s on the first pass and 345 t/s on the second. These numbers are not comparable with the AMD ones above: the card, model file and settings all differ.
+These were measured on 2026-12-07, before the two laptop optimizations below. Speed varies a lot between prompts (7–30 t/s). A 7.3k-token prompt with DFlash2 processed at 148 t/s on the first pass and 345 t/s on the second. These numbers are not comparable with the AMD ones above: the card, model file and settings all differ.
+
+Two changes in patch 0002 target this setup (measured 2026-12-08, temp 0, so not comparable with the table):
+
+- **Parallel expert copy:** missed experts are copied to pinned staging memory on 4 threads. Warmed-up decode went from 25.2 to 28.4 t/s (+13%, mean of 3 runs each). `LLAMA_MOE_CACHE_COPY_THREADS=1` turns it off.
+- **Own CUDA kernel for short Q8_0 matvecs** (up to 512 columns): those operations are up to 1.55× faster, but the whole model gains only an estimated 1–2%. Its output is not bit-identical to ggml's kernel. `GGML_CUDA_Q8_FAST=0` turns it off.
+
+Details and the other things tried (Vulkan, GPU mode, CPU miss share) are in [docs/STATUS.md](docs/STATUS.md).
 
 ```bash
 sudo pacman -S cuda                                   # once
@@ -48,7 +55,7 @@ Everything goes through one script, `ampere.sh`:
 ./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models or ~/Documents/model/*/)
 ./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080
 ./ampere.sh plan                 # show settings and command only
-./ampere.sh help                 # all commands: run plan build sync save test bench quantize imatrix ppl clean
+./ampere.sh help                 # all commands: run plan build sync save test bench quantize dflash2 imatrix ppl clean
 ```
 
 llama.cpp edits are saved into `patches/` automatically before each build (or with `./ampere.sh save`). After a `git pull` that changed the patch, the next run re-applies it.
@@ -64,6 +71,8 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 - `--ubatch N` sets the prompt-processing batch (default 1024, 512 on cards up to 8 GiB). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
 - `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
 - `--no-gpu-mode` switches to upstream's dynamic cache.
+- `--moe-cache-cpu-share [F]` computes this share (0–1, 0.5 if no value) of expert-cache misses on the CPU. It was slower in every test so far.
+- `--port N` sets the server port (default 8080).
 - `--effort off|low|high|xhigh` sets the thinking effort.
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5, 0.5 on cards up to 8 GiB).
 

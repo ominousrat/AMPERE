@@ -1,4 +1,6 @@
-# AMPERE architecture proposal (Phase 1) — status: PROPOSED, awaiting owner approval
+# AMPERE architecture
+
+**Status (2026-12-08):** §0–8 are the original Phase 1 proposal, kept as written. §9 onward records what was measured and built, and wins where they differ. Of the proposed control plane, hardware detection, profiles, planner, CLI and benchmarks exist; the web UI, FastAPI service, engine supervisor, telemetry, model downloader and `ADD_A_PROFILE.md` do not (Phase 4).
 
 Facts behind this are in [docs/research/](research/). Claims tagged `[estimate]` are not measured yet.
 
@@ -264,3 +266,12 @@ The §12 design is built and measured in `patches/0002`. Numbers are in the benc
 
 ## 15. NVIDIA / CUDA backend (2026-12-07)
 `cuda` is a third GPU flavour next to `vulkan` and `hip`, and the default on NVIDIA-only machines. It uses llama.cpp's expert cache; GPU mode (§13) is not available there. The planner detects the card through nvidia-smi and adjusts defaults for cards up to 8 GiB. `[verified 2026-12-07]` on one RTX 3050 6 GB laptop; results in [STATUS.md](STATUS.md), "NVIDIA laptop".
+
+## 16. DFlash2 drafting (2026-12-06)
+Opt-in with `--dflash2`, replacing MTP. The draft is converted locally by `ampere/dflash2.py`; patch 0002 carries upstream PR #33695 for the correct Qwen4 hidden-state capture. Numbers in the [bench doc](research/bench-phase2-baseline.md), "DFlash2".
+
+## 17. CUDA-specific additions in patch 0002 (2026-12-08)
+- `src/llama-moe-copy.h`: multi-threaded copy of missed experts into pinned staging (used by the dynamic cache, not by Vulkan GPU mode).
+- `ggml/src/ggml-cuda/mmvq-q8-fast.cu`: Q8_0 matvec kernel for up to 512 columns and 1–4 vectors; test with `tools/bench_q8_kernel.cpp`. This is the first hand-written compute kernel here (the brief's ban covered Phases 1–2).
+- GPU mode (§13) was not ported: its pinned expert set does not fit in the laptop's 16 GB of RAM.
+

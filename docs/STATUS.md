@@ -1,8 +1,26 @@
 # STATUS (update at the end of every session)
 
-**Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". See the latest section at the bottom.
-**Last updated:** 2026-12-07 (NVIDIA/CUDA support, docs)
-**Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA (NVIDIA RTX 3050 6 GB laptop, see "NVIDIA laptop" below).
+**Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
+**Last updated:** 2026-12-08 (docs brought up to date from the code, git history and the 12-07/12-08 sessions; nothing re-measured)
+**Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Current state (read this first; the sections below are a chronological log)
+
+| Machine | Default | Speed | Source |
+|---|---|---|---|
+| RX 9060 XT, UD-Q4_K_M | Vulkan, GPU mode, MTP d2 | 61.0 t/s mean, about 70 warm | agent-measured 12-05 |
+| RX 9060 XT, UD-IQ4_XS | same | 68.6 t/s | agent-measured 12-05 |
+| RX 9060 XT, IQ4_XS + q4_K dense/lm_head (opt-in, lossy) | same | 79-82 bench; 90-95 owner-reported | 12-05 |
+| RTX 3050 laptop, GSQ-RCO IQ3_XXS | CUDA, MTP d2 | 21.0 t/s at temp 0.7 (12-07); 28-30 warmed at temp 0 (12-08, different settings) | agent-measured, noisy |
+
+**Open (owner's call):**
+- A CUDA kernel for the IQ3_S expert weights (63% of the laptop model's expert data). Offered 12-08, not answered. Experts are about 20% of measured GPU time, and beating ggml's kernel is not certain.
+- Re-quantizing the laptop model's Q8_0 dense weights (lossy, `./ampere.sh quantize`): suggested, not tried.
+- DFlash2 as the default on AMD.
+
+**Not verified:**
+- Nothing since 12-06 has been run on the 9060 XT: the NVIDIA planner changes, the parallel expert copy (it also applies to the dynamic cache on AMD) and the patch rebuild.
+- On the laptop: `imatrix`, a full `quantize`, `--dflash2-n-max 7`, and the cause of the roughly 30% run-to-run spread.
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.
@@ -19,15 +37,8 @@
 5. **MTP is broken upstream for qwen4exp** (#30860 etc.).
 6. ROCm vs Vulkan on gfx1200 is a toss-up, so we'll measure.
 
-## Open questions for the owner (blocking Phase 2)
-1. **Approve ADR-0001** (patch series on upstream, Python control plane)? Or do you want a different stack?
-2. **Strata overlap:** do you want AMPERE to beat/replace Strata on your box, or are you OK using Strata as the speed baseline and AMPERE as the ggml-based tunable engine? (This changes how hard we push Phase 3.)
-3. **OK to install** `rocblas hipblas hipblaslt rocwmma` (pacman, sudo) and to raise `memlock` in `/etc/security/limits.d/`? Neither was done.
-4. **Quant:** stay on UD-Q4_K_M (32.8 GiB) or also test a smaller one (e.g. UD-IQ4_XS ≈ 63 t/s reported, 12.9 GB VRAM)?
-5. OK to run GPU benchmarks on the desktop GPU (risk: a hang kills the session; see ARCHITECTURE §6.1)? Suggest saving work first.
-
-## Next (Phase 2, after approval)
-See ARCHITECTURE §8.
+## Phase 1 open questions (closed)
+The project moved on to Phase 2 and 3 on the patch-series stack of ADR-0001. Packages were installed, GPU benchmarks run, and a Strata comparison reported by the owner (below).
 
 ## Phase 2 progress (started 2026-12-05 on "keep going")
 - Pin: `third_party/llama.cpp.pin` = 4066b9d (shallow clone in `third_party/llama.cpp`, untracked build in `build/`).
@@ -155,7 +166,7 @@ Owner request: run on a laptop with an RTX 3050 6 GB, 16 GB RAM, Ryzen 5 7235HS 
 - **Changes:** `cuda` backend in `ampere.sh`/planner/bench (default on NVIDIA-only machines); NVIDIA detection through nvidia-smi; on cards up to 8 GiB: VRAM reserve 0.5 GiB on top of current use (deliberate exception to the 2.5 GiB rule, which is about the 9060 XT), ctx 16384, `-ub` 512; 0.5 GiB extra CUDA headroom; threads = physical cores (max 6).
 - **Results** `[verified 2026-12-07, but with a game and Discord/Steam running, so a lower bound]`: CUDA + MTP d2 decodes at about 5-12 t/s (varies by prompt). A 7.3k-token prompt completed at 13 t/s. With `-ub 1024` and no extra headroom the same prompt ran out of VRAM.
 - Docs (README, ARCHITECTURE §15, patches/README, CLAUDE.md) now cover NVIDIA.
-- **Not done:** `bench`/`quantize`/`imatrix`/`ppl` now pick the build from the detected GPU; on CUDA `ppl` and `quantize --dry-run` ran `[verified 2026-12-07]`, `imatrix`, a full `quantize` and `./ampere.sh bench` were not run. CUDA without MTP, Vulkan on this laptop (built, never benchmarked), a clean run on an idle machine, the slow long-prompt path (to try: `--no-op-offload`, `--moe-cache-cpu-share`, smaller `-ub`). GPU mode (patch 0002) stays off here: Vulkan-only, and its pinned experts don't fit 16 GB of RAM.
+- **Not done:** `bench`/`quantize`/`imatrix`/`ppl` now pick the build from the detected GPU; on CUDA `ppl` and `quantize --dry-run` ran `[verified 2026-12-07]`, `imatrix`, a full `quantize` and `./ampere.sh bench` were not run. CUDA without MTP, Vulkan on this laptop (benchmarked later the same day, see below), a clean run on an idle machine, the slow long-prompt path (to try: `--no-op-offload`, `--moe-cache-cpu-share`, smaller `-ub`). GPU mode (patch 0002) stays off here: Vulkan-only, and its pinned experts don't fit 16 GB of RAM.
 - The AMD machine's behaviour should be unchanged (unit tests pass) `[not re-run on the 9060 XT]`.
 
 ### DFlash2 on the laptop, and idle-machine numbers (2026-12-07)
@@ -189,3 +200,9 @@ Owner insisted on a custom GPU kernel for this laptop and model. `mmvq-q8-fast.c
 - Not used above 512 columns: 2048x512 was equal, 8192x260 up to 1.2x slower (memory-bandwidth bound).
 - End to end (1 run each, temp 0, last rep): 30.5 t/s on, 28.8 off. Within this laptop's noise; the microbenchmark suggests the true gain is only about 1-2%.
 - The large dense matvecs are close to memory bandwidth, so a bigger gain needs fewer bytes (re-quantizing the Q8_0 dense weights, lossy, `./ampere.sh quantize`), not another kernel.
+
+### Follow-ups from the laptop sessions (2026-12-07/08)
+- `--moe-cache-cpu-share [F]` is now an `ampere run`/`plan` option (no value: 0.5), added on owner request. It was slower on this laptop (see above).
+- Expert data of the laptop model by tensor type, counted from the file `[verified 2026-12-08]`: IQ3_S 63%, IQ2_S 16%, IQ3_XXS 8%, IQ2_XXS 6%, IQ2_XS 6%, IQ1_M 1%. "IQ3_XXS" in the file name is not what most experts use. The shared-expert and hyper-connection matrices are Q8_0.
+- GPU time in the 12-08 profile: Q8_0 matvecs about 4.5 s, IQ3_S about 3.8 s (the two largest).
+- Owner preference: expose engine options even when they measured slower; report the numbers and let the owner choose.
