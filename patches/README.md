@@ -47,3 +47,7 @@ Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 
 Parallel expert copy (2026-12-08, `src/llama-moe-copy.h`):
 
 - The dynamic cache copies each missed expert from the mmapped model into pinned staging memory before the upload, with the GPU waiting. It now does this on 4 threads in 256 KiB chunks. `LLAMA_MOE_CACHE_COPY_THREADS=1` restores the single-threaded copy. Not used by Vulkan GPU mode. Numbers in docs/STATUS.md (RTX 3050 laptop; not measured on the 9060 XT).
+
+Q8_0 matrix x vector kernel (2026-12-08, `ggml/src/ggml-cuda/mmvq-q8-fast.cu`, CUDA only):
+
+- Used for plain or SwiGLU-gated Q8_0 matvecs with up to 512 columns and 1..4 vectors; everything else keeps ggml's kernel. `GGML_CUDA_Q8_FAST=0` turns it off. Check with `tools/bench_q8_kernel.cpp` (build line in its header).

@@ -181,3 +181,11 @@ Owner asked again for a custom kernel for the laptop. Profiled first (temporary 
 - Output: same md5 across thread counts in all runs but one (the first 1-thread run of the series differed; later 1-thread runs matched).
 - Possible next steps: skip the staging copy for experts already resident (registered/mapped memory), then the dense matvec kernels (q8_0/q6_K/q5_K).
 - Long prompt (7.3k tokens, MTP), 1 vs 4 copy threads, first / second pass t/s: 1 thread 157/269 and 112/239; 4 threads 108/275 and 111/289. No clear difference either way `[verified 2026-12-08]`.
+
+### Own CUDA kernel for the short Q8_0 matvecs (2026-12-08)
+Owner insisted on a custom GPU kernel for this laptop and model. `mmvq-q8-fast.cu` (in patch 0002) `[verified 2026-12-08]`, `tools/bench_q8_kernel.cpp`, RTX 3050 laptop:
+- Matches the CPU backend on all tested shapes (nmse < 1e-13). Not bit-identical to ggml's CUDA kernel (summation order).
+- Faster: 256x8192 (hc up) 30.2 -> 19.4 us and 512x2048 10.2 -> 6.5 us at 3 vectors; about 5-10% at 1 vector.
+- Not used above 512 columns: 2048x512 was equal, 8192x260 up to 1.2x slower (memory-bandwidth bound).
+- End to end (1 run each, temp 0, last rep): 30.5 t/s on, 28.8 off. Within this laptop's noise; the microbenchmark suggests the true gain is only about 1-2%.
+- The large dense matvecs are close to memory bandwidth, so a bigger gain needs fewer bytes (re-quantizing the Q8_0 dense weights, lossy, `./ampere.sh quantize`), not another kernel.
