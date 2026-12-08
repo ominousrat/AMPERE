@@ -171,3 +171,13 @@ The owner asked for the AMD-style custom path (patch 0002 GPU mode) on the 3050.
 - A CUDA port of 0002 would need the same pinned set, so it was not written.
 - CUDA `--moe-cache-cpu-share` 0.25 / 0.5 / 1.0: 12.8 / 9.1 / 8.6 t/s. Keep the default 0.
 - **Noise:** a repeat of the CUDA default gave 15.3 t/s against 21.0 earlier. Single runs here vary by about 30% (cause not investigated), so CUDA vs Vulkan vs GPU mode is not settled.
+
+### Parallel expert copy, the laptop's "custom kernel" (2026-12-08)
+Owner asked again for a custom kernel for the laptop. Profiled first (temporary instrumentation, removed) `[verified 2026-12-08]`:
+- GPU time per op: dense quantized matvecs about 35%, expert `mul_mat_id` about 20%, the rest small ops; together only about half of wall time.
+- The MoE cache's `copy()` spent 67 s of the run in a single-threaded memcpy from the mmapped experts to pinned staging (about 3.5 GB/s once warm), with the GPU idle. Hit rate 67%.
+- So the work went into that copy (`src/llama-moe-copy.h` in patch 0002), not a GPU kernel.
+- Result, temp 0, 3 reps, order alternated, warmed (last rep) means of 3 runs each: 1 thread 25.2 t/s, **4 threads 28.4 (+13%)**, 8 threads 26.3. 4 beat 1 in each of the 3 rounds. Whole-run means differ less (18.7 / 19.3 / 20.4); run-to-run noise stays large.
+- Output: same md5 across thread counts in all runs but one (the first 1-thread run of the series differed; later 1-thread runs matched).
+- Possible next steps: skip the staging copy for experts already resident (registered/mapped memory), then the dense matvec kernels (q8_0/q6_K/q5_K).
+- Long prompt (7.3k tokens, MTP), 1 vs 4 copy threads, first / second pass t/s: 1 thread 157/269 and 112/239; 4 threads 108/275 and 111/289. No clear difference either way `[verified 2026-12-08]`.

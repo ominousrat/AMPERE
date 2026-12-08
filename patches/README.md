@@ -43,3 +43,7 @@ DFlash2 (2026-12-06):
 Tunables: `LLAMA_MOE_CACHE_PROMOTE` (decayed misses before a promotion; default 2, 0 = static), `LLAMA_MOE_CACHE_HALF_LIFE` (steps; default 128), `LLAMA_MOE_CACHE_SPARE` (free cold entries per layer; default 6, the planner passes the profile's 16), `LLAMA_VK_HOSTW_UNCACHED` (no measurable effect).
 
 **Memory rule:** pinned memory is about (all routed experts − bank) + spares. It must stay well below `mem_info_gtt_total` (15.2 GiB here). Going over it gives "Not enough memory for command submission" and a device-lost error. The desktop survived this every time, but it kills the server.
+
+Parallel expert copy (2026-12-08, `src/llama-moe-copy.h`):
+
+- The dynamic cache copies each missed expert from the mmapped model into pinned staging memory before the upload, with the GPU waiting. It now does this on 4 threads in 256 KiB chunks. `LLAMA_MOE_CACHE_COPY_THREADS=1` restores the single-threaded copy. Not used by Vulkan GPU mode. Numbers in docs/STATUS.md (RTX 3050 laptop; not measured on the 9060 XT).
