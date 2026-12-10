@@ -286,3 +286,15 @@ n-gram table and for the experts, with options to force the placement.
   - Not run on the 9060 XT or the laptop (placement on a dGPU is tested by unit tests only).
 - **Next ideas:** fuse more of the hyper-connection chain (SILU into the following mat-vec, RMS_NORM_MUL into the first). The dispatch floor is about
   2.6 ms of 16.3 ms per token. Also: run `unified_vs_plain.sh`; try HIP on gfx1151; raise memlock so `--force-* ram` can pin.
+
+### Custom fused hyper-connection kernel (2026-12-11)
+Owner: the custom kernel was the main target. Written: `ampere_hc_down` + `ampere_hc_up_pre` (Vulkan, patch 0002, details in patches/README),
+replacing the 5-kernel hyper-connection chain that runs 80 times per token. `[verified 2026-12-11, Strix Halo]`
+- Correct: decode-path perplexity, kernel on/off: 7.694 / 7.726 (1 token per step), 7.681 / 7.614 (3 tokens per step), ±0.62.
+- Kernel time per hyper-connection: 28.4 us vs ~37 us (1 token), 35.8 vs ~41.6 us (3 tokens); total GPU time with MTP -2.4%.
+- End to end, same binary, `LLAMA_VK_NO_HC_KERNEL=1` as the off arm:
+  - no MTP, 3 prompts x 400 tokens, 3 rounds: on wins every round, about **+2%** (59.4 vs 58.2 t/s mean).
+  - MTP d2 (the default), `bench`, temp 0, 4 rounds alternating: **tie**, on 79.3 vs off 79.4 t/s (acceptance 0.61-0.64 moves runs by more).
+  The GPU-time saving does not fully reach wall clock with MTP; likely cause: the fused chain must stay contiguous, so the graph optimizer can no
+  longer overlap independent nodes (recurrent-state copies) with it. Not proven.
+- Kept on by default (correct, not slower within noise). Not yet measured on the 9060 XT (same Vulkan path; the gfx1151 subgroup defaults apply).

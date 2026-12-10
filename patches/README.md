@@ -70,3 +70,14 @@ gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
 - **Placement enforcement** (`llama_model_base::ampere_apply_placement`, Linux): `LLAMA_AMPERE_PLACE_LOCK=<regex>` faults in and mlocks the mmapped
   pages of matching tensors; `LLAMA_AMPERE_PLACE_EVICT=<regex>` drops them from the page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`, random
   access). Only pages still mapped by a host tensor are touched.
+- **Custom fused hyper-connection kernel** (`vulkan-shaders/ampere_hc_down.comp`, `ampere_hc_up_pre.comp`, `ggml_vk_ampere_hc_mix`): the
+  11-node qwen4exp `build_hc_mix` chain (RMS_NORM, MUL, MUL_MAT q8_0 260x8192, SCALE, SILU, MUL_MAT q8_0 8192x256, DSV4_HC_PRE) runs as two
+  dispatches instead of five, 80 times per token. `hc_down`: whole rows of the down/inject matrix per workgroup (4 rows, wave32), with the RMS
+  norm folded in through linearity (`W . xn = sum_s rms_s * W_s . (x w_norm)`), so x is read once and no barrier sits between the weight loads and
+  the math. `hc_up_pre`: the up projection with 8-lane clustered reductions, then the gated 4-stream mix in HC_PRE's exact order. One pipeline per
+  token count 1..8 (spec constant), so per-token accumulators stay in registers. Decode graphs only (<= 8 tokens, the exact shapes of this model);
+  prompt batches keep ggml's kernels. Graph optimizer keeps the chain contiguous and keeps xn/lo out of the output's memory (alloc deps).
+  `LLAMA_VK_NO_HC_KERNEL=1` disables it; `LLAMA_VK_HC_ROWS`, `LLAMA_VK_HC_OUTS`, `LLAMA_VK_HC_SG_DOWN/UP` tune it.
+  Measured on gfx1151 (perf logger, per hyper-connection): 28.4 us vs ~37 us for the replaced ops at 1 token, 35.8 vs ~41.6 us at 3 tokens.
+  Tried and dropped: LDS staging with 128-bit loads (slower), split-K with a last-workgroup reduction (30 us), decode hoisted for 8 tokens
+  (register spill, 45 us).
