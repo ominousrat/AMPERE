@@ -289,3 +289,14 @@ Owner request: Strix Halo (Ryzen AI Max+ 395), all weights on the iGPU, no chang
 - `[unverified]` What RADV exposes as the device-local heap on gfx1151 with a small carve-out, and whether ggml-vulkan's UMA path can allocate the
   whole model beyond the carve-out. Check this first on the machine (see STATUS).
 
+
+## 19. gfx1151 kernels and weight placement (2026-12-10, measured on a Ryzen AI Max+ 395)
+- Decode profile (no MTP, GSQ-RCO IQ3_XXS, `GGML_VK_PERF_LOGGER`) `[verified 2026-12-10]`: about 2.25 GB read per token, 17.0 ms per token, so
+  about 132 GB/s effective, while the q6_K lm_head mat-vec reaches 232 GB/s. The gap is about 2250 dispatches per token at about 1.3 us each
+  (measured by disabling fusion: +745 dispatches, +1.0 ms), plus small mat-vecs that do not fill the GPU. bf16 mat-vecs ran at 83-155 GB/s.
+- Kernel work, in patch 0002 (details in patches/README): an RDNA3-iGPU mat-vec table and two fusions (-160 dispatches per token).
+  No MTP: 58.1 → 61.3 t/s; MTP d2: 78.6 → 82.8 t/s (+5.3%); prefill unchanged.
+- Placement: `--ngram`/`--experts` `vram|ram|ssd` and `--force-*` (planner `PLACEMENT` comment in `ampere/planner/plan.py`). The engine parts
+  are the n-gram row chunks (Vulkan 4 GiB binding limit) and `LLAMA_AMPERE_PLACE_LOCK/_EVICT`.
+- Not done: a full fusion of the hyper-connection chain (RMS_NORM_MUL → mat-vec → SILU → mat-vec → HC_PRE) or cross-dispatch overlap, which is
+  where most of the remaining gap to the bandwidth roofline lies (the dispatch floor is about 2.6 ms of 16.3 ms).

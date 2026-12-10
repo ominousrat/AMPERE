@@ -61,9 +61,14 @@ with no `-cmoe`, no expert cache, no GPU-mode pinning and no PCIe split. Only `t
   the GPU may map, not extra memory: the GTT share, the host-side weights, the 2.5 GiB reserve and 4 GiB for the OS must all fit in MemAvailable.
   `ampere plan` prints the split, and warns if the model does not fit (raise `amdgpu.gttsize`/`ttm.pages_limit` or the carve-out, or lower `--ctx`).
 - **Defaults:** as on the 9060 XT (ctx 32768, `-ub` 1024, MTP depth 2, Vulkan), not the small-card ones, even with a 512 MB carve-out.
-- **Not run on hardware yet.** There are no Strix Halo numbers. With the expert cache gone, AMPERE differs from plain llama.cpp only in its
-  planner settings and the MTP draft-vocab trim (`LLAMA_MTP_DRAFT_VOCAB`, +3–6% on the 9060 XT), so expect parity without MTP and a small gain at
-  most with it. `tools/bench/unified_vs_plain.sh` measures exactly that against unpatched llama.cpp at the same pin (`./ampere.sh build vulkan-plain`), with identical flags.
+- **Measured on a Ryzen AI Max+ 395 (2026-12-10)**, GSQ-RCO IQ3_XXS model, Vulkan (RADV), default plan, temp 0, 3 rounds alternating:
+  **82.8 t/s** with MTP d2 (78.6 before the gfx1151 kernels below, +5.3%), 61.3 t/s without MTP (58.1, +5.5%). Prefill about 1000 t/s
+  at 7.2k tokens (unchanged). `tools/bench/unified_vs_plain.sh` compares against unpatched llama.cpp at the same pin (not run yet).
+- **gfx1151 kernels** (patch 0002, Vulkan; on by default on RDNA3-class AMD iGPUs): a per-shape mat-vec table (large workgroups for bf16 and for
+  q5_K/q6_K with k ≥ 4096, 2 rows per workgroup for the iq3_s/iq4_xs expert mat-vecs) and two fusions that remove 160 of about 2250 dispatches per
+  token: the hyper-connection `MUL_MAT → SCALE` (scale in the mat-vec epilogue) and `SIGMOID → SCALE → DSV4_HC_POST` (one kernel). The fusions give
+  byte-identical output; the table changes the summation order (decode perplexity 8.498 vs 8.475 ± 0.50). `LLAMA_VK_NO_IGPU_TUNING=1` and
+  `LLAMA_VK_NO_AMPERE_FUSION=1` turn them off; `LLAMA_VK_DMMV_{WG,SG,RM_STDQ,RM_KQ,RM_IQ,RM_IQ_ID,LARGE_M}` override the table for sweeps.
 
 ## Setup
 
@@ -87,7 +92,17 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 - `--dflash2` uses DFlash2 block drafts instead of MTP (see below). `--dflash2-n-max N` (1–7, default 4) sets the draft length.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.
 - `--ubatch N` sets the prompt-processing batch (default 1024, 512 on cards up to 8 GiB). Prompt speed on a 7.3k-token prompt: 568 / 723 / 928 t/s at 512 / 1024 / 2048; the extra VRAM comes out of the expert cache.
-- `--ngram ssd|ram` chooses where the model's 10.7 GiB n-gram table lives: read from SSD through the page cache (default), or held in RAM.
+- `--ngram vram|ram|ssd` and `--experts vram|ram|ssd` choose where the n-gram table (10.7 GiB) and the routed experts live (default `auto`:
+  n-gram `ssd`; experts `vram` on an APU, `ram` + VRAM expert cache on a dGPU):
+  - `vram`: in GPU memory (on an APU: GPU-mapped RAM). The n-gram table goes there with `-ot`; on Vulkan it is split into ≤ 4000 MiB row chunks,
+    because RADV binds at most 4 GiB per buffer. Experts: no `-cmoe`. An explicit `vram` that does not fit is refused unless forced.
+  - `ram`: resident in system RAM. n-gram: `--lazy-mode off`. Experts: `-cmoe` (computed on the CPU on an APU; on a dGPU the VRAM cache and GPU mode stay).
+  - `ssd`: left in the model file and read on demand through the page cache. n-gram: `--lazy-mode on`. Experts: `-cmoe` without GPU-mode pinning.
+  - `--force-ngram` / `--force-experts` make it strict: `vram` loads even when the planner says it does not fit, and drops the file's page-cache
+    copy; `ram` faults the pages in at load and mlocks them (pinning needs a memlock limit above the size, else they are only faulted in);
+    `ssd` drops the pages from the page cache at load and reads them with random access, so they really come from disk (the kernel may cache them
+    again later).
+  - Strix Halo, MTP d2, 128 tokens: n-gram vram 83.1 / ram (forced) 82.4 / ssd (forced) 76.3 t/s; experts in RAM or SSD about 31 t/s (CPU-computed).
 - `--no-gpu-mode` switches to upstream's dynamic cache.
 - `--moe-cache-cpu-share [F]` computes this share (0–1, 0.5 if no value) of expert-cache misses on the CPU. It was slower in every test so far.
 - `--port N` sets the server port (default 8080).

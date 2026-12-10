@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-10 (unified memory mode for AMD APUs / Strix Halo: code and tests only, written on the NVIDIA laptop; not run on an APU)
+**Last updated:** 2026-12-10 (on the Strix Halo machine: unified mode verified, gfx1151 Vulkan kernels, n-gram/expert placement options)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -11,6 +11,7 @@
 | RX 9060 XT, UD-Q4_K_M | Vulkan, GPU mode, MTP d2 | 61.0 t/s mean, about 70 warm | agent-measured 12-05 |
 | RX 9060 XT, UD-IQ4_XS | same | 68.6 t/s | agent-measured 12-05 |
 | RX 9060 XT, IQ4_XS + q4_K dense/lm_head (opt-in, lossy) | same | 79-82 bench; 90-95 owner-reported | 12-05 |
+| Ryzen AI Max+ 395 (Strix Halo), GSQ-RCO IQ3_XXS | Vulkan, unified, MTP d2 | 82.8 t/s at temp 0 (78.6 before the gfx1151 kernels); 61.3 without MTP | agent-measured 12-10 |
 | RTX 3050 laptop, GSQ-RCO IQ3_XXS | CUDA, MTP d2 | 21.0 t/s at temp 0.7 (12-07); 28-30 warmed at temp 0 (12-08, different settings) | agent-measured, noisy |
 
 **Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
@@ -22,7 +23,8 @@
 - DFlash2 as the default on AMD.
 
 **Not verified:**
-- Unified memory mode (2026-12-10) has not run on any APU, and the Strix Halo vs plain llama.cpp benchmark has not been run (no machine yet). See the last section.
+- The Strix Halo vs plain llama.cpp benchmark (`tools/bench/unified_vs_plain.sh`) has not been run. Unified mode itself now runs (see the last section).
+- The gfx1151 kernel changes are not re-measured on the 9060 XT or the laptop. The table is gated to RDNA3-class AMD iGPUs; the fusions are not, so the 9060 XT (RDNA4) also gets them.
 - Nothing since 12-06 has been run on the 9060 XT: the NVIDIA planner changes, the parallel expert copy (it also applies to the dynamic cache on AMD) and the patch rebuild.
 - On the laptop: `imatrix`, a full `quantize`, `--dflash2-n-max 7`, and the cause of the roughly 30% run-to-run spread.
 
@@ -256,3 +258,31 @@ Design: [ADR-0002](decisions/ADR-0002-unified-memory-apu.md), [ARCHITECTURE §18
 - **Rough ceiling** `[estimate]`: about 256 GB/s theoretical LPDDR5X-8000 on 256 bit `[unverified spec]`. About 3 GiB of weights are read per token
   (UD-Q4_K_M: 2.4 GiB dense + about 0.6 GiB of experts), which bounds decode near 70–80 t/s before MTP. Measured bandwidth will be lower.
 
+
+## Strix Halo session (2026-12-10): kernels for gfx1151, weight placement options
+First run on the Ryzen AI Max+ 395 (Radeon 8060S, 512 MiB carve-out, 117 GiB GTT, 125 GiB RAM, memlock 8 MiB). Model: the laptop's GSQ-RCO IQ3_XXS
+(`~/models-ampere/...GSQ-RCO-IQ3_XXS/`, links to `~/Documents/model/`); `/home/rat/models` does not exist on this machine.
+Owner request: "an optimized custom hardware-fit kernel for this device, faster than the current config", and a choice of vram/ram/ssd for the
+n-gram table and for the experts, with options to force the placement.
+- **Unified mode works on the hardware** `[verified 2026-12-10]`: detection gives `unified=True, gfx1151`; the plan put 15.7 GiB on the iGPU from GTT; the
+  baseline was 80.3 t/s (MTP d2, temp 0, 12 prompts x 256 tokens).
+- **Profile** (no MTP, `GGML_VK_PERF_LOGGER`): 132 GB/s effective vs 232 GB/s for the lm_head mat-vec; about 2250 dispatches per token at about 1.3 us;
+  bf16 mat-vecs at 83-155 GB/s. The GPU is the bottleneck (main thread about 47% busy).
+- **Kernels (patch 0002, Vulkan):** an RDNA3-iGPU mat-vec table (bf16 large workgroups: 21.9 → 13.0 us for 512x2048), and two fusions
+  (`MUL_MAT→SCALE` epilogue, `SIGMOID→SCALE→DSV4_HC_POST`). Details are in patches/README and ARCHITECTURE §19.
+  - No MTP (3 prompts x 200 tokens, temp 0): 58.1 → 59.7 (fusions only, byte-identical output) → 61.3 t/s (with the table).
+  - MTP d2, `./ampere.sh bench`, temp 0, 3 rounds, order alternated, A/B in the same binary (old = `LLAMA_VK_NO_IGPU_TUNING=1 LLAMA_VK_NO_AMPERE_FUSION=1`):
+    old 78.2 / 78.6 / 79.0, new 81.8 / 83.9 / 82.6 → **+5.3%**, acceptance unchanged (0.63). At temp 0.7 the means tie (74.5 vs 74.5) because
+    acceptance varies 0.54-0.57 between runs; the last-rep means are 73.9 vs 70.1.
+  - Quality: decode-path perplexity (`-ub 1`, 8x512 tokens of AMPERE docs): 8.498 new vs 8.475 old, ±0.50. The table changes summation order, so greedy
+    outputs differ from the old kernels after some tokens.
+  - Prefill unchanged: about 1000 t/s at 7.2k tokens in both arms.
+  - Tried and not kept: wave32 for all mat-vecs, large workgroups for every shape (-15%), more rows for k-quants, forced/disabled MMVQ.
+- **Placement:** `--ngram` / `--experts` `auto|vram|ram|ssd`, `--force-ngram`, `--force-experts` (run, plan, bench). Engine support in patch 0002:
+  n-gram row chunks for Vulkan (4 GiB binding limit), `LLAMA_AMPERE_PLACE_LOCK/_EVICT`. 28 unit tests pass (8 new). 80 of 84 earlier
+  planner outputs are identical; the other 4 (`--ngram ram`) now take the table size from the GGUF (10.73) instead of 10.8.
+  - Strix Halo, MTP d2, 128 tokens, 1 rep: n-gram vram 83.1, ram forced 82.4, ssd forced 76.3 t/s; experts ram forced 30.8, experts ssd 31.7 t/s
+    (CPU-computed); no MTP, n-gram in vram: 60.9 vs 61.3 for ssd (output identical).
+  - Not run on the 9060 XT or the laptop (placement on a dGPU is tested by unit tests only).
+- **Next ideas:** fuse more of the hyper-connection chain (SILU into the following mat-vec, RMS_NORM_MUL into the first). The dispatch floor is about
+  2.6 ms of 16.3 ms per token. Also: run `unified_vs_plain.sh`; try HIP on gfx1151; raise memlock so `--force-* ram` can pin.
