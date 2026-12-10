@@ -20,12 +20,14 @@ class UserConfig:
     threads: int = 6
     reasoning_effort: str | None = None
     gpu_mode: bool = True            # Vulkan: GPU-resident expert cache (patch 0002), cold experts read from pinned RAM over PCIe
+    unified: bool = True             # APU (hw.unified): every weight on the iGPU, no -cmoe/expert cache; False = the dGPU plan
     state_dir: str = "~/.cache/ampere"
 
 @dataclass
 class EnginePlan:
     flags: list[str] = field(default_factory=list); env: dict[str, str] = field(default_factory=dict)
     cache_mib: int = 0; warnings: list[str] = field(default_factory=list); pinned_gib: float = 0.0
+    unified: dict | None = None      # unified-memory budget (GiB), set only on an APU
 
 DEVICES = {"cuda": "CUDA0", "hip": "ROCm0", "vulkan": "Vulkan0"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
@@ -128,25 +130,72 @@ def state_file(state_dir, profile, model_path):
     stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", os.path.basename(model_path))
     return os.path.join(os.path.expanduser(state_dir), f"{profile['identity']['id']}-{stem}-hot.bin")
 
+def small_card(hw):
+    """A dGPU with at most 8 GiB (the NVIDIA laptop): smaller reserve, context and ubatch. Never an APU, whose 'VRAM' is only
+    the BIOS carve-out (often 0.5 GiB) and says nothing about the memory the iGPU can use."""
+    return not hw.unified and 0 < hw.vram_total_gib <= 8.5
+
 def default_backend(hw):
     """The one place that picks the build for the detected GPU (cli, bench, quantize and ampere.sh all use it)."""
     return "cuda" if hw.vendor == "nvidia" else "vulkan"
 
 def default_vram_reserve(hw):
     """VRAM left free on top of what is in use now: 2.5 GiB, but 0.5 on cards up to 8 GiB (2.5 would leave no expert cache)."""
-    return 0.5 if 0 < hw.vram_total_gib <= 8.5 else 2.5
+    return 0.5 if small_card(hw) else 2.5
 
 CUDA_EXTRA_GIB = 0.5     # CUDA context + temporary buffers outside ggml's logged ones (RTX 3050: OOM on a long prompt without it)
 
 def default_ubatch(profile, hw):
     """The profile's -ub, at most 512 on cards up to 8 GiB (the bigger compute buffers don't fit)."""
     ub = profile.get("prefill", {}).get("ubatch_default", 512)
-    return min(ub, 512) if 0 < hw.vram_total_gib <= 8.5 else ub
+    return min(ub, 512) if small_card(hw) else ub
+
+def default_ctx(hw):
+    return 16384 if small_card(hw) else 32768
+
+UNIFIED_OS_GIB = 4.0     # APU: system RAM kept for the OS, the server process and the page cache of the n-gram table
+
+def gpu_weights_gib(profile, sizes):
+    """Weights on the GPU without -cmoe: all of them (routed experts of every layer, MTP included) but the n-gram table and
+    token_embd, which llama.cpp keeps on the host. Else the profile's dense set + trunk experts + one more layer's (MTP)."""
+    if sizes: return (sizes["total"] - sizes["ngram"] - sizes["token_embd"]) / 2**30
+    mem, n = profile.get("memory", {}), profile.get("layers", {}).get("count", 40)
+    return mem.get("hot_dense_gib", 0.0) + mem.get("routed_experts_gib", 0.0) * (n + 1) / n
+
+def unified_budget(hw, gpu_need, host_need, reserve):
+    """Where the iGPU's allocations come from, counting each byte of RAM once.
+    The carve-out (vram_*) is firmware-reserved and not in MemTotal; GTT is a cap on how much of MemTotal the GPU may map, not
+    extra memory. So: carve-out first, the rest from GTT, and that rest plus the host-side weights, the reserve (desktop growth)
+    and UNIFIED_OS_GIB must fit in MemAvailable (which already excludes the GTT in use now)."""
+    carve_free = max(0.0, hw.vram_total_gib - hw.vram_used_gib)
+    gtt_free = max(0.0, hw.gtt_total_gib - hw.gtt_used_gib)
+    from_carve = min(gpu_need, carve_free); from_sys = gpu_need - from_carve
+    ram_left = hw.ram_avail_gib - host_need - reserve - UNIFIED_OS_GIB - from_sys
+    return dict(need=round(gpu_need, 2), host=round(host_need, 2), carve_free=round(carve_free, 2), from_carve=round(from_carve, 2),
+                from_sys=round(from_sys, 2), gtt_free=round(gtt_free, 2), gtt_left=round(gtt_free - from_sys, 2), ram_left=round(ram_left, 2))
+
+def plan_unified(profile, hw, cfg, sizes, p):
+    """APU: every weight in GPU-visible memory (-ngl 99, no -cmoe, no expert cache, no GPU-mode pinning)."""
+    mem = profile.get("memory", {})
+    ub = cfg.ubatch or default_ubatch(profile, hw)
+    ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
+    spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
+    need = gpu_weights_gib(profile, sizes) + kv_gib(profile, cfg.ctx, cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
+    host = (sizes["token_embd"] / 2**30 if sizes else 0.0) + (10.8 if cfg.ngram_mode == "ram" else 0.0)
+    b = p.unified = unified_budget(hw, need, host, cfg.vram_reserve_gib)
+    if b["gtt_left"] < 0:
+        p.warnings.append(f"unified memory: {b['from_sys']:.1f} GiB must come from GTT but only {b['gtt_free']:.1f} GiB is free "
+                          f"(carve-out free {b['carve_free']:.1f} GiB); raise the GTT limit (amdgpu.gttsize / ttm.pages_limit) or the BIOS carve-out, or reduce context")
+    if b["ram_left"] < 0:
+        p.warnings.append(f"unified memory: weights + KV need {need:.1f} GiB ({b['from_sys']:.1f} from system RAM) and leave "
+                          f"{b['ram_left']:.1f} GiB of RAM after the {cfg.vram_reserve_gib} GiB reserve and {UNIFIED_OS_GIB} GiB for the OS; reduce context or close apps")
 
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
     sizes = gguf_sizes(model_path, profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
-    if cfg.backend != "cpu":
+    unified = hw.unified and cfg.unified and cfg.backend != "cpu"
+    if unified: plan_unified(profile, hw, cfg, sizes, p)
+    elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
         dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
         ub = cfg.ubatch or default_ubatch(profile, hw)
@@ -168,10 +217,10 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         f[f.index("mmap")] = "mmap+mlock" if hw.memlock_kib is None else "mmap"
     if cfg.backend == "cpu": f += ["-ngl", "0"]
     else:
-        f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
+        f += ["-ngl", "99"] if unified else ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         if cfg.backend == "cuda": p.env["CUDA_VISIBLE_DEVICES"] = "0"
         else: p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
-    if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib"):
+    if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib") and not unified:
         spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
         exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
         pinned = gpu_mode_pinned_gib(profile, p.cache_mib, exp_gib, spare, sizes)

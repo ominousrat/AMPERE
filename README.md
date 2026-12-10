@@ -49,6 +49,22 @@ sudo pacman -S cuda                                   # once
 - A second shard published under its own name (`*ngram*.gguf`) is linked under the expected split name in `~/models-ampere`. The originals are not touched.
 - `bench`, `quantize`, `imatrix` and `ppl` also use the CUDA build on NVIDIA.
 
+## AMD APUs with unified memory (Strix Halo)
+
+On an AMD APU such as the Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), the iGPU and the CPU share one pool of RAM. AMPERE's expert
+cache exists to work around PCIe, and an APU has no PCIe link to work around. So in **unified mode** every weight goes on the iGPU: `-ngl 99`,
+with no `-cmoe`, no expert cache, no GPU-mode pinning and no PCIe split. Only `token_embd` and the n-gram table stay on the host, as in llama.cpp.
+
+- **Detection:** an AMD card whose graphics IP (amdgpu `ip_discovery`, or the PCI ID as a fallback) is a known APU. A dGPU always wins over an
+  APU, and an NVIDIA GPU wins over an AMD APU. `AMPERE_UNIFIED=1|0` overrides the classification. `--no-unified` keeps the dGPU plan on an APU.
+- **Budget:** the BIOS carve-out (sysfs "VRAM", not part of MemTotal) is used first, the rest from GTT. GTT is a cap on how much system RAM
+  the GPU may map, not extra memory: the GTT share, the host-side weights, the 2.5 GiB reserve and 4 GiB for the OS must all fit in MemAvailable.
+  `ampere plan` prints the split, and warns if the model does not fit (raise `amdgpu.gttsize`/`ttm.pages_limit` or the carve-out, or lower `--ctx`).
+- **Defaults:** as on the 9060 XT (ctx 32768, `-ub` 1024, MTP depth 2, Vulkan), not the small-card ones, even with a 512 MB carve-out.
+- **Not run on hardware yet.** There are no Strix Halo numbers. With the expert cache gone, AMPERE differs from plain llama.cpp only in its
+  planner settings and the MTP draft-vocab trim (`LLAMA_MTP_DRAFT_VOCAB`, +3–6% on the 9060 XT), so expect parity without MTP and a small gain at
+  most with it. `tools/bench/unified_vs_plain.sh` measures exactly that against unpatched llama.cpp at the same pin (`./ampere.sh build vulkan-plain`), with identical flags.
+
 ## Setup
 
 Everything goes through one script, `ampere.sh`:
@@ -118,6 +134,7 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 | `third_party/llama.cpp.pin` | Upstream SHA; the checkout itself is not committed |
 | `docs/` | Status, architecture, research, ADRs |
 | `tools/`, `tests/` | Helper scripts and unit tests (`python3 -m unittest discover -s tests -t .`) |
+| `third_party/llama.cpp-plain` | Unpatched checkout of the pin, the baseline for `bench --plain` (created by `./ampere.sh build vulkan-plain`) |
 
 ## Safety notes
 

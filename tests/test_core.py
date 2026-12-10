@@ -127,3 +127,66 @@ class DFlash2(unittest.TestCase):
     def test_generic_profile_refuses(self):
         p = load_profiles()["generic"]
         with self.assertRaises(ValueError): make_plan(p, HW, UserConfig(dflash2=__file__), "m")
+
+
+def _hw_apu(carve=0.5, gtt=62.0, ram=123.0, avail=115.0, gtt_used=0.3):
+    """Strix Halo, 128 GB, 512 MB BIOS carve-out (MemTotal excludes it), default GTT = half of RAM."""
+    return Hardware("apu", carve, 0.2, ram, avail, 32, True, 8192, "/sys/class/drm/card0", [], gtt_total_gib=gtt, gtt_used_gib=gtt_used, gfx="gfx1151")
+
+class TestUnified(unittest.TestCase):
+    def test_all_weights_on_igpu(self):
+        from ampere.planner.plan import default_ctx, default_ubatch, default_vram_reserve
+        p = load_profiles()["qwen4_35b_a3b"]; hw = _hw_apu()
+        self.assertEqual((default_ctx(hw), default_ubatch(p, hw), default_vram_reserve(hw)), (32768, 1024, 2.5))  # not the small-card values
+        pl = make_plan(p, hw, UserConfig(), "m")
+        self.assertIn("-ngl", pl.flags); self.assertNotIn("-cmoe", pl.flags); self.assertNotIn("--moe-cache-mib", pl.flags)
+        self.assertFalse(any(k.startswith("LLAMA_MOE_CACHE") for k in pl.env)); self.assertEqual(pl.pinned_gib, 0.0)
+        self.assertIn("draft-mtp", pl.flags); self.assertEqual(pl.env.get("LLAMA_MTP_DRAFT_VOCAB"), "65536")
+        self.assertEqual(pl.warnings, [])
+        u = pl.unified   # profile fallback: dense 2.42 + experts 18.77 x 41/40 + KV + overhead + ubatch + MTP
+        self.assertAlmostEqual(u["need"], 2.42 + 18.77 * 41 / 40 + 0.415 + 0.30 + 0.26 + 0.41, delta=0.05)
+        self.assertAlmostEqual(u["from_carve"] + u["from_sys"], u["need"], delta=0.01)
+        self.assertNotIn("draft-mtp", make_plan(p, hw, UserConfig(mtp=False), "m").flags)
+    def test_ram_is_counted_once(self):
+        p = load_profiles()["qwen4_35b_a3b"]
+        # 96 GiB carve-out: everything comes from it, nothing from system RAM
+        big = make_plan(p, _hw_apu(carve=96.0, gtt=14.0, ram=27.0, avail=20.0), UserConfig(), "m")
+        self.assertEqual(big.unified["from_sys"], 0.0); self.assertEqual(big.warnings, [])
+        # GTT is a cap on RAM, not extra memory: plenty of GTT but too little MemAvailable must warn
+        tight = make_plan(p, _hw_apu(gtt=62.0, ram=31.0, avail=24.0), UserConfig(), "m")
+        self.assertTrue(any("of RAM" in w for w in tight.warnings)); self.assertGreaterEqual(tight.unified["gtt_left"], 0)
+        small_gtt = make_plan(p, _hw_apu(gtt=15.5, ram=60.0, avail=55.0), UserConfig(), "m")
+        self.assertTrue(any("GTT" in w for w in small_gtt.warnings))
+    def test_opt_out_and_dgpu_unchanged(self):
+        p = load_profiles()["qwen4_35b_a3b"]
+        self.assertIn("-cmoe", make_plan(p, _hw_apu(carve=16.0), UserConfig(unified=False), "m").flags)
+        self.assertIsNone(make_plan(p, HW, UserConfig(), "m").unified)
+        self.assertIn("-cmoe", make_plan(p, HW, UserConfig(), "m").flags)
+        self.assertNotIn("-cmoe", make_plan(p, _hw_apu(), UserConfig(backend="cpu"), "m").flags)
+
+class TestDetectAPU(unittest.TestCase):
+    def _card(self, root, n, dev, vram, gc=None, gtt=0):
+        import os
+        d = os.path.join(root, "class/drm", f"card{n}", "device"); os.makedirs(d)
+        for k, v in dict(vendor="0x1002", device=dev, mem_info_vram_total=vram, mem_info_vram_used=0, mem_info_gtt_total=gtt, mem_info_gtt_used=0).items():
+            open(os.path.join(d, k), "w").write(str(v))
+        if gc:
+            g = os.path.join(d, "ip_discovery/die/0/GC/0"); os.makedirs(g)
+            for k, v in zip(("major", "minor", "revision"), gc): open(os.path.join(g, k), "w").write(str(v))
+    def test_classify_and_prefer_dgpu(self):
+        import os, tempfile
+        from ampere.hw.detect import detect
+        os.environ.pop("AMPERE_UNIFIED", None)
+        with tempfile.TemporaryDirectory() as r:   # the dev machine: RX 9060 XT + Raphael iGPU
+            self._card(r, 0, "0x7590", 16 << 30, (12, 0, 1)); self._card(r, 1, "0x164e", 512 << 20, (10, 3, 6))
+            h = detect(sysfs=r); self.assertFalse(h.unified); self.assertTrue(h.drm_card.endswith("card0"))
+        with tempfile.TemporaryDirectory() as r:   # a dGPU with less VRAM than a big APU carve-out still wins
+            self._card(r, 0, "0x1586", 64 << 30, (11, 5, 1), gtt=32 << 30); self._card(r, 1, "0x7590", 16 << 30, (12, 0, 1))
+            self.assertTrue(detect(sysfs=r).drm_card.endswith("card1"))
+        with tempfile.TemporaryDirectory() as r:   # Strix Halo alone; PCI-ID fallback without ip_discovery
+            self._card(r, 0, "0x1586", 512 << 20, None, gtt=62 << 30)
+            h = detect(sysfs=r)
+            self.assertTrue(h.unified); self.assertEqual(h.gfx, "gfx1151"); self.assertIn("Strix Halo", h.gpu_name); self.assertAlmostEqual(h.gtt_total_gib, 62)
+            os.environ["AMPERE_UNIFIED"] = "0"
+            try: self.assertFalse(detect(sysfs=r).unified)
+            finally: os.environ.pop("AMPERE_UNIFIED")

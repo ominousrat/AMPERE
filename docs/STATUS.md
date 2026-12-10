@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-08 (docs brought up to date from the code, git history and the 12-07/12-08 sessions; nothing re-measured)
+**Last updated:** 2026-12-10 (unified memory mode for AMD APUs / Strix Halo: code and tests only, written on the NVIDIA laptop; not run on an APU)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -22,6 +22,7 @@
 - DFlash2 as the default on AMD.
 
 **Not verified:**
+- Unified memory mode (2026-12-10) has not run on any APU, and the Strix Halo vs plain llama.cpp benchmark has not been run (no machine yet). See the last section.
 - Nothing since 12-06 has been run on the 9060 XT: the NVIDIA planner changes, the parallel expert copy (it also applies to the dynamic cache on AMD) and the patch rebuild.
 - On the laptop: `imatrix`, a full `quantize`, `--dflash2-n-max 7`, and the cause of the roughly 30% run-to-run spread.
 
@@ -228,4 +229,30 @@ Owner asked for the smaller-bytes-per-token option on the 3050 model. `./ampere.
 - **Not default.** Lossy (+1.5% perplexity); outputs differ from the original.
 - **Tool fix:** `llama-quantize` aborted on any file containing IQ2/IQ1 tensors without an imatrix, even for tensors it only copies. Patch 0002 now requires the imatrix only for tensors whose type changes (`src/llama-quant.cpp`). Without it, `quantize` could not run on this model at all.
 - **Not done:** pipeline quality on real tasks, long-prompt speed, DFlash2 with this file.
+
+## Unified memory mode for Strix Halo (2026-12-10): code done, benchmark pending (no machine yet)
+Owner request: on Strix Halo (Ryzen AI Max+ 395), detect the APU, budget from GTT + carve-out without counting RAM twice, put every weight
+(experts included) on the iGPU with no `-cmoe`, expert cache or PCIe split, keep dGPUs unchanged, then benchmark against plain llama.cpp
+Vulkan with and without MTP. The owner is not on that machine yet, so this session (on the NVIDIA laptop) wrote and tested the code only.
+Design: [ADR-0002](decisions/ADR-0002-unified-memory-apu.md), [ARCHITECTURE §18](ARCHITECTURE.md).
+- **Code:** APU detection (`ampere/hw/detect.py`), `plan_unified`/`unified_budget` (`ampere/planner/plan.py`), `--no-unified` (run/plan/bench),
+  `./ampere.sh build vulkan-plain` (unpatched checkout of the pin in `third_party/llama.cpp-plain`, from the local clone), `bench --plain`
+  (same flags, AMPERE env vars removed), `bench` now records MemAvailable's minimum, and `tools/bench/unified_vs_plain.sh` (4 arms x 3 rounds,
+  engine order alternated per round, summary table). The HIP build target can be set with `AMPERE_GPU_TARGETS` (gfx1151; HIP not tried).
+- **Verified here** `[verified 2026-12-10, NVIDIA laptop]`:
+  - 20 unit tests pass (4 new: unified flags/budget, RAM counted once, opt-out and dGPU unchanged, APU detection on a fake sysfs).
+  - 72 dGPU planner outputs are identical to before the change.
+  - `./ampere.sh plan` on the laptop is unchanged (CUDA, `-cmoe`, 1792 MiB).
+  - Simulated Strix Halo hardware with the laptop's GGUF: 15.7 GiB on the iGPU, with the split and the warnings as intended.
+  - `./ampere.sh build vulkan-plain` builds unpatched llama.cpp at the pin. `bench --plain` started it with the planner's full command line (MTP + ngram-simple, `--lazy-mode`, `--load-mode`) and it generated with MTP acceptance 0.55. This was a smoke test only (1 rep, 32 tokens, dGPU plan with `-cmoe`), not a speed result.
+- **Not verified:** everything on real APU hardware, in particular:
+  1. **Detection:** `python3 -c "from ampere.hw.detect import detect; print(detect())"` should show `unified=True, gfx='gfx1151'`, carve-out
+     and GTT sizes matching `/sys/class/drm/card*/device/mem_info_{vram,gtt}_total`. If not, `AMPERE_UNIFIED=1` and fix the table.
+  2. **Vulkan heap:** `vulkaninfo --summary` / the llama-server log. Does RADV report GTT as device-local with a small carve-out, and does the
+     whole model load (log "Vulkan0 model buffer size" ≈ the planned weights)? Watch `mem_info_gtt_used` and MemAvailable while it loads.
+  3. **Benchmark:** `tools/bench/unified_vs_plain.sh <model>` (add `EXTRA=--pp` for prefill). Report both arms with the spread across rounds,
+     including a tie or a loss. Expected `[estimate, not measured]`: parity without MTP (same kernels, same flags), and with MTP at most the
+     draft-vocab trim's +3–6% measured on the 9060 XT.
+- **Rough ceiling** `[estimate]`: about 256 GB/s theoretical LPDDR5X-8000 on 256 bit `[unverified spec]`. About 3 GiB of weights are read per token
+  (UD-Q4_K_M: 2.4 GiB dense + about 0.6 GiB of experts), which bounds decode near 70–80 t/s before MTP. Measured bandwidth will be lower.
 

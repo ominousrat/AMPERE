@@ -4,10 +4,13 @@
 #   ./ampere.sh [run] [model.gguf] [options]   build if needed, then start the server + web UI (default command)
 #   ./ampere.sh plan  [model.gguf] [options]   print the planned settings and command, start nothing
 #   ./ampere.sh build [vulkan|cuda|hip|cpu]    sync llama.cpp with patches/, then build (default cuda on NVIDIA, else vulkan)
+#   ./ampere.sh build vulkan-plain             unpatched llama.cpp at the same pin (third_party/llama.cpp-plain -> build/vulkan-plain),
+#                                              the baseline for `bench --plain` (any backend + "-plain")
 #   ./ampere.sh sync                           only the llama.cpp <-> patches/ sync (no build)
 #   ./ampere.sh save                           store edits made in third_party/llama.cpp into patches/
 #   ./ampere.sh test                           unit tests
 #   ./ampere.sh bench [options]                A/B decode benchmark with the planner's exact settings (python3 -m ampere.bench.ab -h)
+#                                              --plain: same flags on unpatched llama.cpp (builds <backend>-plain)
 #   ./ampere.sh quantize <model.gguf> [--to q4_K|iq4_xs|iq4_nl|q4_0] [--groups dense,output,experts,mtp] [--imatrix F] [--dry-run]
 #                                              re-quantize chosen weight groups to 4 bit (lossy; new file in ~/models-ampere)
 #   ./ampere.sh dflash2                         download + convert the DFlash2 draft for Qwen4-35B-A3B (~0.4 GB, ~/models-ampere)
@@ -15,7 +18,7 @@
 #   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --effort off|low|high|xhigh
+# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
 #                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
 # Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
@@ -28,6 +31,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 LLAMA=third_party/llama.cpp
+PLAIN=third_party/llama.cpp-plain                 # unpatched checkout of the pin (baseline for bench --plain); never edited
 PIN=$(cat third_party/llama.cpp.pin)
 PATCH=patches/0002-gpu-resident-moe-cache.patch   # cumulative, includes 0001
 MARK=third_party/.llama.cpp.applied               # sha256 of the patch the tree was last synced with
@@ -94,24 +98,37 @@ sync_llama() {
     fi
 }
 
+fetch_plain() {  # third_party/llama.cpp-plain at the pin, no patches; from the local clone if there is one (no network)
+    if [ ! -d "$PLAIN/.git" ]; then
+        say "creating unpatched llama.cpp $PIN in $PLAIN"
+        git init -q "$PLAIN"
+        if [ -d "$LLAMA/.git" ]; then git -C "$PLAIN" fetch -q --depth 1 "$(readlink -f "$LLAMA")" "$PIN"
+        else git -C "$PLAIN" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git "$PIN"; fi
+        git -C "$PLAIN" checkout -q FETCH_HEAD
+    fi
+    [ "$(git -C "$PLAIN" rev-parse HEAD)" = "$PIN" ] || die "$PLAIN is not at the pin $PIN; delete it to recreate"
+    [ -z "$(git -C "$PLAIN" status --porcelain)" ] || die "$PLAIN has local changes; it must stay unpatched (delete it to recreate)"
+}
+
 build() {
-    local f=${1:-vulkan} args=()
+    local f=${1:-vulkan} args=() src=$LLAMA out
+    if [[ $f == *-plain ]]; then f=${f%-plain}; src=$PLAIN; out=build/$f-plain; else out=build/$f; fi
     case $f in
         cpu)    ;;
-        hip)    args=(-DGGML_HIP=ON -DGPU_TARGETS=gfx1200 -DCMAKE_PREFIX_PATH=/opt/rocm);;
+        hip)    args=(-DGGML_HIP=ON -DGPU_TARGETS="${AMPERE_GPU_TARGETS:-gfx1200}" -DCMAKE_PREFIX_PATH=/opt/rocm);;   # gfx1151 on Strix Halo
         vulkan) args=(-DGGML_VULKAN=ON);;
         cuda)   args=(-DGGML_CUDA=ON); [ -x /opt/cuda/bin/nvcc ] && args+=(-DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc);;
-        *) die "unknown backend '$f' (vulkan|cuda|hip|cpu)";;
+        *) die "unknown backend '$f' (vulkan|cuda|hip|cpu, or one of them + -plain)";;
     esac
     check_deps "$f"
-    sync_llama
-    if [ ! -f "build/$f/CMakeCache.txt" ]; then
-        say "configuring build/$f"
-        cmake -S "$LLAMA" -B "build/$f" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF "${args[@]}" >/dev/null
+    if [ "$src" = "$PLAIN" ]; then fetch_plain; else sync_llama; fi
+    if [ ! -f "$out/CMakeCache.txt" ]; then
+        say "configuring $out"
+        cmake -S "$src" -B "$out" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF "${args[@]}" >/dev/null
     fi
-    say "building $f (incremental)"
-    cmake --build "build/$f" -j"$(nproc)" --target llama-server llama-cli llama-quantize llama-imatrix llama-perplexity 2>&1 | grep -E "error|warning: unused|Built target llama-server" || true
-    [ -x "build/$f/bin/llama-server" ] || die "build failed, see: cmake --build build/$f"
+    say "building $out (incremental)"
+    cmake --build "$out" -j"$(nproc)" --target llama-server llama-cli llama-quantize llama-imatrix llama-perplexity 2>&1 | grep -E "error|warning: unused|Built target llama-server" || true
+    [ -x "$out/bin/llama-server" ] || die "build failed, see: cmake --build $out"
 }
 
 find_model() {
@@ -147,7 +164,8 @@ case $cmd in
     save)  [ -d "$LLAMA/.git" ] || die "no $LLAMA checkout"
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;
     test)  python3 -m unittest discover -s tests -t . ;;
-    bench) build "$(backend_of "$@")"
+    bench) b=$(backend_of "$@"); build "$b"
+           for a in "$@"; do [ "$a" = --plain ] && build "$b-plain"; done
            pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
            exec python3 -m ampere.bench.ab "$@" ;;
     quantize)
@@ -174,6 +192,6 @@ i = p.flags.index('-ngl'); print('\n'.join(p.flags[i:i+5] if '--moe-cache-mib' i
         env HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 "build/$backend/bin/llama-$([ "$cmd" = ppl ] && echo perplexity || echo imatrix)" -m "$model" -f "$text" -c 512 -b 512 \
             -fa on "${gpu[@]}" $([ "$cmd" = imatrix ] && echo "-o $imat --output-frequency 1000") ;;
     clean) rm -rf build; say "removed build/" ;;
-    -h|--help|help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
+    -h|--help|help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command '$cmd' (run|plan|build|sync|save|test|bench|quantize|imatrix|ppl|clean|help)" ;;
 esac

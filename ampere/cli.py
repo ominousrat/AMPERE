@@ -3,7 +3,7 @@ import argparse, os, shlex, subprocess, sys
 from ampere.hw.detect import detect, physical_cores
 from ampere.splits import resolve_split
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
-from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, DEVICES
+from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_ctx, DEVICES
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "quantize":
@@ -16,6 +16,7 @@ def main():
         s.add_argument("--vram-reserve", type=float, default=None, help="GiB; default 2.5, 0.5 on cards up to 8 GiB"); s.add_argument("--ngram", default="ssd", choices=["ssd", "ram"])
         s.add_argument("--ctx", type=int, default=None, help="default 32768, 16384 on cards up to 8 GiB"); s.add_argument("--no-mtp", action="store_true"); s.add_argument("--effort")
         s.add_argument("--port", type=int, default=8080); s.add_argument("--no-gpu-mode", action="store_true")
+        s.add_argument("--no-unified", action="store_true", help="on an APU: plan as for a dGPU (-cmoe + expert cache) instead of all weights on the iGPU")
         s.add_argument("--mtp-depth", type=int, default=None, help="MTP draft tokens per step (profile default 2; 3 measured slower)")
         s.add_argument("--ubatch", type=int, default=0, help="prompt-processing batch (-ub); profile default 1024; 2048 = faster prompts, smaller expert cache")
         s.add_argument("--spec-ngram", default=None, choices=["off", "ngram-mod", "ngram-simple", "ngram-map-k"],
@@ -44,17 +45,23 @@ def main():
     hw = detect()
     o.backend = o.backend or default_backend(hw)
     if o.vram_reserve is None: o.vram_reserve = default_vram_reserve(hw)
-    o.ctx = o.ctx or (16384 if 0 < hw.vram_total_gib <= 8.5 else 32768)
-    plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, threads=min(6, physical_cores()), mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode,
+    o.ctx = o.ctx or default_ctx(hw)
+    plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, threads=min(6, physical_cores()), mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode, unified=not o.no_unified,
         mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2),
         ubatch=o.ubatch, dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off")), o.gguf)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if o.moe_cache_cpu_share is not None:
         if not 0 <= o.moe_cache_cpu_share <= 1: print("--moe-cache-cpu-share must be 0..1", file=sys.stderr); return 1
+        if plan.unified: print("--moe-cache-cpu-share needs the expert cache, which unified mode does not use (add --no-unified)", file=sys.stderr); return 1
         plan.flags += ["--moe-cache-cpu-share", str(o.moe_cache_cpu_share)]
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
-    print(f"profile: {prof['identity']['display']}{mode}\ncache: {plan.cache_mib} MiB   env: {plan.env}")
+    print(f"profile: {prof['identity']['display']}{mode}")
+    if plan.unified:
+        u = plan.unified
+        print(f"gpu: {hw.gpu_name}\nunified memory: {u['need']:.1f} GiB on the iGPU ({u['from_carve']:.1f} carve-out + {u['from_sys']:.1f} GTT of {u['gtt_free']:.1f} free), "
+              f"{u['host']:.1f} GiB host-side; RAM left {u['ram_left']:.1f} GiB after reserve + OS   env: {plan.env}")
+    else: print(f"cache: {plan.cache_mib} MiB   env: {plan.env}")
     for w in plan.warnings: print("WARNING:", w)
     print("cmd:", shlex.join(cmd))
     if plan.pinned_gib: print(f"GPU mode: {plan.pinned_gib:.1f} GiB of cold experts pinned in RAM (GTT {hw.gtt_total_gib:.1f} GiB)")

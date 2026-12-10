@@ -275,3 +275,17 @@ Opt-in with `--dflash2`, replacing MTP. The draft is converted locally by `amper
 - `ggml/src/ggml-cuda/mmvq-q8-fast.cu`: Q8_0 matvec kernel for up to 512 columns and 1–4 vectors; test with `tools/bench_q8_kernel.cpp`. This is the first hand-written compute kernel here (the brief's ban covered Phases 1–2).
 - GPU mode (§13) was not ported: its pinned expert set does not fit in the laptop's 16 GB of RAM.
 
+## 18. Unified memory mode for AMD APUs (2026-12-10, not run on hardware)
+Owner request: Strix Halo (Ryzen AI Max+ 395), all weights on the iGPU, no change on dGPUs. See [ADR-0002](decisions/ADR-0002-unified-memory-apu.md).
+- `ampere/hw/detect.py`: an AMD card is an APU if its GC IP version (`device/ip_discovery/die/*/GC/*/{major,minor,revision}`) or PCI ID is in
+  a table of APUs (Strix Halo = GC 11.5.1 / 0x1586) `[unverified: from the amdgpu/ROCm target tables, no APU sysfs read yet]`. Selection order:
+  AMD dGPU (most VRAM) > NVIDIA > AMD APU. `Hardware.unified`, `gtt_used_gib` and `gfx` are filled in.
+- `ampere/planner/plan.py`: `plan_unified` / `unified_budget`. GPU need = every weight except `token_embd` and the n-gram table, from the GGUF
+  headers + KV + compute + MTP/DFlash2. It comes from the carve-out first, then from GTT; the GTT part is checked against free GTT **and**, with the host-side
+  weights, the reserve and `UNIFIED_OS_GIB` (4), against MemAvailable. The carve-out is never counted as RAM and GTT is never added on top of RAM.
+  Flags: `-ngl 99` without `-cmoe`/`--moe-cache-mib`, no `LLAMA_MOE_CACHE_*` env. `small_card()` excludes APUs, so a 512 MB carve-out does not
+  trigger the 8 GiB-card defaults.
+- dGPU plans are unchanged: 72 planner outputs (3 machines x 6 configs x 2 profiles x 2 model paths) compared byte-for-byte before and after.
+- `[unverified]` What RADV exposes as the device-local heap on gfx1151 with a small carve-out, and whether ggml-vulkan's UMA path can allocate the
+  whole model beyond the carve-out. Check this first on the machine (see STATUS).
+

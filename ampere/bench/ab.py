@@ -9,6 +9,9 @@
 - Every prompt runs --reps times with fixed seeds, so two configs that produce the same tokens are compared pairwise.
 - Records the VRAM and GTT peaks (sysfs, sampled every 0.2 s) for the reserve/GTT checks.
 - --pp adds a long-prompt prefill measurement (about 6k tokens of repo source).
+- --plain runs the same command line on unpatched llama.cpp at the same pin (build/<backend>-plain, `./ampere.sh build
+  vulkan-plain`), without AMPERE's engine env vars (they do nothing there): the "plain llama.cpp" arm of a comparison.
+  Only meaningful where the plan uses no patch-only feature, i.e. unified mode on an APU (no -cmoe expert cache).
 Results: one JSON line per run in bench/ab.jsonl.
 """
 import argparse, hashlib, json, os, pathlib, shutil, signal, statistics, subprocess, sys, threading, time, urllib.request
@@ -28,7 +31,7 @@ def req(path, body=None, timeout=900):
 
 class Peaks(threading.Thread):
     def __init__(self, card):
-        super().__init__(daemon=True); self.card, self.vram, self.gtt, self.stop = card, 0, 0, False
+        super().__init__(daemon=True); self.card, self.vram, self.gtt, self.stop = card, 0, 0, False; self.avail_min = float("inf")
     def run(self):
         d = self.card + "/device/"
         while not self.stop:
@@ -38,6 +41,10 @@ class Peaks(threading.Thread):
               try:
                 self.vram = max(self.vram, int(open(d + "mem_info_vram_used").read())); self.gtt = max(self.gtt, int(open(d + "mem_info_gtt_used").read()))
               except OSError: pass
+            try:
+                for l in open("/proc/meminfo"):
+                    if l.startswith("MemAvailable:"): self.avail_min = min(self.avail_min, int(l.split()[1]) * 1024)
+            except OSError: pass
             time.sleep(0.2)
 
 def pp_prompt():
@@ -55,6 +62,8 @@ def main():
     a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
     a.add_argument("--backend", default=None, choices=["vulkan", "cuda"])
     a.add_argument("--dflash2", action="store_true", help="DFlash2 drafts instead of MTP")
+    a.add_argument("--plain", action="store_true", help="unpatched llama.cpp at the pin, same flags (build/<backend>-plain)")
+    a.add_argument("--no-unified", action="store_true", help="on an APU: the dGPU plan (-cmoe + expert cache)")
     o = a.parse_args()
     o.model = resolve_split(o.model)
 
@@ -70,9 +79,16 @@ def main():
         from ampere.dflash2 import find_draft
         draft = find_draft(prof, o.model) or sys.exit("no DFlash2 draft: run ./ampere.sh dflash2")
         o.no_mtp = True
-    plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
+    plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, unified=not o.no_unified, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
-    if o.cache is not None: flags[flags.index("--moe-cache-mib") + 1] = str(o.cache)
+    if o.cache is not None:
+        if "--moe-cache-mib" not in flags: sys.exit("--cache: this plan has no expert cache (unified mode?)")
+        flags[flags.index("--moe-cache-mib") + 1] = str(o.cache)
+    if o.plain:
+        if "-cmoe" in flags or "--moe-cache-mib" in flags or "LLAMA_MOE_CACHE_GPU" in plan.env:
+            print("note: this plan uses the expert cache; plain llama.cpp runs it without AMPERE's GPU mode", file=sys.stderr)
+        env = {k: v for k, v in env.items() if not k.startswith(("LLAMA_MOE_CACHE_", "LLAMA_MTP_DRAFT_VOCAB", "LLAMA_VK_HOSTW"))}
+        plan.env = {}
     # frozen starting map, no dump
     env.pop("LLAMA_MOE_CACHE_DUMP", None)
     if "LLAMA_MOE_CACHE_GPU" in env:
@@ -80,14 +96,16 @@ def main():
         user = state_file(UserConfig().state_dir, prof, o.model)
         if not snap.exists() and os.path.exists(user): shutil.copy(user, snap)
         if snap.exists(): env["LLAMA_MOE_CACHE_LOAD"] = str(snap)
-    env.setdefault("LLAMA_MOE_CACHE_PROF", "1")   # prints the GPU-mode hit rate / promotions every 256 steps
+    if not o.plain: env.setdefault("LLAMA_MOE_CACHE_PROF", "1")   # prints the GPU-mode hit rate / promotions every 256 steps
     for kv in o.env:
         k, _, v = kv.partition("="); env[k] = v
-    cmd = [str(ROOT/f"build/{o.backend}/bin/llama-server")] + flags + ["-dev", DEVICES[o.backend], "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
+    server = ROOT/f"build/{o.backend}{'-plain' if o.plain else ''}/bin/llama-server"
+    if not server.exists(): sys.exit(f"{server} missing: ./ampere.sh build {o.backend}{'-plain' if o.plain else ''}")
+    cmd = [str(server)] + flags + ["-dev", DEVICES[o.backend], "--reasoning", "off", "--port", str(PORT), "--no-webui"] + o.extra.split()
     (ROOT/"bench").mkdir(exist_ok=True)
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    rec = {"dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
+    rec = {"engine": "plain" if o.plain else "ampere", "unified": bool(plan.unified), "gpu": hw.gpu_name, "plan_env": plan.env, "dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
            "env": o.env, "extra": o.extra, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
     try:
         t0 = time.time()
@@ -122,7 +140,7 @@ def main():
         try: s.wait(60)
         except subprocess.TimeoutExpired: os.killpg(s.pid, signal.SIGKILL)
         peaks.stop = True; time.sleep(0.3)
-    rec.update(vram_peak_gib=round(peaks.vram/2**30, 2), gtt_peak_gib=round(peaks.gtt/2**30, 2), vram_total_gib=round(hw.vram_total_gib, 2))
+    rec.update(vram_peak_gib=round(peaks.vram/2**30, 2), gtt_peak_gib=round(peaks.gtt/2**30, 2), mem_avail_min_gib=round(peaks.avail_min/2**30, 2) if peaks.avail_min != float("inf") else None, vram_total_gib=round(hw.vram_total_gib, 2))
     for line in open(ROOT/"bench"/"ab-server.log", errors="replace"):
         if "GPU mode:" in line and "hit rate" in line: rec["cache_stats"] = line.split("GPU mode:", 1)[1].strip()
     print(json.dumps(rec), flush=True)
