@@ -35,6 +35,8 @@ Two changes in patch 0002 target this setup (measured 2026-12-08, temp 0, so not
 - **Parallel expert copy:** missed experts are copied to pinned staging memory on 4 threads. Warmed-up decode went from 25.2 to 28.4 t/s (+13%, mean of 3 runs each). `LLAMA_MOE_CACHE_COPY_THREADS=1` turns it off.
 - **Own CUDA kernel for short Q8_0 matvecs** (up to 512 columns): those operations are up to 1.55× faster, but the whole model gains only an estimated 1–2%. Its output is not bit-identical to ggml's kernel. `GGML_CUDA_Q8_FAST=0` turns it off.
 
+- **Optional re-quantized file:** `./ampere.sh imatrix` then `./ampere.sh quantize` on the laptop model (dense weights and lm_head to q4_K) gave +1.5% perplexity and a plausible +5–15% decode speed (the expert cache grows by about 256 MiB; a noisy measurement). Without an imatrix the loss was +3.7%. See STATUS.
+
 Details and the other things tried (Vulkan, GPU mode, CPU miss share) are in [docs/STATUS.md](docs/STATUS.md).
 
 ```bash

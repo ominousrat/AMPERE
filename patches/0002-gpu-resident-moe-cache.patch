@@ -2053,6 +2053,19 @@ index 0000000..1647f0b
 +        }
 +    }
 +};
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 2c93e16..896fa87 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -3430,7 +3430,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
+ 
+         if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
+-        else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
++        else if (metadata[i].allows_quantization && metadata[i].requires_imatrix && metadata[i].target_type != tensor->type) { // AMPERE: tensors kept in their type are copied, they need no imatrix
+             if (params->dry_run) { will_require_imatrix = true; }
+             else {
+                 LLAMA_LOG_ERROR("\n============================================================================\n"
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
 index 6dd9c2a..515705f 100644
 --- a/src/models/qwen4exp.cpp

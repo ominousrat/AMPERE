@@ -13,9 +13,12 @@
 | RX 9060 XT, IQ4_XS + q4_K dense/lm_head (opt-in, lossy) | same | 79-82 bench; 90-95 owner-reported | 12-05 |
 | RTX 3050 laptop, GSQ-RCO IQ3_XXS | CUDA, MTP d2 | 21.0 t/s at temp 0.7 (12-07); 28-30 warmed at temp 0 (12-08, different settings) | agent-measured, noisy |
 
+**Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
+
 **Open (owner's call):**
 - A CUDA kernel for the IQ3_S expert weights (63% of the laptop model's expert data). Offered 12-08, not answered. Experts are about 20% of measured GPU time, and beating ggml's kernel is not certain.
-- Re-quantizing the laptop model's Q8_0 dense weights (lossy, `./ampere.sh quantize`): suggested, not tried.
+- Making the re-quantized laptop file the recommended one (see the last section).
+- "Skip the staging copy" (resident experts read directly): not started.
 - DFlash2 as the default on AMD.
 
 **Not verified:**
@@ -206,3 +209,23 @@ Owner insisted on a custom GPU kernel for this laptop and model. `mmvq-q8-fast.c
 - Expert data of the laptop model by tensor type, counted from the file `[verified 2026-12-08]`: IQ3_S 63%, IQ2_S 16%, IQ3_XXS 8%, IQ2_XXS 6%, IQ2_XS 6%, IQ1_M 1%. "IQ3_XXS" in the file name is not what most experts use. The shared-expert and hyper-connection matrices are Q8_0.
 - GPU time in the 12-08 profile: Q8_0 matvecs about 4.5 s, IQ3_S about 3.8 s (the two largest).
 - Owner preference: expose engine options even when they measured slower; report the numbers and let the owner choose.
+
+### Laptop re-quant: dense + lm_head to q4_K (2026-12-09)
+Owner asked for the smaller-bytes-per-token option on the 3050 model. `./ampere.sh imatrix` (28 min on the laptop, 220k tokens of llama.cpp docs) then `quantize`. Files in `~/models-ampere/`: `...-AMPERE-q4_K-imat-0000{1,2}-of-00002.gguf` (and a no-imatrix variant `...-q4_K-dense+output-...`). Shard 2 (the n-gram table) is a symlink to the original, which was checked byte-identical first. `[verified 2026-12-09]`
+- **Size:** 25.3 vs 25.8 GiB. Only 0.46 GiB changes (Q8_0 0.46 -> 0.24, Q5_K, lm_head), so the gain is small compared with AMD.
+- **Perplexity** (AMPERE's docs, 1 run, +/-0.2): original 9.2124; no imatrix 9.5506 (+3.7%); **imatrix 9.3494 (+1.5%)**.
+- **Decode** (ctx 16384, temp 0, 3 reps x 6 prompts x 96 tokens, mean / last rep, t/s; sd about 9 per run):
+
+| run | expert cache | mean | last rep |
+|---|---|---|---|
+| original 1 | 1792 MiB | 20.0 | 26.3 |
+| original 2 | 2048 MiB | 27.9 | 30.9 |
+| imatrix 1 | 2304 MiB | 29.8 | 36.2 |
+| imatrix 2 | 2304 MiB | 28.7 | 35.7 |
+| no imatrix | 2304 MiB | 26.9 | 33.9 |
+
+- **Reading:** the cache grows by 256-512 MiB. The planner sizes it from the VRAM in use at start, so the two original runs got different caches (1792 vs 2048), which confounds run 1. Like for like (original 2 vs both imatrix runs): about +3% mean and +15% on the last rep. That is plausibly a gain of 5-15%, but not established against this laptop's noise. The no-imatrix file sits between, with worse quality.
+- **Not default.** Lossy (+1.5% perplexity); outputs differ from the original.
+- **Tool fix:** `llama-quantize` aborted on any file containing IQ2/IQ1 tensors without an imatrix, even for tensors it only copies. Patch 0002 now requires the imatrix only for tensors whose type changes (`src/llama-quant.cpp`). Without it, `quantize` could not run on this model at all.
+- **Not done:** pipeline quality on real tasks, long-prompt speed, DFlash2 with this file.
+
