@@ -7,7 +7,7 @@ PROFILES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.p
 @dataclass
 class UserConfig:
     vram_reserve_gib: float = 2.5
-    ngram_mode: str = "ssd"          # ssd | ram
+    ngram_mode: str = "ssd"          # auto | vram | ram | ssd: where the n-gram table lives (see PLACEMENT below; auto = the profile's default_mode)
     ctx: int = 32768
     kv_type: str = "q8_0"
     mtp: bool = True
@@ -22,12 +22,16 @@ class UserConfig:
     gpu_mode: bool = True            # Vulkan: GPU-resident expert cache (patch 0002), cold experts read from pinned RAM over PCIe
     unified: bool = True             # APU (hw.unified): every weight on the iGPU, no -cmoe/expert cache; False = the dGPU plan
     state_dir: str = "~/.cache/ampere"
+    experts_mode: str = "auto"       # auto | vram | ram | ssd: where the routed experts live (auto: vram on an APU, ram + VRAM cache on a dGPU)
+    ngram_force: bool = False        # enforce the n-gram placement (see PLACEMENT)
+    experts_force: bool = False      # enforce the expert placement
 
 @dataclass
 class EnginePlan:
     flags: list[str] = field(default_factory=list); env: dict[str, str] = field(default_factory=dict)
     cache_mib: int = 0; warnings: list[str] = field(default_factory=list); pinned_gib: float = 0.0
     unified: dict | None = None      # unified-memory budget (GiB), set only on an APU
+    placement: dict = field(default_factory=dict)   # {"ngram": mode, "experts": mode, "ngram_force": bool, "experts_force": bool}
 
 DEVICES = {"cuda": "CUDA0", "hip": "ROCm0", "vulkan": "Vulkan0"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
@@ -174,14 +178,20 @@ def unified_budget(hw, gpu_need, host_need, reserve):
     return dict(need=round(gpu_need, 2), host=round(host_need, 2), carve_free=round(carve_free, 2), from_carve=round(from_carve, 2),
                 from_sys=round(from_sys, 2), gtt_free=round(gtt_free, 2), gtt_left=round(gtt_free - from_sys, 2), ram_left=round(ram_left, 2))
 
-def plan_unified(profile, hw, cfg, sizes, p):
-    """APU: every weight in GPU-visible memory (-ngl 99, no -cmoe, no expert cache, no GPU-mode pinning)."""
+def plan_unified(profile, hw, cfg, sizes, p, experts_gpu=True, ngram_gpu=False, experts_host=False, ngram_host=None):
+    """APU: weights in GPU-visible memory (-ngl 99, no expert cache, no GPU-mode pinning). By default every weight but the n-gram table
+    and token_embd; experts_gpu=False moves the routed experts to the host side (-cmoe), ngram_gpu=True adds the n-gram table.
+    *_host: counted as resident host RAM (ram placement); ssd placements are not counted (page cache, evictable)."""
     mem = profile.get("memory", {})
     ub = cfg.ubatch or default_ubatch(profile, hw)
     ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
     spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
-    need = gpu_weights_gib(profile, sizes) + kv_gib(profile, cfg.ctx, cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
-    host = (sizes["token_embd"] / 2**30 if sizes else 0.0) + (10.8 if cfg.ngram_mode == "ram" else 0.0)
+    exp_gib = sizes["all_experts"] / 2**30 if sizes else mem.get("routed_experts_gib", 0.0) * 41 / 40
+    ng_gib = ngram_gib_of(sizes)
+    weights = gpu_weights_gib(profile, sizes) - (0.0 if experts_gpu else exp_gib) + (ng_gib if ngram_gpu else 0.0)
+    need = weights + kv_gib(profile, cfg.ctx, cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
+    if ngram_host is None: ngram_host = cfg.ngram_mode == "ram"
+    host = (sizes["token_embd"] / 2**30 if sizes else 0.0) + (ng_gib if ngram_host else 0.0) + (exp_gib if experts_host else 0.0)
     b = p.unified = unified_budget(hw, need, host, cfg.vram_reserve_gib)
     if b["gtt_left"] < 0:
         p.warnings.append(f"unified memory: {b['from_sys']:.1f} GiB must come from GTT but only {b['gtt_free']:.1f} GiB is free "
@@ -190,11 +200,57 @@ def plan_unified(profile, hw, cfg, sizes, p):
         p.warnings.append(f"unified memory: weights + KV need {need:.1f} GiB ({b['from_sys']:.1f} from system RAM) and leave "
                           f"{b['ram_left']:.1f} GiB of RAM after the {cfg.vram_reserve_gib} GiB reserve and {UNIFIED_OS_GIB} GiB for the OS; reduce context or close apps")
 
+# PLACEMENT of the two big weight groups (n-gram table, routed experts), chosen with --ngram / --experts:
+#   vram  in GPU memory (APU: GPU-mapped system RAM). n-gram: -ot <table>=<device>, resident; on Vulkan the table is split into row
+#         chunks of VK_CHUNK_MIB (4 GiB binding limit, patch: LLAMA_AMPERE_NGRAM_CHUNK_MIB). experts: no -cmoe.
+#   ram   in system RAM. n-gram: --lazy-mode off (resident). experts: -cmoe (dGPU: plus the VRAM expert cache / GPU mode).
+#   ssd   left in the model file and read on demand (page cache). n-gram: --lazy-mode on. experts: -cmoe, no GPU-mode pinning
+#         (dGPU: the dynamic VRAM cache stays, misses read the mmapped file).
+# --force-* makes the placement strict:
+#   vram  the fit check is a warning instead of an error, and the file pages are dropped from the page cache after the upload
+#   ram   the pages are faulted in at load and mlocked when RLIMIT_MEMLOCK allows (patch: LLAMA_AMPERE_PLACE_LOCK)
+#   ssd   the pages are dropped from the page cache at load and read with random access, so they really come from disk
+#         (patch: LLAMA_AMPERE_PLACE_EVICT); later reads may be cached again by the kernel
+PLACEMENTS = ("auto", "vram", "ram", "ssd")
+EXPERTS_RE = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps"   # llama.cpp's -cmoe pattern (LLM_FFN_EXPS_REGEX)
+VK_CHUNK_MIB = 4000      # Vulkan: max bytes per buffer binding is 4 GiB on RADV (maxStorageBufferRange 2^32-1, verified 2026-12-10, gfx1151)
+
+def ngram_re(profile):
+    return re.escape(profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
+
+def resolve_placement(profile, hw, cfg):
+    """(ngram, experts) with auto resolved: the profile's n-gram default; experts in vram on an APU in unified mode, else ram."""
+    for name, v in (("ngram", cfg.ngram_mode), ("experts", cfg.experts_mode)):
+        if v not in PLACEMENTS: raise ValueError(f"--{name} must be one of {', '.join(PLACEMENTS)}")
+    ngram = cfg.ngram_mode if cfg.ngram_mode != "auto" else profile.get("ngram", {}).get("default_mode", "ssd")
+    unified = hw.unified and cfg.unified and cfg.backend != "cpu"
+    experts = cfg.experts_mode if cfg.experts_mode != "auto" else ("vram" if unified else "ram")
+    if cfg.backend == "cpu" and "vram" in (ngram, experts):
+        raise ValueError("vram placement needs a GPU backend (--backend cpu has none)")
+    if experts == "vram" and not profile.get("moe") and cfg.experts_mode == "vram":
+        pass   # a dense model: there is nothing to place, the flag is a no-op
+    return ngram, experts
+
+def ngram_gib_of(sizes):
+    return sizes["ngram"] / 2**30 if sizes and sizes.get("ngram") else 10.8   # 10.8: the Qwen4 table when the file can't be read
+
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
     sizes = gguf_sizes(model_path, profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
     unified = hw.unified and cfg.unified and cfg.backend != "cpu"
-    if unified: plan_unified(profile, hw, cfg, sizes, p)
+    ngram, experts = resolve_placement(profile, hw, cfg)
+    p.placement = dict(ngram=ngram, experts=experts, ngram_force=cfg.ngram_force, experts_force=cfg.experts_force)
+    ng_gib = ngram_gib_of(sizes)
+    def no_fit(what, msg, force):   # explicit placement that does not fit: error unless forced; auto keeps the old warning
+        if force: p.warnings.append(f"{msg} (forced: loading anyway, it may fail to allocate or starve the desktop)")
+        else: raise ValueError(f"{msg}; use another placement or --force-{what}")
+    if unified:
+        plan_unified(profile, hw, cfg, sizes, p, experts_gpu=experts == "vram", ngram_gpu=ngram == "vram",
+                     experts_host=experts == "ram", ngram_host=ngram == "ram")
+        b = p.unified
+        if (cfg.ngram_mode == "vram" or cfg.experts_mode == "vram") and (b["gtt_left"] < 0 or b["ram_left"] < 0):
+            no_fit("ngram" if cfg.ngram_mode == "vram" else "experts", f"unified memory: {b['need']:.1f} GiB do not fit in GPU-mappable memory",
+                   cfg.ngram_force if cfg.ngram_mode == "vram" else cfg.experts_force)
     elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
         dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
@@ -203,24 +259,43 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
         other = mem.get("overhead_gib", 0.7) + ub_extra + spec + (CUDA_EXTRA_GIB if cfg.backend == "cuda" else 0.0)
         budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
-        p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
-        if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
+        if ngram == "vram":
+            budget -= ng_gib
+            if budget < 0: no_fit("ngram", f"n-gram table ({ng_gib:.1f} GiB) + dense weights + KV need {budget:+.1f} GiB more VRAM than is free", cfg.ngram_force)
+        if experts == "vram":
+            all_exp = (sizes["all_experts"] / 2**30) if sizes else mem.get("routed_experts_gib", 0.0) * 41 / 40
+            budget -= all_exp
+            if budget < 0: no_fit("experts", f"all routed experts ({all_exp:.1f} GiB) + dense weights + KV need {-budget:.1f} GiB more VRAM than is free", cfg.experts_force)
+            p.cache_mib = 0
+        else:
+            p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
+            if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
         if hw.vram_used_gib > 3.0: p.warnings.append(f"other processes use {hw.vram_used_gib:.1f} GiB of VRAM: the expert cache is smaller (start AMPERE before heavy GPU apps)")
     # -np 1: one local user; the recurrent state of 4 slots costs ~200 MiB of VRAM that the expert cache can use
     ub = cfg.ubatch or default_ubatch(profile, hw)
     f = ["-m", model_path, "-np", "1", "-t", str(cfg.threads), "-c", str(cfg.ctx), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
-    f += ["--lazy-mode", "on" if cfg.ngram_mode == "ssd" else "off"]
-    if cfg.ngram_mode == "ram":
-        ngram_gib = 10.8
-        if hw.ram_avail_gib - ngram_gib < 3: p.warnings.append(f"n-gram RAM mode leaves only {hw.ram_avail_gib - ngram_gib:.1f} GiB free RAM; use ssd")
-        if hw.memlock_kib is not None and hw.memlock_kib < ngram_gib * 2**20: p.warnings.append("memlock limit too low for mlock; run without mmap+mlock or raise limits (re-login needed)")
+    f += ["--lazy-mode", "on" if ngram == "ssd" else "off"]
+    lock, evict = [], []    # tensor regexes for LLAMA_AMPERE_PLACE_LOCK / _EVICT (patch 0002)
+    if ngram == "ram":
+        if hw.ram_avail_gib - ng_gib < 3: p.warnings.append(f"n-gram RAM mode leaves only {hw.ram_avail_gib - ng_gib:.1f} GiB free RAM; use ssd")
+        if not cfg.ngram_force and hw.memlock_kib is not None and hw.memlock_kib < ng_gib * 2**20: p.warnings.append("memlock limit too low for mlock; run without mmap+mlock or raise limits (re-login needed)")
         f[f.index("mmap")] = "mmap+mlock" if hw.memlock_kib is None else "mmap"
+        if cfg.ngram_force: lock.append(ngram_re(profile))
+    elif ngram == "vram":
+        f += ["-ot", f"{ngram_re(profile)}={DEVICES[cfg.backend]}"]
+        if cfg.backend == "vulkan": p.env["LLAMA_AMPERE_NGRAM_CHUNK_MIB"] = str(VK_CHUNK_MIB)
+        if cfg.ngram_force: evict.append(ngram_re(profile))
+    elif cfg.ngram_force: evict.append(ngram_re(profile))
+    if experts == "ram" and cfg.experts_force: lock.append(EXPERTS_RE)
+    if experts in ("ssd", "vram") and cfg.experts_force: evict.append(EXPERTS_RE)
     if cfg.backend == "cpu": f += ["-ngl", "0"]
     else:
-        f += ["-ngl", "99"] if unified else ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
+        if experts == "vram": f += ["-ngl", "99"]
+        elif unified: f += ["-ngl", "99", "-cmoe"]
+        else: f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         if cfg.backend == "cuda": p.env["CUDA_VISIBLE_DEVICES"] = "0"
         else: p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
-    if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib") and not unified:
+    if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib") and not unified and experts == "ram":
         spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
         exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
         pinned = gpu_mode_pinned_gib(profile, p.cache_mib, exp_gib, spare, sizes)
@@ -240,6 +315,16 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
             load = state if os.path.exists(state) else seed if os.path.exists(seed) else None
             if load: p.env["LLAMA_MOE_CACHE_LOAD"] = load
             p.pinned_gib = pinned
+            if EXPERTS_RE in lock:   # GPU mode already copies the cold experts into pinned RAM; locking the file copy too would double it
+                lock.remove(EXPERTS_RE)
+                p.warnings.append("--force-experts ram: GPU mode already keeps the cold experts in pinned RAM; the file copy is not locked as well")
+    if lock:
+        p.env["LLAMA_AMPERE_PLACE_LOCK"] = "|".join(f"(?:{r})" for r in lock)
+        lock_gib = (ng_gib if ngram == "ram" and cfg.ngram_force else 0) + ((sizes["all_experts"] / 2**30 if sizes else 0) if EXPERTS_RE in lock else 0)
+        if hw.memlock_kib is not None and hw.memlock_kib < lock_gib * 2**20:
+            p.warnings.append(f"forced RAM placement: memlock limit is {hw.memlock_kib // 1024} MiB, so {lock_gib:.1f} GiB is faulted in but not pinned "
+                              "(raise it in /etc/security/limits.conf, then log in again, to pin it)")
+    if evict: p.env["LLAMA_AMPERE_PLACE_EVICT"] = "|".join(f"(?:{r})" for r in evict)
     if cfg.dflash2:
         d2 = profile.get("dflash2", {})
         if not d2.get("supported"): raise ValueError(f"profile {profile['identity']['id']} has no DFlash2 draft")

@@ -64,6 +64,8 @@ def main():
     a.add_argument("--dflash2", action="store_true", help="DFlash2 drafts instead of MTP")
     a.add_argument("--plain", action="store_true", help="unpatched llama.cpp at the pin, same flags (build/<backend>-plain)")
     a.add_argument("--no-unified", action="store_true", help="on an APU: the dGPU plan (-cmoe + expert cache)")
+    a.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"]); a.add_argument("--experts", default="auto", choices=["auto", "vram", "ram", "ssd"])
+    a.add_argument("--force-ngram", action="store_true"); a.add_argument("--force-experts", action="store_true")
     o = a.parse_args()
     o.model = resolve_split(o.model)
 
@@ -79,7 +81,8 @@ def main():
         from ampere.dflash2 import find_draft
         draft = find_draft(prof, o.model) or sys.exit("no DFlash2 draft: run ./ampere.sh dflash2")
         o.no_mtp = True
-    plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, unified=not o.no_unified, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch), o.model)
+    plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, unified=not o.no_unified, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch,
+        ngram_mode=o.ngram, experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
     if o.cache is not None:
         if "--moe-cache-mib" not in flags: sys.exit("--cache: this plan has no expert cache (unified mode?)")
@@ -87,7 +90,7 @@ def main():
     if o.plain:
         if "-cmoe" in flags or "--moe-cache-mib" in flags or "LLAMA_MOE_CACHE_GPU" in plan.env:
             print("note: this plan uses the expert cache; plain llama.cpp runs it without AMPERE's GPU mode", file=sys.stderr)
-        env = {k: v for k, v in env.items() if not k.startswith(("LLAMA_MOE_CACHE_", "LLAMA_MTP_DRAFT_VOCAB", "LLAMA_VK_HOSTW"))}
+        env = {k: v for k, v in env.items() if not k.startswith(("LLAMA_MOE_CACHE_", "LLAMA_MTP_DRAFT_VOCAB", "LLAMA_VK_HOSTW", "LLAMA_AMPERE_"))}
         plan.env = {}
     # frozen starting map, no dump
     env.pop("LLAMA_MOE_CACHE_DUMP", None)
@@ -106,7 +109,7 @@ def main():
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rec = {"engine": "plain" if o.plain else "ampere", "unified": bool(plan.unified), "gpu": hw.gpu_name, "plan_env": plan.env, "dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
-           "env": o.env, "extra": o.extra, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
+           "env": o.env, "extra": o.extra, "placement": plan.placement, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
     try:
         t0 = time.time()
         while True:

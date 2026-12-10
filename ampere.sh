@@ -18,7 +18,7 @@
 #   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
+# Options for run/plan (see README): --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
 #                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
 # Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
@@ -63,8 +63,9 @@ tree_diff() {  # the patch the current llama.cpp tree corresponds to (new files 
 fetch_llama() {
     say "fetching llama.cpp $PIN"
     git init -q "$LLAMA"
-    git -C "$LLAMA" remote add origin https://github.com/ggml-org/llama.cpp.git
-    git -C "$LLAMA" fetch -q --depth 1 origin "$PIN"
+    git -C "$LLAMA" remote get-url origin >/dev/null 2>&1 ||
+        git -C "$LLAMA" remote add origin https://github.com/ggml-org/llama.cpp.git
+    git -C "$LLAMA" fetch -q --depth 1 origin "$PIN" || die "could not fetch llama.cpp $PIN (network?); rerun to retry"
     git -C "$LLAMA" checkout -q FETCH_HEAD
 }
 
@@ -75,8 +76,8 @@ apply_patch() {
 }
 
 sync_llama() {
-    if [ ! -d "$LLAMA/.git" ]; then
-        fetch_llama; apply_patch; return
+    if [ ! -d "$LLAMA/.git" ] || ! git -C "$LLAMA" rev-parse -q --verify HEAD >/dev/null; then
+        fetch_llama; apply_patch; return   # also resumes a fetch that was interrupted after 'git init'
     fi
     local head; head=$(git -C "$LLAMA" rev-parse HEAD)
     if [ "$head" != "$PIN" ]; then
@@ -99,7 +100,7 @@ sync_llama() {
 }
 
 fetch_plain() {  # third_party/llama.cpp-plain at the pin, no patches; from the local clone if there is one (no network)
-    if [ ! -d "$PLAIN/.git" ]; then
+    if [ ! -d "$PLAIN/.git" ] || ! git -C "$PLAIN" rev-parse -q --verify HEAD >/dev/null; then
         say "creating unpatched llama.cpp $PIN in $PLAIN"
         git init -q "$PLAIN"
         if [ -d "$LLAMA/.git" ]; then git -C "$PLAIN" fetch -q --depth 1 "$(readlink -f "$LLAMA")" "$PIN"
@@ -161,7 +162,7 @@ case $cmd in
     build) build "${1:-$(backend_of)}" ;;
     dflash2) sync_llama; exec python3 -m ampere.dflash2 setup "$@" ;;
     sync)  sync_llama; say "llama.cpp and $PATCH are in sync" ;;
-    save)  [ -d "$LLAMA/.git" ] || die "no $LLAMA checkout"
+    save)  git -C "$LLAMA" rev-parse -q --verify HEAD >/dev/null 2>&1 || die "no complete $LLAMA checkout (run './ampere.sh sync')"
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;
     test)  python3 -m unittest discover -s tests -t . ;;
     bench) b=$(backend_of "$@"); build "$b"

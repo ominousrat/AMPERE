@@ -190,3 +190,69 @@ class TestDetectAPU(unittest.TestCase):
             os.environ["AMPERE_UNIFIED"] = "0"
             try: self.assertFalse(detect(sysfs=r).unified)
             finally: os.environ.pop("AMPERE_UNIFIED")
+
+
+class TestPlacement(unittest.TestCase):
+    """--ngram / --experts vram|ram|ssd and --force-* (planner side; the engine side is patch 0002, LLAMA_AMPERE_*)."""
+    P = load_profiles()["qwen4_35b_a3b"]
+    APU = Hardware("t", 0.5, 0.46, 124.9, 118.0, 32, True, 8192, "", [], gtt_total_gib=117.2, gtt_used_gib=0.7, gfx="gfx1151")
+    DGPU = Hardware("t", 16.0, 1.0, 31.9, 20.0, 8, False, 8192, "", [], gtt_total_gib=15.2)
+
+    def plan(self, hw, **kw):
+        return make_plan(self.P, hw, UserConfig(ctx=8192, **kw), "m")
+
+    def test_defaults_unchanged(self):
+        a = self.plan(self.APU); d = self.plan(self.DGPU)
+        self.assertEqual(a.placement, dict(ngram="ssd", experts="vram", ngram_force=False, experts_force=False))
+        self.assertNotIn("-cmoe", a.flags); self.assertIn("-cmoe", d.flags); self.assertEqual(d.placement["experts"], "ram")
+        for p in (a, d):
+            self.assertEqual(p.flags[p.flags.index("--lazy-mode") + 1], "on")
+            self.assertFalse(any(k.startswith("LLAMA_AMPERE_") for k in p.env))
+
+    def test_ngram_vram_apu(self):
+        base = self.plan(self.APU); p = self.plan(self.APU, ngram_mode="vram")
+        self.assertIn("-ot", p.flags); self.assertTrue(p.flags[p.flags.index("-ot") + 1].endswith("=Vulkan0"))
+        self.assertEqual(p.flags[p.flags.index("--lazy-mode") + 1], "off")
+        self.assertEqual(p.env["LLAMA_AMPERE_NGRAM_CHUNK_MIB"], "4000")
+        self.assertAlmostEqual(p.unified["need"] - base.unified["need"], 10.8, delta=0.05)
+
+    def test_ngram_vram_cuda_not_chunked(self):
+        p = self.plan(self.DGPU, ngram_mode="vram", backend="cuda", ngram_force=True)
+        self.assertIn("CUDA0", p.flags[p.flags.index("-ot") + 1]); self.assertNotIn("LLAMA_AMPERE_NGRAM_CHUNK_MIB", p.env)
+
+    def test_vram_that_does_not_fit_needs_force(self):
+        with self.assertRaises(ValueError): self.plan(self.DGPU, experts_mode="vram")
+        p = self.plan(self.DGPU, experts_mode="vram", experts_force=True)
+        self.assertNotIn("-cmoe", p.flags); self.assertNotIn("--moe-cache-mib", p.flags)
+        self.assertTrue(any("forced" in w for w in p.warnings))
+        self.assertIn("exps", p.env["LLAMA_AMPERE_PLACE_EVICT"])   # forced vram: the page-cache copy is dropped
+
+    def test_experts_ram_and_ssd_on_apu(self):
+        r = self.plan(self.APU, experts_mode="ram"); s = self.plan(self.APU, experts_mode="ssd", experts_force=True)
+        for p in (r, s): self.assertIn("-cmoe", p.flags); self.assertNotIn("--moe-cache-mib", p.flags)
+        self.assertGreater(r.unified["host"], s.unified["host"] + 10)     # ram counts the experts as resident host memory
+        self.assertLess(r.unified["need"], self.plan(self.APU).unified["need"] - 10)
+        self.assertNotIn("LLAMA_AMPERE_PLACE_LOCK", r.env)
+        self.assertIn("exps", s.env["LLAMA_AMPERE_PLACE_EVICT"])
+
+    def test_experts_ssd_dgpu_drops_gpu_mode(self):
+        p = self.plan(self.DGPU, experts_mode="ssd")
+        self.assertIn("--moe-cache-mib", p.flags); self.assertNotIn("LLAMA_MOE_CACHE_GPU", p.env)
+        self.assertEqual(self.plan(self.DGPU).env.get("LLAMA_MOE_CACHE_GPU"), "1")
+
+    def test_force_ram_locks_and_force_ssd_evicts(self):
+        r = self.plan(self.APU, ngram_mode="ram", ngram_force=True)
+        self.assertIn("per_layer_token_embd", r.env["LLAMA_AMPERE_PLACE_LOCK"])
+        self.assertTrue(any("memlock" in w for w in r.warnings))           # 8 MiB limit: faulted in, not pinned
+        s = self.plan(self.APU, ngram_force=True)
+        self.assertIn("per_layer_token_embd", s.env["LLAMA_AMPERE_PLACE_EVICT"]); self.assertNotIn("LLAMA_AMPERE_PLACE_LOCK", s.env)
+        both = self.plan(self.APU, ngram_mode="ram", ngram_force=True, experts_mode="ram", experts_force=True)
+        import re
+        rx = re.compile(both.env["LLAMA_AMPERE_PLACE_LOCK"])
+        for name, hit in (("per_layer_token_embd.weight", True), ("per_layer_token_embd.weight_c2", True), ("blk.7.ffn_gate_exps.weight", True),
+                          ("blk.7.ffn_down_exps.weight", True), ("blk.7.ffn_gate_shexp.weight", False), ("token_embd.weight", False)):
+            self.assertEqual(bool(rx.search(name)), hit, name)
+
+    def test_cpu_backend_rejects_vram(self):
+        with self.assertRaises(ValueError): self.plan(self.APU, backend="cpu", ngram_mode="vram")
+        with self.assertRaises(ValueError): self.plan(self.APU, ngram_mode="disk")

@@ -53,3 +53,20 @@ Q8_0 matrix x vector kernel (2026-12-08, `ggml/src/ggml-cuda/mmvq-q8-fast.cu`, C
 - Used for plain or SwiGLU-gated Q8_0 matvecs with up to 512 columns and 1..4 vectors; everything else keeps ggml's kernel. `GGML_CUDA_Q8_FAST=0` turns it off. Check with `tools/bench_q8_kernel.cpp` (build line in its header).
 
 `llama-quantize` (2026-12-09, `src/llama-quant.cpp`): the "requires an importance matrix" error is raised only for tensors whose type changes. Before, any file with IQ2/IQ1 tensors needed an imatrix even if they were copied unchanged.
+
+gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
+
+- **Mat-vec table for RDNA3-class AMD iGPUs** (`dmmv_wg_mode` 3, `ggml-vulkan.cpp`): large workgroups for bf16 (512x2048: 21.9 → 13.0 us) and
+  for q5_K/q6_K with k >= 4096 and m <= 4096; 2 rows per workgroup for the iq3_s/iq4_xs `MUL_MAT_ID` mat-vecs (about -10%). Measured per shape with
+  `GGML_VK_PERF_LOGGER` on the Qwen4 decode graph. `LLAMA_VK_NO_IGPU_TUNING=1` disables it. Sweep knobs: `LLAMA_VK_DMMV_WG` (0 upstream, 1 always
+  large, 2 large for m <= `LLAMA_VK_DMMV_LARGE_M` and k >= 1024, 3 the table), `LLAMA_VK_DMMV_SG` (32/64), `LLAMA_VK_DMMV_RM_{STDQ,KQ,IQ,IQ_ID}`.
+- **Fusions** (`LLAMA_VK_NO_AMPERE_FUSION=1` disables): `MUL_MAT → SCALE` for the mat-vec path (new epilogue flag `MAT_VEC_FUSION_FLAGS_OUT_SCALE`,
+  `out_scale` push constant) and `SIGMOID → SCALE → DSV4_HC_POST` (the existing gated HC_POST shader with input scale 1). The upstream
+  `SCALE → SIGMOID → SCALE → HC_POST` pattern never matched this model, whose down+inject matmul is fused, so its scale has two users. Both are
+  kept together by the graph optimizer. Output is byte-identical with and without them.
+- **n-gram table in row chunks** (`LLAMA_AMPERE_NGRAM_CHUNK_MIB=N`, qwen4exp): `llama_model_loader::split_rows` registers `<name>_c<k>` meta tensors
+  over the same file bytes; the graph sums `mask_k * get_rows(chunk_k, idx_k)`, which equals the plain gather. With `-ot` this places the table on a
+  Vulkan device despite the 4 GiB binding limit.
+- **Placement enforcement** (`llama_model_base::ampere_apply_placement`, Linux): `LLAMA_AMPERE_PLACE_LOCK=<regex>` faults in and mlocks the mmapped
+  pages of matching tensors; `LLAMA_AMPERE_PLACE_EVICT=<regex>` drops them from the page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`, random
+  access). Only pages still mapped by a host tensor are touched.
