@@ -225,3 +225,13 @@ Findings:
 - By task, DFlash2 is +20–30% on code and math and −15–25% on prose against MTP. With thinking on (the default in `ampere run`) it is +4–6% overall.
 - Draft VRAM: weights 401 MiB (Q8_0) + KV 11 + compute 123 (at draft ubatch 128) + feature buffer 80 + target capture 33 = 0.64 GiB.
 - Greedy outputs differ between some configs, for example after about 100 tokens in the n7 p-min 0.5 run. This is batch-shape numerics (a different verify width changes the matmul reduction order), which MTP configs show as well. It is not a draft correctness bug, but it means the md5 identity check is only meaningful at a fixed verify width.
+
+## Strix Halo, DFlash2 n3 + ngram-mod, owner-run (2026-12-11) `[owner-run, server log, single session]`
+Ryzen AI Max+ 395, GSQ-RCO IQ3_XXS, Vulkan, unified, n-gram in VRAM, `-ub 4096`, ctx 262144, no MTP, thinking off.
+
+| Request | Prompt processed | Prompt t/s | Decoded | Decode t/s | Acceptance | Mean draft length |
+|---|---|---|---|---|---|---|
+| 1 | 10,258 | 1,093 | 3,169 | 167.4 | 0.80 (2943/3668) | 15.3 |
+| 2 | 3,025 (13,426 reused from the cache) | 1,002 | 3,342 | 195.7 | 0.86 (3174/3701) | 21.2 |
+
+3-second windows: 108-275 t/s. The long drafts mean the output copies its context (n-gram matches), so this measures that workload only.

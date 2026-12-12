@@ -64,6 +64,19 @@ with no `-cmoe`, no expert cache, no GPU-mode pinning and no PCIe split. Only `t
 - **Measured on a Ryzen AI Max+ 395 (2026-12-10)**, GSQ-RCO IQ3_XXS model, Vulkan (RADV), default plan, temp 0, 3 rounds alternating:
   **82.8 t/s** with MTP d2 (78.6 before the gfx1151 kernels below, +5.3%), 61.3 t/s without MTP (58.1, +5.5%). Prefill about 1000 t/s
   at 7.2k tokens (unchanged). `tools/bench/unified_vs_plain.sh` compares against unpatched llama.cpp at the same pin (not run yet).
+- **Owner's run, with DFlash2 and n-gram drafts (2026-12-11):** **167–196 t/s decode**, with 3-second peaks of 254–275 t/s. Same machine and model:
+  `./ampere.sh run --ubatch 4096 --no-mtp --dflash2 --dflash2-n-max 3 --ngram vram --effort off --spec-ngram ngram-mod --ctx 262144`
+
+  | Request | Prompt | Decode | Draft acceptance |
+  |---|---|---|---|
+  | 1st | 10,258 tokens at 1,093 t/s | 3,169 tokens at **167.4 t/s** | 0.80 (mean draft length 15.3) |
+  | 2nd | 13,426 tokens reused from the cache, 3,025 new at 1,002 t/s | 3,342 tokens at **195.7 t/s** | 0.86 (mean draft length 21.2) |
+
+  Reading these numbers:
+  - **The output copies its context.** Drafts this long come from `ngram-mod` matching text that is already in the context, as in code edits
+    and agent loops. On ordinary chat, expect the 82.8 t/s above.
+  - **Single session.** It was not run through `./ampere.sh bench`, and it does not change the defaults.
+  - **Long context:** the 262k context fits in unified memory (30.9 GiB on the iGPU).
 - **gfx1151 kernels** (patch 0002, Vulkan; on by default on RDNA3-class AMD iGPUs): a per-shape mat-vec table (large workgroups for bf16 and for
   q5_K/q6_K with k ≥ 4096, 2 rows per workgroup for the iq3_s/iq4_xs expert mat-vecs) and two fusions that remove 160 of about 2250 dispatches per
   token: the hyper-connection `MUL_MAT → SCALE` (scale in the mat-vec epilogue) and `SIGMOID → SCALE → DSV4_HC_POST` (one kernel). The fusions give

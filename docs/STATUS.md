@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-10 (on the Strix Halo machine: unified mode verified, gfx1151 Vulkan kernels, n-gram/expert placement options)
+**Last updated:** 2026-12-11 (Strix Halo: fused hyper-connection kernel, prompt-cache reuse check, owner-run DFlash2 + ngram-mod at 167-196 t/s)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -12,6 +12,7 @@
 | RX 9060 XT, UD-IQ4_XS | same | 68.6 t/s | agent-measured 12-05 |
 | RX 9060 XT, IQ4_XS + q4_K dense/lm_head (opt-in, lossy) | same | 79-82 bench; 90-95 owner-reported | 12-05 |
 | Ryzen AI Max+ 395 (Strix Halo), GSQ-RCO IQ3_XXS | Vulkan, unified, MTP d2 | 82.8 t/s at temp 0 (78.6 before the gfx1151 kernels); 61.3 without MTP | agent-measured 12-10 |
+| Strix Halo, same file, DFlash2 n3 + ngram-mod, `-ub 4096`, ctx 262144 | Vulkan, unified, n-gram in VRAM, no MTP, thinking off | 167-196 t/s decode, peaks of 254-275; prefill about 1000-1100 t/s at 10k tokens; output copies its context (draft acceptance 0.80-0.86) | owner-run 12-11, single session |
 | RTX 3050 laptop, GSQ-RCO IQ3_XXS | CUDA, MTP d2 | 21.0 t/s at temp 0.7 (12-07); 28-30 warmed at temp 0 (12-08, different settings) | agent-measured, noisy |
 
 **Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
@@ -298,3 +299,35 @@ replacing the 5-kernel hyper-connection chain that runs 80 times per token. `[ve
   The GPU-time saving does not fully reach wall clock with MTP; likely cause: the fused chain must stay contiguous, so the graph optimizer can no
   longer overlap independent nodes (recurrent-state copies) with it. Not proven.
 - Kept on by default (correct, not slower within noise). Not yet measured on the 9060 XT (same Vulkan path; the gfx1151 subgroup defaults apply).
+
+### Output reuse on the next turn (prompt cache), 2026-12-11
+Owner: "make sure the output is cached and can be reused from the model". Checked on the Strix Halo against the owner's running server
+(DFlash2 + ngram-mod, `--reasoning off`, server defaults `--ctx-checkpoints 32`, `--cache-ram 8192`). `[verified 2026-12-11]`
+- **It already works; no engine change was needed.** Each turn reuses the previous prompt plus the whole reply. The reply's last token is
+  sampled but never decoded, so it is processed with the new message. Only the new message is processed:
+  - plain chat: cache_n 680 = 503 + 177 of 178 generated, prompt_n 17. The same holds after a reply cut off by `max_tokens`.
+  - tool calls: cache_n 698 = 660 + 38 of 39, prompt_n 15. The template re-renders the tool-call arguments token-identically.
+  - thinking mode (template round trip, token IDs): the history rendered with `reasoning_content` matches the generated tokens exactly
+    (247/247 and 503/503).
+  - The idle slot is kept in the RAM prompt cache: a new conversation with the same system prompt reused 499 of 503 tokens.
+- **Why it matters here:** the model has recurrent layers. Any token mismatch inside the reply rolls back to the checkpoint at the end of
+  the previous prompt and reprocesses the whole reply. Checkpoints are only taken during prompt processing, not during generation.
+- **Client caveat:** with thinking on, the client must send `reasoning_content` back with the assistant message. The template keeps
+  reasoning by default (`preserve_thinking`). A client that drops it makes the history differ right after `<think>`, so every reply is
+  reprocessed. Clients that edit or trim earlier replies have the same effect.
+- Regression check: `python3 tools/check_cache_reuse.py [--port 8080]` against a running server (it replaces the slot's cache).
+- Not checked: `--reasoning auto` set on the server (thinking was tested through `chat_template_kwargs`), and DFlash2 off or MTP. Only one
+  server fits in GTT, so a second one with other flags could not be started.
+
+### Owner-run: DFlash2 + ngram-mod on Strix Halo, 167-196 t/s (2026-12-11)
+`[owner-run, from the server log; single session, workload not recorded]`
+`./ampere.sh run --ubatch 4096 --no-mtp --dflash2 --dflash2-n-max 3 --ngram vram --effort off --spec-ngram ngram-mod --ctx 262144`
+on the GSQ-RCO IQ3_XXS file. Unified plan: 30.9 GiB on the iGPU, 80.4 GiB RAM left.
+- Request 1: 10,258-token prompt at 1,093 t/s; 3,169 tokens decoded at **167.4 t/s**. Draft acceptance 0.80, mean draft length 15.3.
+- Request 2: 13,426 tokens reused from the cache (`f_keep = 1.000`, which confirms the reuse check above in real use). The 3,025 new
+  tokens ran at 1,002 t/s, then 3,342 tokens decoded at **195.7 t/s**. Draft acceptance 0.86, mean draft length 21.2.
+- 3-second windows ranged from 108 to 275 t/s.
+- **Reading:** draft lengths of 15-21 tokens mean `ngram-mod` was matching long runs already in the context (code edits or agent loops).
+  This is a best case for that workload; it is not comparable to the 82.8 t/s chat benchmark (MTP d2, 12 prompts x 256 tokens, temp 0).
+- **Not done:** an A/B of these flags against the default plan on the same workload through `./ampere.sh bench`. Without it, the share of
+  the gain from DFlash2 n3, from ngram-mod and from `-ub 4096` is unknown, and the defaults are unchanged.
