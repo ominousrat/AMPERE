@@ -102,11 +102,16 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 - `--backend vulkan|cuda|hip|cpu` picks the build (default: CUDA on NVIDIA, else Vulkan).
 - `--ctx N` sets the context length.
 - `--users N` (default 1) serves N conversations at once: N llama-server slots, each with its own `--ctx` of context and its own state, so a
-  user's next turn still reuses their cached conversation. Each extra user costs about 0.65 GiB at ctx 32k (KV + recurrent state); on a dGPU
+  user's next turn still reuses their cached conversation. Each extra user costs about 0.72 GiB at ctx 32k (KV + recurrent state); on a dGPU
   it comes out of the expert cache, so one user gets a little slower. Strix Halo, MTP d2, temp 0: 1 user 87 t/s; 4 users 104 t/s in total
   (about 26 t/s each). More users than slots wait in a queue. On CUDA, MTP with several users hits open upstream bugs: use `--no-mtp` there if
   output breaks. `./ampere.sh bench --users N` measures it (`agg_ts` = all users together). The server log shows the total for all
   users: a `total (all slots): … tg_3s = … t/s` line every 3 s while busy, and a `busy period done … t/s` summary when all users are idle.
+  With 3–4 users generating at once the server lowers the MTP depth to 1 for those steps (+19–41% total on Strix Halo; `LLAMA_AMPERE_SPEC_TOKENS=0` turns it off).
+  Vulkan kernels for 9–64-token steps (8 users +25%, 16 users +19% on Strix Halo): `LLAMA_VK_MMV_ID_MAX_TOKENS` (64), `LLAMA_VK_MMV_SPLIT_COLS` (16),
+  `LLAMA_VK_HC_MAX_NT` (16); set them to 8 for upstream behaviour.
+  While other users generate, long prompts are processed in 512-token chunks that get half the GPU time, so they no longer stall everyone
+  else (short replies 2–4× faster, long prompts wait 20–50% longer): `LLAMA_AMPERE_PREFILL_CHUNK` (512, 0 = off), `LLAMA_AMPERE_PREFILL_SHARE` (0.5).
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
 - `--dflash2` uses DFlash2 block drafts instead of MTP (see below). `--dflash2-n-max N` (1–7, default 4) sets the draft length.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.

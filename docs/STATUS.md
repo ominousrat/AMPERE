@@ -377,3 +377,129 @@ Owner: "add the ability to have multiple users at once". `[verified 2026-12-12, 
 - **Not done:** the 9060 XT (the expert bank shrinks by about 0.65 GiB per extra user at 32k, so single-user speed drops) and the laptop
   (CUDA bug warning above); DFlash2 with N > 1; RAM used by per-slot context checkpoints (`--ctx-checkpoints 32` per slot, host RAM; not
   measured, matters on the 32 GB machine); bench with more prompts than 6 for a cleaner 4-wide number.
+
+#### Users x task type matrix (2026-12-12)
+Owner: "run tests with different amounts of users and different task types". `[verified 2026-12-12, Strix Halo]` GSQ-RCO IQ3_XXS, unified,
+MTP d2 + ngram-simple, ctx 32k per user, temp 0.7, 256 tokens per reply, 1 rep (single runs, no spread). New in the bench: `--prompts
+prose|code|math|edit|long` (`ampere/bench/tasks.py`, 8 prompts each; `edit` now has 8 prompts over 4 files, so it is not comparable with
+earlier `edit` numbers) and closed-loop users (each sends its next request when its last one returns, max(8, 2N) requests).
+Total generated t/s (all users together; the server's own `busy period done` line agreed within 0.1 t/s in every run):
+
+| task | 1 | 2 | 4 | 8 | 16 users |
+|---|---|---|---|---|---|
+| prose | 81.5 | 104.8 | 91.9 | 121.5 | 146.5 |
+| code | 86.8 | 114.6 | 100.9 | 128.8 | 152.3 |
+| math | 91.7 | 116.9 | 99.3 | 141.5 | 168.6 |
+| edit (about 1k-token prompts) | 95.3 | 106.4 | 107.7 | 105.8 | 104.8 |
+| long (about 6k-token prompts) | 24.1 | 24.7 | 26.8 | 25.9 | 27.2 |
+
+Per user (mean request t/s), short tasks: about 85-95 alone, 55-60 at 2, 25-27 at 4, 17-19 at 8, 10-11 at 16. Mean latency per 256-token
+reply: about 2.8 s alone, 24 s at 16 users. MTP acceptance does not change with users (prose 0.52-0.55, code 0.62-0.64, math 0.61-0.70).
+- **Short tasks scale to 1.8x at 16 users**, but **4 users is slower than 2** in all three. Likely cause `[unverified]`: Vulkan uses the
+  mat-vec kernels up to 8 columns (`mul_mat_vec_max_cols`); 2 users x 3 tokens (MTP d2) = 6 fit, 4 x 3 = 12 fall to the mat-mat path,
+  which costs more per token until the batch is large. Worth a profile before tuning (e.g. a mat-vec path for 9-16 columns on gfx1151).
+- **edit and long are prompt-bound:** prompt processing stays at about 390 (edit) and 750 (long) t/s in total for any number of users, so
+  generation totals stay flat and latency grows with users (long: 9 s alone, 141 s mean / 266 s max at 16). Several users sending long
+  prompts at once queue behind each other's prefill.
+- edit at 1 user decodes at 181 t/s per request (n-gram drafts, acceptance 0.80); with more users a slow request can drop to 4 t/s while
+  others prefill.
+- Memory (GTT peak): 16.2 / 16.9 / 18.1 / 21.1 / 27.0 GiB for 1 / 2 / 4 / 8 / 16 users; RAM never went below 86 GiB available. The planner
+  was 1.6 GiB low at 16 users; `slot_extra_mib` is recalibrated from this range (160 -> 235).
+- One `long` request at 2 users reported 0.0 t/s (probably an immediate end of text; not investigated).
+
+#### Dynamic MTP depth for 3-4 users (2026-12-12)
+Owner: "anything more u can optimize?". `[verified 2026-12-12, Strix Halo]` The 4-user dip above was the Vulkan mat-vec column limit:
+with `--mtp-depth 1` 4 users ran math at 131 t/s vs 99 at depth 2 (2 users: 119 vs 117, tie; 8 users: 129 vs 141, depth 2 better).
+- **Change (patch 0002):** each server step counts the generating slots; when slots x (1 + depth) would exceed `LLAMA_AMPERE_SPEC_TOKENS`
+  (default 8, 0 = off) and depth 1 fits, the MTP depth for that step is capped (3-4 slots -> depth 1). n-gram drafts are not capped.
+  `common_speculative_draft_params.n_max_mtp`; the MTP drafter stops at the cap instead of drafting the full depth. Logged as
+  `AMPERE: N slots generating, MTP depth capped to 1` / `back to 2`.
+- **A/B in the same binary** (`--env LLAMA_AMPERE_SPEC_TOKENS=0` = off), total t/s, temp 0.7, 1 run each unless noted:
+
+| case | off | on |
+|---|---|---|
+| math, 3 users | 94.9 | **113.3** |
+| math, 4 users | 102.1 | **135.3** |
+| prose, 4 users | 91.9 (matrix) | **129.5** |
+| code, 4 users | 100.9 (matrix) | **128.1** |
+| math, 8 users (2 runs) | 137.2 / 141.6 | 133.9 / 138.2 |
+| code, 8 users | 126.8 | 126.9 |
+| math, 1 / 2 users | 91.7 / 116.9 (matrix) | 91.8 / 117.7 |
+
+  3-4 users +19-41%; 1-2 users unchanged (the cap never triggers); 8 users about -2.5% on math in both paired runs, tie on code (the cap only
+  acts in the tail, when 3-4 requests are left; not understood, possibly noise).
+- **Next ideas, not done:** a mat-vec path for 9-16 columns on gfx1151 (would help 3-5 users at full depth and 8 users at depth 1);
+  limiting prefill chunk size while other slots decode (long prompts stall the other users, see the matrix); the 9060 XT and CUDA untested.
+
+#### DFlash2 n3 / n7, `-ub 4096`, ngram-mod, by users and task (2026-12-12)
+Owner: "try with batch size 4096, dflash2 at 3 and with 7", then also with ngram-mod. `[verified 2026-12-12, Strix Halo]` Same setup as the
+matrix above (IQ3_XXS, ctx 32k per user, temp 0.7, 256 tokens, 1 run per cell, no errors in 125 runs), all with `--ubatch 4096`.
+Arms: MTP d2 (with the 3-4 user cap); DFlash2 n3 / n7 with ngram-simple; the same with `--spec-ngram ngram-mod`. Raw data: bench/ab.jsonl
+(labels `ub4096-matrix`, `ub4096-ngrammod-matrix`). Total t/s at 1 / 2 / 4 / 8 / 16 users:
+
+| task | MTP d2 | DFlash2 n3 | DFlash2 n7 | n3 + ngram-mod | n7 + ngram-mod |
+|---|---|---|---|---|---|
+| prose | 82 / 106 / 134 / 122 / 153 | 75 / 89 / 88 / 117 / 143 | 53 / 55 / 76 / 92 / 97 | 79 / 89 / 89 / 123 / 144 | 55 / 55 / 77 / 92 / 92 |
+| code | 87 / 111 / 133 / 128 / 157 | 92 / 116 / 106 / 133 / 150 | 70 / 67 / 106 / 112 / 114 | 93 / 116 / 101 / 120 / 152 | 70 / 67 / 101 / 123 / 122 |
+| math | 93 / 117 / 134 / 136 / 168 | 91 / 107 / 110 / 137 / 176 | 77 / 80 / 104 / 138 / 149 | 97 / 113 / 111 / 145 / 164 | 81 / 82 / 107 / 132 / 143 |
+| edit | 95 / 109 / 104 / 111 / 112 | 103 / 115 / 112 / 115 / 117 | 90 / 88 / 102 / 110 / 104 | 99 / 114 / 102 / 112 / 119 | 92 / 88 / 100 / 108 / 91 |
+| long | 27 / 30 / 30 / 29 / 29 | 27 / 29 / 28 / 29 / 30 | 24 / 24 / 26 / 27 / 27 | 26 / 28 / 30 / 29 / 31 | 24 / 24 / 27 / 28 / 27 |
+
+- **`-ub 4096` vs 1024 (MTP):** short tasks unchanged (the 4-user column differs because of the MTP cap, not the ubatch). Long prompts:
+  prompt processing 800-815 vs 730-765 t/s at 2+ users, total +10-20%, latency -5 to -10%. Costs about 3 GiB more compute buffer (planner).
+- **DFlash2 n3 vs MTP:** better on edit (+3 to +8%) and code at 1-2 users (+5%); worse on prose (-8 to -34%); about even on math and long.
+  DFlash2 gets no 3-4 user cap (it is MTP-only), so at 4 users MTP wins by 20-50% on prose, code and math.
+- **DFlash2 n7 is worse than n3 everywhere** (acceptance 0.21-0.45 vs 0.40-0.67), 15-40% slower at 1-2 users.
+- **ngram-mod vs ngram-simple:** no consistent difference on these tasks (within single-run noise, either direction). The owner's 167-196 t/s
+  run had outputs that copied long runs of a 10k+ context; none of these prompt sets reproduce that.
+- **Reading:** keep MTP d2 as the default, and for multi-user use; `-ub 4096` is worth it where long prompts matter and memory allows.
+  DFlash2 n3 fits code-edit and agent workloads at 1-2 users. Next ideas: a DFlash2 equivalent of the 3-4 user cap; an agent-style prompt set
+  (long context, copied output) to measure the owner's workload.
+
+#### Kernels for 9-64 token steps, and long prompts no longer stall other users (2026-12-12)
+Owner: "try to create a better kernel for 3-8 users and try to make other users long prompts not stall others". `[verified 2026-12-12, Strix Halo]`
+All in patch 0002, all with env switches for A/B; math prompts, temp 0.7, 256 tokens, 1 run per cell.
+
+**Profile first** (`GGML_VK_PERF_LOGGER`, 4 users with the MTP cap off = 12-token steps vs 2 users = 6): GPU time per step 78.8 vs 33.7 ms.
+Routed experts (MUL_MAT_ID) 4-5x (mat-mat tiles mostly empty: nearly every expert gets one token), dense mat-mats about 3x, and the fused
+hyper-connection kernel (`ampere_hc_*`) only covered up to 8 tokens.
+
+**Changes** (`ggml-vulkan.cpp`):
+1. `LLAMA_VK_MMV_ID_MAX_TOKENS` (default 64, upstream 8): MUL_MAT_ID uses the mat-vec-id kernel up to 64 tokens. The largest gain.
+2. `LLAMA_VK_MMV_SPLIT_COLS` (default 16): dense MUL_MAT with 9-16 tokens runs as mat-vec dispatches of at most 8 columns
+   (`ggml_vk_mmv_cols_ok`, only where chunk offsets stay aligned and the matrix is <= 64 MiB: the lm_head is bandwidth-bound and splitting
+   reads it twice). Tried and dropped: mat-vec pipelines for 9-16 columns (80 t/s vs 133; 116 with one row per workgroup).
+3. `LLAMA_VK_HC_MAX_NT` (default 16, was 8): the fused hyper-connection kernels have pipelines for 1-16 tokens.
+- Correctness: `test-backend-ops -o MUL_MAT` 40/40 against CPU (new cases: 9/12/16/17/24 tokens, k 2048, the model's weight types);
+  decode-path KLD at `-ub 12` vs the upstream paths: 0.0263, top-1 93.1%. Upstream's own 6-token path vs its 12-token path: 0.0270, 92.5%.
+  Perplexity 8.52 vs 8.42 (+/-0.49).
+
+| users | old kernels | new kernels | new, MTP cap off |
+|---|---|---|---|
+| 1 | 92.2 | 92.3 | 91.9 |
+| 2 | 116.4 | 115.1 | 116.8 |
+| 3 | 126.1 | 122.7 | 122.0 |
+| 4 | 132.9 | 132.7 | 125.7 |
+| 8 | 132.8 | **165.9** | 167.1 |
+| 16 | 161.4 | **192.8** | 188.7 |
+
+- 8 users +25%, 16 users +19%. 1-4 users unchanged: the MTP cap already keeps those steps at <= 8 tokens. The cap stays on (4 users
+  133 vs 126 without it). Split up to 24 columns at 8 users: 161-164 (no gain). Long prompts at 1 user: 723 vs 742 t/s prompt (noise level).
+
+**Long prompts stalling other users** (`server-context.cpp`): while any slot generates, prompts are processed in chunks of
+`LLAMA_AMPERE_PREFILL_CHUNK` (default 512) tokens, and after each chunk decode-only steps run for (1-share)/share of its time
+(`LLAMA_AMPERE_PREFILL_SHARE`, default 0.5). `0` for either = upstream. New bench task `--prompts mixed` (prose and about 6k-token prompts
+alternating; reports `short` and `long` separately). Before the kernel changes:
+
+| users | short replies t/s (off -> on) | short wait s | long wait mean / max s | total gen t/s |
+|---|---|---|---|---|
+| 2 | 29 -> 54 | 10.4 -> 8.3 | 12.4 / 17.8 -> 14.9 / 18.5 | 41.5 -> 40.6 |
+| 4 | 13 -> 37 | 21.0 -> 11.2 | 20.2 / 27.8 -> 31.2 / 76.5 | 46.7 -> 40.8 |
+| 8 | 6.4 -> 22.8 | 41.4 -> 20.7 | 45.9 / 67.7 -> 55.4 / 99.7 | 41.5 -> 39.1 |
+
+4 users, other settings: chunk 1024 / share 0.5: short 30 t/s, long 24 / 36 s; 512 / 0.67: 24 t/s, 27 / 59 s; 1024 / 0.67: 20 t/s, 27 / 49 s.
+With everything on (kernels too), 4 users mixed: short 39 t/s, wait 16 s; long 27 / 66 s; total 42.4.
+- Trade-off: generating users get 2-4x faster replies; long prompts wait about 20-50% longer and total throughput drops 5-13% (smaller
+  prompt chunks). Default chosen for the stated goal; raise the chunk or share to favour long prompts.
+- Not done: the 9060 XT and CUDA (the kernel changes are Vulkan-only; the split and mat-vec-id thresholds were tuned on gfx1151 only);
+  a DFlash2 version of the MTP cap; repeat runs (all single).

@@ -9,8 +9,8 @@
 - Every prompt runs --reps times with fixed seeds, so two configs that produce the same tokens are compared pairwise.
 - Records the VRAM and GTT peaks (sysfs, sampled every 0.2 s) for the reserve/GTT checks.
 - --pp adds a long-prompt prefill measurement (about 6k tokens of repo source).
-- --users N plans N server slots and sends the prompts N at a time; tg_ts/tg_last stay per request, agg_ts is the total
-  generated tokens over wall time (what N users get together).
+- --users N plans N server slots and keeps N requests in flight (max(prompts, 2N) per rep, prompts cycled); tg_ts/tg_last stay per
+  request, agg_ts is the total generated tokens over wall time (what N users get together), latency_s the mean time per request.
 - --plain runs the same command line on unpatched llama.cpp at the same pin (build/<backend>-plain, `./ampere.sh build
   vulkan-plain`), without AMPERE's engine env vars (they do nothing there): the "plain llama.cpp" arm of a comparison.
   Only meaningful where the plan uses no patch-only feature, i.e. unified mode on an APU (no -cmoe expert cache).
@@ -22,7 +22,8 @@ from ampere.profiles.registry import read_gguf_kv, resolve
 from ampere.planner.plan import make_plan, UserConfig, state_file, default_vram_reserve, default_backend, DEVICES
 from ampere.hw.detect import physical_cores, _nvidia
 from ampere.splits import resolve_split
-from ampere.bench.mtp import PROMPTS as CHAT, _edit_prompts
+from ampere.bench.mtp import PROMPTS as CHAT
+from ampere.bench import tasks
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]; PORT = 18084
 DEFAULT_MODEL = "/home/rat/models/Qwen4-35B-A3B-UD-Q4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
@@ -57,13 +58,14 @@ def pp_prompt():
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--model", default=os.environ.get("AMPERE_BENCH_MODEL", DEFAULT_MODEL)); a.add_argument("--label", default="")
-    a.add_argument("--reps", type=int, default=2); a.add_argument("--prompts", default="chat", choices=["chat", "edit"]); a.add_argument("--n", type=int, default=256)
+    a.add_argument("--reps", type=int, default=2); a.add_argument("--prompts", default="chat", choices=tasks.KINDS, help="task type, see ampere/bench/tasks.py"); a.add_argument("--n", type=int, default=256)
     a.add_argument("--ctx", type=int, default=32768); a.add_argument("--cache", type=int); a.add_argument("--env", nargs="*", default=[])
     a.add_argument("--extra", default=""); a.add_argument("--pp", action="store_true"); a.add_argument("--no-mtp", action="store_true")
     a.add_argument("--spec-ngram", default=None, help="default: the profile's"); a.add_argument("--mtp-depth", type=int, default=2); a.add_argument("--temp", type=float, default=0.7); a.add_argument("--ubatch", type=int, default=0)
     a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
     a.add_argument("--backend", default=None, choices=["vulkan", "cuda"])
     a.add_argument("--dflash2", action="store_true", help="DFlash2 drafts instead of MTP")
+    a.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (profile default 4)")
     a.add_argument("--plain", action="store_true", help="unpatched llama.cpp at the pin, same flags (build/<backend>-plain)")
     a.add_argument("--no-unified", action="store_true", help="on an APU: the dGPU plan (-cmoe + expert cache)")
     a.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"]); a.add_argument("--experts", default="auto", choices=["auto", "vram", "ram", "ssd"])
@@ -85,7 +87,7 @@ def main():
         draft = find_draft(prof, o.model) or sys.exit("no DFlash2 draft: run ./ampere.sh dflash2")
         o.no_mtp = True
     plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, unified=not o.no_unified, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch,
-        ngram_mode=o.ngram, experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts, users=o.users), o.model)
+        ngram_mode=o.ngram, experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts, users=o.users, dflash2_n_max=o.dflash2_n_max), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
     if o.cache is not None:
         if "--moe-cache-mib" not in flags: sys.exit("--cache: this plan has no expert cache (unified mode?)")
@@ -111,7 +113,7 @@ def main():
     (ROOT/"bench").mkdir(exist_ok=True)
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    rec = {"engine": "plain" if o.plain else "ampere", "unified": bool(plan.unified), "gpu": hw.gpu_name, "plan_env": plan.env, "dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
+    rec = {"engine": "plain" if o.plain else "ampere", "unified": bool(plan.unified), "gpu": hw.gpu_name, "plan_env": plan.env, "dflash2": o.dflash2, "dflash2_n_max": o.dflash2_n_max or None, "ubatch": o.ubatch or None, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
            "env": o.env, "extra": o.extra, "placement": plan.placement, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "users": o.users, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
     try:
         t0 = time.time()
@@ -123,23 +125,32 @@ def main():
                 time.sleep(2)
         if "error" not in rec:
             rec["load_s"] = round(time.time() - t0, 1)
-            prompts = CHAT if o.prompts == "chat" else _edit_prompts()
+            prompts = tasks.prompts(o.prompts, CHAT)
             req("/completion", {"prompt": "warmup", "n_predict": 32, "cache_prompt": False})
             per, dn, da, h = [], 0, 0, hashlib.md5()
             from concurrent.futures import ThreadPoolExecutor
-            gen, wall = 0, 0.0
+            gen, wall, pn, lat, all_res = 0, 0.0, 0, [], []
+            n_jobs = max(len(prompts), 2 * o.users)   # enough requests that all o.users slots stay busy (prompts cycled)
+            def one(job):
+                r, i = job; t1 = time.time()
+                res = req("/completion", {"prompt": prompts[i % len(prompts)], "n_predict": o.n, "temperature": o.temp, "cache_prompt": False, "seed": 1000*r + i})
+                res["_lat"] = time.time() - t1; res["_i"] = i % len(prompts); lat.append(res["_lat"]); return res
             if not o.no_decode:
-              with ThreadPoolExecutor(o.users) as pool:
+              with ThreadPoolExecutor(o.users) as pool:   # o.users simulated users: each sends its next request when the last one is done
                 for r in range(o.reps):
-                  for g in range(0, len(prompts), o.users):   # o.users requests in flight at once
-                    batch = list(enumerate(prompts))[g:g + o.users]; t1 = time.time()
-                    results = list(pool.map(lambda ip: req("/completion", {"prompt": ip[1], "n_predict": o.n, "temperature": o.temp, "cache_prompt": False, "seed": 1000*r + ip[0]}), batch))
-                    wall += time.time() - t1
+                    t1 = time.time(); results = list(pool.map(one, [(r, i) for i in range(n_jobs)])); wall += time.time() - t1
+                    all_res += results
                     for res in results:
-                        t = res["timings"]; h.update(res["content"].encode()); gen += t["predicted_n"]
+                        t = res["timings"]; h.update(res["content"].encode()); gen += t["predicted_n"]; pn += t["prompt_n"]
                         per.append(round(t["predicted_per_second"], 2)); dn += t.get("draft_n", 0); da += t.get("draft_n_accepted", 0)
-                rec["agg_ts"] = round(gen / wall, 2) if wall else None
-                last = per[-len(prompts):]   # the last repetition: the cache has adapted to the bank size and the prompts
+                rec.update(agg_ts=round(gen / wall, 2) if wall else None, agg_pp_ts=round(pn / wall, 1) if wall else None, requests=len(per),
+                           latency_s=round(statistics.mean(lat), 2), latency_max_s=round(max(lat), 2), prompt_tokens=pn, gen_tokens=gen)
+                if o.prompts == "mixed":   # short (prose) vs long requests, see tasks.mixed
+                    for name, par in (("short", 0), ("long", 1)):
+                        g = [x for x in all_res if x["_i"] % 2 == par]
+                        rec[name] = dict(tg_ts=round(statistics.mean(x["timings"]["predicted_per_second"] for x in g), 2),
+                                         latency_s=round(statistics.mean(x["_lat"] for x in g), 2), latency_max_s=round(max(x["_lat"] for x in g), 2), n=len(g))
+                last = per[-n_jobs:]   # the last repetition: the cache has adapted to the bank size and the prompts
                 rec.update(tg_ts=round(statistics.mean(per), 2), tg_last=round(statistics.mean(last), 2), tg_sd=round(statistics.stdev(per), 2) if len(per) > 1 else 0, per_prompt=per,
                            accept=round(da/dn, 3) if dn else None, md5=h.hexdigest()[:12])
             if o.pp:
@@ -158,6 +169,7 @@ def main():
         if "GPU mode:" in line and "hit rate" in line: rec["cache_stats"] = line.split("GPU mode:", 1)[1].strip()
         if "total (all slots): busy period done" in line:   # --users > 1: the server's own total t/s per busy period (patch 0002)
             rec.setdefault("server_total_ts", []).append(float(line.split(" = ")[-1].split(" t/s")[0]))
+    if rec.get("server_total_ts"): rec["server_total_ts"] = rec["server_total_ts"][1:]   # the first busy period is the warmup request
     print(json.dumps(rec), flush=True)
     open(ROOT/"bench"/"ab.jsonl", "a").write(json.dumps(rec) + "\n")
     return 0 if "error" not in rec else 1

@@ -53,8 +53,8 @@ kv_elems_per_token = 12800   # main KV 340 MiB + indexer 85 MiB, q8_0: 10 attent
 overhead_gib = 0.30          # compute 148-276 MiB + recurrent state 68 + rotation 5 + slack; 0.45 left 0.3-0.45 GiB unused (measured peaks)
 mtp_ctx_gib = 0.33           # MTP draft context: compute 261 MiB + h_nextn 64 MiB
 mtp_kv_elems_per_token = 1280 # its KV: 64 + 16 MiB at 32k, f16
-slot_extra_mib = 160         # each --users slot beyond the first, besides its KV: recurrent state + per-seq buffers. Measured 2026-12-12
-                             # (Strix Halo, GTT peak, ctx 32k, MTP d2): 1 -> 4 users +1.96 GiB, of which KV + MTP KV 3 x 0.49
+slot_extra_mib = 235         # each --users slot beyond the first, besides its KV: recurrent state + per-seq buffers. Measured 2026-12-12
+                             # (Strix Halo, GTT peaks, ctx 32k, MTP d2): 1 -> 16 users +10.84 GiB, of which KV + MTP KV 15 x 0.49
 kv_default = "q8_0"
 
 [prefill]
