@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-11 (Strix Halo: fused hyper-connection kernel, prompt-cache reuse check, owner-run DFlash2 + ngram-mod at 167-196 t/s)
+**Last updated:** 2026-12-12 (expert pruning of the GSQ-RCO IQ3_XXS: 224 of 256 experts, see docs/research/expert-pruning.md)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -18,6 +18,7 @@
 **Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
 
 **Open (owner's call):**
+- Using the expert-pruned file (224 of 256 experts, -1.57 GiB, opt-in), and on which machine. It is not measured on a dGPU; on the Strix Halo it is 3% slower.
 - A CUDA kernel for the IQ3_S expert weights (63% of the laptop model's expert data). Offered 12-08, not answered. Experts are about 20% of measured GPU time, and beating ggml's kernel is not certain.
 - Making the re-quantized laptop file the recommended one (see the last section).
 - "Skip the staging copy" (resident experts read directly): not started.
@@ -331,3 +332,19 @@ on the GSQ-RCO IQ3_XXS file. Unified plan: 30.9 GiB on the iGPU, 80.4 GiB RAM le
   This is a best case for that workload; it is not comparable to the 82.8 t/s chat benchmark (MTP d2, 12 prompts x 256 tokens, temp 0).
 - **Not done:** an A/B of these flags against the default plan on the same workload through `./ampere.sh bench`. Without it, the share of
   the gain from DFlash2 n3, from ngram-mod and from `-ub 4096` is unknown, and the defaults are unchanged.
+
+### Expert pruning of the GSQ-RCO IQ3_XXS (2026-12-12)
+Owner: "prune the model without losing too much quality". Details and every number: [expert-pruning.md](research/expert-pruning.md). `[verified 2026-12-12, Strix Halo]`
+- New tools: `tools/expert_stats.cpp` collects router statistics per expert, including REAP's g·‖out‖, for trunk and MTP blocks.
+  `tools/prune_experts.py` writes the pruned GGUF by copying byte slices, with no requantisation; the n-gram shard is a symlink.
+  `tools/gen_calib_chat.py` generates chat calibration text from the model itself.
+- The planner and profile accept pruned files: matching uses `ampere.prune.expert_count_orig`, and in GPU mode the hot seed is renumbered (`plan.pruned_seed`). 29 tests pass.
+- Results against the original (KLD on held-out wiki, code, chat and German text):
+  - 192 experts costs too much: wiki +4-12% perplexity, top-1 agreement 81-86%.
+  - **224 is close.** Wiki +0.3-1.4%, code +0.3%, chat top-1 about 92%.
+  - The paper's mean REAP score was the worst ranking.
+- The plain 224 file once answered a German question in English. With German chat calibration added (x3): 20/20 answers in German, German perplexity 1.836 vs 1.861 (original 1.772).
+- **Recommended file (opt-in):** `~/models-ampere/pruned/...-AMPERE-prune224-de-0000{1,2}-of-00002.gguf`, 13.65 GiB model shard (was 15.22).
+- Bench on the Strix Halo: 84.7 / 86.1 t/s vs 87.9 / 88.1. MTP acceptance 0.55 vs 0.58, because the MTP block is pruned too. GTT -1.6 GiB.
+- `~/models-ampere/pruned/` holds 8 variants (103 GB); only `prune224-de` is needed. Calibration inputs, stats and logs: `~/models-ampere/pruned/calib/`.
+- Not done: the 9060 XT and the laptop (where the smaller expert set should matter), expert merging, task benchmarks.

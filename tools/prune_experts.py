@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Expert pruning of a MoE GGUF: keep the K most salient routed experts in every MoE layer, drop the rest.
 
-  python3 tools/prune_experts.py <model-00001-of-0000N.gguf> <stats.json> --keep K [--score reap|freq|gate|reap_sum]
+  python3 tools/prune_experts.py <model-00001-of-0000N.gguf> <stats.json[:weight]>... --keep K [--score reap|freq|gate|reap_sum]
                                  [--out DIR] [--name STEM] [--dry-run]
 
 stats.json comes from tools/expert_stats.cpp (per layer and expert: cnt, sw = sum g, sn = sum ||out||, swn = sum g*||out||).
+Several files are summed, each times its weight (default 1), e.g. all.json chat.json:2 to give one domain more say.
 Scores (higher = keep):
   reap      swn / cnt   mean gate-weighted output norm over the tokens routed to the expert (REAP, Lasby et al. 2025)
   reap_sum  swn         the same summed: frequency x REAP
@@ -100,7 +101,7 @@ def copy_range(src, dst, off, n, bufsize=64 << 20):
 
 def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    a.add_argument("gguf"); a.add_argument("stats")
+    a.add_argument("gguf"); a.add_argument("stats", nargs="+", help="stats.json[:weight] from tools/expert_stats.cpp")
     a.add_argument("--keep", type=int, required=True, help="experts kept per layer")
     a.add_argument("--score", default="reap", choices=["reap", "reap_sum", "gate", "freq"])
     a.add_argument("--out", default=os.path.expanduser("~/models-ampere")); a.add_argument("--name")
@@ -108,7 +109,17 @@ def main(argv=None):
     o = a.parse_args(argv)
 
     shards = shards_of(o.gguf)
-    st = json.load(open(o.stats))
+    st = None
+    for spec in o.stats:
+        path, w = (spec.rsplit(":", 1)[0], float(spec.rsplit(":", 1)[1])) if re.search(r":[\d.]+$", spec) else (spec, 1.0)
+        d = json.load(open(path))
+        if st is None:
+            st = {"n_expert": d["n_expert"], "n_tokens": 0, "layers": {}}
+        if d["n_expert"] != st["n_expert"]: sys.exit(f"{path}: {d['n_expert']} experts, others have {st['n_expert']}")
+        st["n_tokens"] += int(d["n_tokens"] * w)
+        for il, L in d["layers"].items():
+            acc = st["layers"].setdefault(il, {k: [0.0] * d["n_expert"] for k in ("cnt", "sw", "sn", "swn")})
+            for k in acc: acc[k] = [x + w * y for x, y in zip(acc[k], L[k])]
     parsed = [parse(s) for s in shards]
     kv0 = {k: v for k, _, _, v in parsed[0][1]}
     arch = kv0["general.architecture"].decode()
@@ -212,7 +223,7 @@ def main(argv=None):
         os.replace(tmp, dst_path)
         print(f"wrote {dst_path} ({os.path.getsize(dst_path) / 2**30:.2f} GiB)")
     with open(os.path.join(out_dir, stem + ".prune.json"), "w") as f:
-        json.dump({"source": [os.path.realpath(s) for s in shards], "stats": os.path.abspath(o.stats), "score": o.score, "keep": o.keep,
+        json.dump({"source": [os.path.realpath(s) for s in shards], "stats": o.stats, "score": o.score, "keep": o.keep,
                    "n_expert": n_expert, "calib_tokens": st["n_tokens"], "kept": {str(k): v for k, v in keep.items()},
                    "dropped_share": {str(il): [c, w] for il, c, w in lost}}, f)
     print(f"done: {outs[0]}")

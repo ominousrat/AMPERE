@@ -256,3 +256,34 @@ class TestPlacement(unittest.TestCase):
     def test_cpu_backend_rejects_vram(self):
         with self.assertRaises(ValueError): self.plan(self.APU, backend="cpu", ngram_mode="vram")
         with self.assertRaises(ValueError): self.plan(self.APU, ngram_mode="disk")
+
+class TestPrune(unittest.TestCase):
+    """tools/prune_experts.py output: the profile still matches, and the hot-expert seed is renumbered to the kept experts."""
+    def _gguf(self, path, kv):
+        import struct, sys, os
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+        from prune_experts import kv_bytes
+        body = b"".join(kv_bytes(k, t, v) for k, t, v in kv)
+        with open(path, "wb") as f: f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + body)
+    def test_pruned_file_matches_and_seed_is_renumbered(self):
+        import os, struct, tempfile
+        from ampere.profiles.registry import read_gguf_kv
+        from ampere.planner.plan import pruned_seed
+        p = load_profiles()["qwen4_35b_a3b"]
+        self.assertEqual(resolve({**QWEN, "qwen4exp.expert_count": 192, "ampere.prune.expert_count_orig": 256})["identity"]["id"], "qwen4_35b_a3b")
+        self.assertFalse(any("experts:" in b for b in check(p, {**QWEN, "qwen4exp.expert_count": 192, "ampere.prune.expert_count_orig": 256})))
+        with tempfile.TemporaryDirectory() as d:
+            kept = [0, 3, 5, 7, 1, 2, 4, 6]   # 2 layers x 4 of 8 experts
+            m = os.path.join(d, "m.gguf")
+            self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 4),
+                           ("ampere.prune.expert_count_orig", 4, 8), ("ampere.prune.kept", 9, kept)])
+            self.assertEqual(read_gguf_kv(m, full_arrays=("ampere.prune.kept",))["ampere.prune.kept"], kept)
+            seed = os.path.join(d, "seed.bin")
+            old = list(range(10, 18)) + [-1, 21, -1, 23, 24, -1, 26, -1]
+            with open(seed, "wb") as f: f.write(struct.pack("<3i16i", 0x4d4f4543, 2, 8, *old))
+            out = pruned_seed(seed, m, d, p)
+            raw = open(out, "rb").read()
+            self.assertEqual(struct.unpack("<3i", raw[:12]), (0x4d4f4543, 2, 4))
+            self.assertEqual(list(struct.unpack("<8i", raw[12:])), [10, 13, 15, 17, 21, -1, 24, 26])
+            self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256)])
+            self.assertIsNone(pruned_seed(seed, m, d, p))

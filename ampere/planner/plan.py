@@ -134,6 +134,29 @@ def state_file(state_dir, profile, model_path):
     stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", os.path.basename(model_path))
     return os.path.join(os.path.expanduser(state_dir), f"{profile['identity']['id']}-{stem}-hot.bin")
 
+def pruned_seed(seed, model_path, state_dir, profile):
+    """The profile's hot-expert seed renumbered for an expert-pruned GGUF (tools/prune_experts.py), or None for an unpruned one.
+    The seed names experts by their original ids; the pruned file keeps them as ampere.prune.kept (n_moe_layers x K, old ids in new
+    order). Dropped experts lose their slot; the engine fills empty slots itself (llama-moe-cache.cpp, load_static)."""
+    import struct
+    from ampere.profiles.registry import read_gguf_kv
+    kv = read_gguf_kv(model_path, full_arrays=("ampere.prune.kept",))
+    kept, arch = kv.get("ampere.prune.kept"), kv.get("general.architecture")
+    if not isinstance(kept, list): return None
+    k = kv.get(f"{arch}.expert_count"); n_old = kv.get("ampere.prune.expert_count_orig")
+    with open(seed, "rb") as f: raw = f.read()
+    magic, n_layers, n_exp = struct.unpack_from("<3i", raw)
+    if magic != 0x4d4f4543 or n_exp != n_old or len(raw) != 12 + 4 * n_layers * n_exp or len(kept) % k: return None
+    old = struct.unpack_from(f"<{n_layers * n_exp}i", raw, 12)
+    new = [-1] * (n_layers * k)
+    for il in range(min(n_layers, len(kept) // k)):
+        for j, e in enumerate(kept[il * k:(il + 1) * k]): new[il * k + j] = old[il * n_exp + e]
+    out = state_file(state_dir, profile, model_path)[:-len("-hot.bin")] + "-seed.bin"
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out + ".tmp", "wb") as f: f.write(struct.pack(f"<3i{len(new)}i", magic, n_layers, k, *new))
+    os.replace(out + ".tmp", out)
+    return out
+
 def small_card(hw):
     """A dGPU with at most 8 GiB (the NVIDIA laptop): smaller reserve, context and ubatch. Never an APU, whose 'VRAM' is only
     the BIOS carve-out (often 0.5 GiB) and says nothing about the memory the iGPU can use."""
@@ -312,6 +335,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
             state = state_file(cfg.state_dir, profile, model_path)
             seed = os.path.join(PROFILES_DIR, profile["identity"]["id"], "hot_seed.bin")
             p.env.update(LLAMA_MOE_CACHE_GPU="1", LLAMA_MOE_CACHE_DUMP=state, LLAMA_MOE_CACHE_SPARE=str(spare))
+            if os.path.exists(seed) and os.path.isfile(model_path): seed = pruned_seed(seed, model_path, cfg.state_dir, profile) or seed
             load = state if os.path.exists(state) else seed if os.path.exists(seed) else None
             if load: p.env["LLAMA_MOE_CACHE_LOAD"] = load
             p.pinned_gib = pinned
