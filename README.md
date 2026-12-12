@@ -19,6 +19,9 @@ at +1.5% perplexity. In real chat use the owner reports 90–95 t/s with that fi
 
 Greedy output is byte-identical to upstream's expert cache. Full measurements are in [docs/research/bench-phase2-baseline.md](docs/research/bench-phase2-baseline.md).
 
+AMPERE can also serve **several users at once** (`--users N`). On a Ryzen AI Max+ 395, 16 users get 193 t/s in total, against 92 t/s for one user;
+see [Several users at once](#several-users-at-once).
+
 ## NVIDIA (CUDA)
 
 AMPERE also runs on NVIDIA cards. It was tested on one laptop: **RTX 3050 6 GB**, 16 GB RAM, Ryzen 5 7235HS, with Qwen4-35B-A3B [GSQ-RCO IQ3_XXS](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF).
@@ -101,17 +104,8 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 `ampere run` options:
 - `--backend vulkan|cuda|hip|cpu` picks the build (default: CUDA on NVIDIA, else Vulkan).
 - `--ctx N` sets the context length.
-- `--users N` (default 1) serves N conversations at once: N llama-server slots, each with its own `--ctx` of context and its own state, so a
-  user's next turn still reuses their cached conversation. Each extra user costs about 0.72 GiB at ctx 32k (KV + recurrent state); on a dGPU
-  it comes out of the expert cache, so one user gets a little slower. Strix Halo, MTP d2, temp 0: 1 user 87 t/s; 4 users 104 t/s in total
-  (about 26 t/s each). More users than slots wait in a queue. On CUDA, MTP with several users hits open upstream bugs: use `--no-mtp` there if
-  output breaks. `./ampere.sh bench --users N` measures it (`agg_ts` = all users together). The server log shows the total for all
-  users: a `total (all slots): … tg_3s = … t/s` line every 3 s while busy, and a `busy period done … t/s` summary when all users are idle.
-  With 3–4 users generating at once the server lowers the MTP depth to 1 for those steps (+19–41% total on Strix Halo; `LLAMA_AMPERE_SPEC_TOKENS=0` turns it off).
-  Vulkan kernels for 9–64-token steps (8 users +25%, 16 users +19% on Strix Halo): `LLAMA_VK_MMV_ID_MAX_TOKENS` (64), `LLAMA_VK_MMV_SPLIT_COLS` (16),
-  `LLAMA_VK_HC_MAX_NT` (16); set them to 8 for upstream behaviour.
-  While other users generate, long prompts are processed in 512-token chunks that get half the GPU time, so they no longer stall everyone
-  else (short replies 2–4× faster, long prompts wait 20–50% longer): `LLAMA_AMPERE_PREFILL_CHUNK` (512, 0 = off), `LLAMA_AMPERE_PREFILL_SHARE` (0.5).
+- `--users N` (default 1) serves N conversations at once, each with its own `--ctx` of context. Each extra user costs about 0.72 GiB at ctx 32k.
+  See [Several users at once](#several-users-at-once).
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.
 - `--dflash2` uses DFlash2 block drafts instead of MTP (see below). `--dflash2-n-max N` (1–7, default 4) sets the draft length.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` sets n-gram self-speculation (profile default `ngram-simple`). Each step tries the n-gram drafter first and falls back to MTP when nothing matches. This helps when the reply repeats the prompt, as in code edits, refactors or quoting a document: on IQ4_XS code edits `ngram-simple` gave 96.9 t/s and `ngram-mod` 92.5, against 84.2 with MTP alone. On ordinary chat `ngram-simple` is neutral (68.0 vs 68.2, same output) and `ngram-mod` is 2% slower.
@@ -134,6 +128,49 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5, 0.5 on cards up to 8 GiB).
 
 Use `plan` instead of `run` to print the command without starting it.
+
+## Several users at once
+
+```bash
+./ampere.sh run --users 4          # 4 conversations at once, each with the full --ctx (default 32768)
+```
+
+- **How it works:** `--users N` starts llama-server with N slots (`-np N -c N×ctx`). Each slot has its own context and model state, so a user's
+  next turn still reuses their cached conversation. More requests than slots wait in a queue.
+- **Memory:** each extra user costs about 0.72 GiB at ctx 32k (KV cache and recurrent state). The planner counts it. On a dGPU it comes out of
+  the expert cache, so a single user gets a little slower.
+- **Speed** (Ryzen AI Max+ 395, GSQ-RCO IQ3_XXS, MTP d2, math prompts, temp 0.7, 256-token replies, one run each):
+
+  | Users | 1 | 2 | 4 | 8 | 16 |
+  |---|---|---|---|---|---|
+  | Total t/s | 92 | 115 | 133 | 166 | 193 |
+  | Per user t/s | 92 | about 58 | about 33 | about 21 | about 12 |
+
+  Only math was re-measured with the newest kernels; in the earlier per-task runs, prose and code were within about 10% of math. Long
+  prompts are limited by prompt processing (about 750–800 t/s in total, whatever the number of users).
+- **Long prompts no longer stall the others:** while any user is generating, other users' prompts are processed in 512-token pieces that get
+  half of the GPU time. With 4 users, half of them sending 6k-token prompts, chat replies ran at 37 t/s instead of 13; the long prompts waited
+  about 50% longer.
+- **Watching it:** the server log prints `total (all slots): … tg = … t/s, tg_3s = … t/s` every 3 s while busy, and a `busy period done … t/s`
+  summary when all users are idle.
+- **Measuring it:** `./ampere.sh bench --users N --prompts prose|code|math|edit|long|mixed`. `agg_ts` is the total for all users, `latency_s`
+  the mean time per request, and `mixed` reports chat and long-prompt requests separately.
+
+What makes several users fast (all in patch 0002; each has an environment switch, and the upstream value turns it off):
+
+| Setting | Default | Upstream | What it does |
+|---|---|---|---|
+| `LLAMA_AMPERE_SPEC_TOKENS` | 8 | 0 | With 3–4 users generating, MTP drafts 1 token instead of 2, so a step stays within 8 tokens (4 users: 99 → 133 t/s) |
+| `LLAMA_VK_MMV_ID_MAX_TOKENS` | 64 | 8 | Expert matmuls use the per-token kernel up to 64 tokens (8 users: 133 → 166, 16 users: 161 → 193) |
+| `LLAMA_VK_MMV_SPLIT_COLS` | 16 | 8 | Small dense matmuls with 9–16 tokens run as mat-vecs of at most 8 tokens each |
+| `LLAMA_VK_HC_MAX_NT` | 16 | 8 | The fused hyper-connection kernel handles up to 16 tokens |
+| `LLAMA_AMPERE_PREFILL_CHUNK` | 512 | 0 | Prompt piece size while others generate |
+| `LLAMA_AMPERE_PREFILL_SHARE` | 0.5 | – | GPU-time share of those pieces; raise it to favour long prompts |
+
+Limits:
+- Measured on the Strix Halo only. The Vulkan kernel settings are not tried on the 9060 XT, and CUDA gets none of them.
+- On CUDA, MTP with several users hits open upstream bugs (#30368, #33673). Use `--no-mtp` there if output breaks.
+- DFlash2 has no equivalent of the MTP depth cap; with 3–4 users MTP is 20–50% faster.
 
 ## DFlash2 speculative decoding
 

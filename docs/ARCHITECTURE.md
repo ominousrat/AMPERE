@@ -300,3 +300,33 @@ Owner request: Strix Halo (Ryzen AI Max+ 395), all weights on the iGPU, no chang
   are the n-gram row chunks (Vulkan 4 GiB binding limit) and `LLAMA_AMPERE_PLACE_LOCK/_EVICT`.
 - Not done: a full fusion of the hyper-connection chain (RMS_NORM_MUL → mat-vec → SILU → mat-vec → HC_PRE) or cross-dispatch overlap, which is
   where most of the remaining gap to the bandwidth roofline lies (the dispatch floor is about 2.6 ms of 16.3 ms).
+
+## 20. Several users at once (2026-12-12, measured on a Ryzen AI Max+ 395)
+Owner request: several users at once, then a better kernel for 3-8 users, then no stalls from other users' long prompts. Numbers and A/B runs
+are in STATUS ("Several users at once" and the sections after it).
+- **Slots, not a shared pool.** `--users N` plans `-np N -c N*ctx` without `-kvu`: each slot owns `--ctx` of KV and its own recurrent state.
+  With llama.cpp's unified KV pool the server saves idle slots to the RAM prompt cache and clears them when a new task starts. With this
+  model's recurrent layers that means reprocessing the conversation, which would undo the next-turn reuse checked on 12-11. A returning
+  user is matched to their slot by prompt similarity. The planner counts KV and MTP KV for N*ctx plus `slot_extra_mib` (235 MiB, from GTT
+  peaks at 1-16 users) per extra slot.
+- **Engine: no structural change.** Upstream MTP, DFlash2 and n-gram speculation keep per-sequence state; patch 0002 only touched the DFlash2
+  capture.
+- **Why 3-8 users were slow:** a verify step carries users x (1 + draft depth) tokens. Vulkan switches from mat-vec to mat-mat kernels above
+  8 tokens. Profiled at 12 tokens vs 6: GPU time 78.8 vs 33.7 ms per step. Routed experts were 4-5x slower, because the mat-mat tiles are
+  mostly empty when nearly every expert gets one token. Dense mat-mats were about 3x slower, and the fused hyper-connection kernel only
+  existed up to 8 tokens.
+- **Fixes, in order of gain:**
+  1. mat-vec-id for MUL_MAT_ID up to 64 tokens;
+  2. an MTP depth cap per server step when 3-4 slots generate (depth 1 keeps the step within 8 tokens);
+  3. dense MUL_MAT with 9-16 tokens split into <= 8-column mat-vec dispatches (aligned offsets only; not the lm_head, which is
+     bandwidth-bound and would be read twice);
+  4. hyper-connection kernels for 1-16 tokens.
+
+  Tried and dropped: mat-vec pipelines with 9-16 columns (register pressure; 40% slower than mat-mat, 13% slower with one row per
+  workgroup).
+- **Long prompts:** upstream fills each step's batch with decode tokens plus up to `n_batch` prompt tokens, so every generating user waits
+  2-5 s per token while someone else's long prompt is processed. While any slot generates, AMPERE caps prompt tokens per step at 512 and
+  runs decode-only steps for as long as the last prompt step took (a 50% GPU-time share). This trades total throughput and long-prompt
+  latency for responsiveness; both knobs are environment variables.
+- **Not done:** the same for DFlash2 (no depth cap); the 9060 XT (dGPU GPU mode, where the bank shrinks per user) and CUDA; a real 9-16
+  column dense kernel (the split reads each weight twice).

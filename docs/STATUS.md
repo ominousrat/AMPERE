@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-12 (`--users N`: several concurrent users; before that, expert pruning, see docs/research/expert-pruning.md)
+**Last updated:** 2026-12-12 (several users at once: `--users N`, Vulkan kernels for 9-64 token steps, prompt chunking; committed as aee0b77 on main, not pushed: no GitHub credentials on this machine)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -14,6 +14,7 @@
 | Ryzen AI Max+ 395 (Strix Halo), GSQ-RCO IQ3_XXS | Vulkan, unified, MTP d2 | 82.8 t/s at temp 0 (78.6 before the gfx1151 kernels); 61.3 without MTP | agent-measured 12-10 |
 | Strix Halo, same file, DFlash2 n3 + ngram-mod, `-ub 4096`, ctx 262144 | Vulkan, unified, n-gram in VRAM, no MTP, thinking off | 167-196 t/s decode, peaks of 254-275; prefill about 1000-1100 t/s at 10k tokens; output copies its context (draft acceptance 0.80-0.86) | owner-run 12-11, single session |
 | RTX 3050 laptop, GSQ-RCO IQ3_XXS | CUDA, MTP d2 | 21.0 t/s at temp 0.7 (12-07); 28-30 warmed at temp 0 (12-08, different settings) | agent-measured, noisy |
+| Strix Halo, GSQ-RCO IQ3_XXS, `--users N` | Vulkan, unified, MTP d2 | total 92 / 115 / 133 / 166 / 193 t/s at 1 / 2 / 4 / 8 / 16 users (math, temp 0.7) | agent-measured 12-12, single runs |
 
 **Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
 
@@ -23,12 +24,17 @@
 - Making the re-quantized laptop file the recommended one (see the last section).
 - "Skip the staging copy" (resident experts read directly): not started.
 - DFlash2 as the default on AMD.
+- Prompt chunking while others generate (`LLAMA_AMPERE_PREFILL_CHUNK` 512, `_SHARE` 0.5): chat users get 2-4x faster replies, long prompts
+  wait 20-50% longer and total throughput drops 5-13%. The default favours chat users; 1024 / 0.5 is the measured middle ground.
 
 **Not verified:**
 - The Strix Halo vs plain llama.cpp benchmark (`tools/bench/unified_vs_plain.sh`) has not been run. Unified mode itself now runs (see the last section).
 - The gfx1151 kernel changes are not re-measured on the 9060 XT or the laptop. The table is gated to RDNA3-class AMD iGPUs; the fusions are not, so the 9060 XT (RDNA4) also gets them.
 - Nothing since 12-06 has been run on the 9060 XT: the NVIDIA planner changes, the parallel expert copy (it also applies to the dynamic cache on AMD) and the patch rebuild.
 - On the laptop: `imatrix`, a full `quantize`, `--dflash2-n-max 7`, and the cause of the roughly 30% run-to-run spread.
+- Several users on the 9060 XT (the expert bank shrinks by about 0.72 GiB per extra user) and on CUDA (open upstream MTP bugs with more than
+  one slot). The Vulkan multi-user kernels and their thresholds were tuned on gfx1151 only; DFlash2 with several users was measured without
+  a depth cap.
 
 ## Done in Phase 1
 - Agent scaffolding: [CLAUDE.md](../CLAUDE.md), [AGENTS.md](../AGENTS.md), this file, `docs/{research,decisions}/`, `tools/gguf_dump.py`.

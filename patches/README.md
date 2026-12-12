@@ -75,9 +75,21 @@ gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
   dispatches instead of five, 80 times per token. `hc_down`: whole rows of the down/inject matrix per workgroup (4 rows, wave32), with the RMS
   norm folded in through linearity (`W . xn = sum_s rms_s * W_s . (x w_norm)`), so x is read once and no barrier sits between the weight loads and
   the math. `hc_up_pre`: the up projection with 8-lane clustered reductions, then the gated 4-stream mix in HC_PRE's exact order. One pipeline per
-  token count 1..8 (spec constant), so per-token accumulators stay in registers. Decode graphs only (<= 8 tokens, the exact shapes of this model);
+  token count 1..16 (spec constant, 9-16 added for several users; `LLAMA_VK_HC_MAX_NT`), so per-token accumulators stay in registers. Decode graphs only (<= 16 tokens, the exact shapes of this model);
   prompt batches keep ggml's kernels. Graph optimizer keeps the chain contiguous and keeps xn/lo out of the output's memory (alloc deps).
   `LLAMA_VK_NO_HC_KERNEL=1` disables it; `LLAMA_VK_HC_ROWS`, `LLAMA_VK_HC_OUTS`, `LLAMA_VK_HC_SG_DOWN/UP` tune it.
   Measured on gfx1151 (perf logger, per hyper-connection): 28.4 us vs ~37 us for the replaced ops at 1 token, 35.8 vs ~41.6 us at 3 tokens.
   Tried and dropped: LDS staging with 128-bit loads (slower), split-K with a last-workgroup reduction (30 us), decode hoisted for 8 tokens
   (register spill, 45 us).
+- **Several users at once** (2026-12-12; details in ARCHITECTURE §20):
+  - `tools/server/server-context.cpp`:
+    - Total t/s over all slots: every 3 s while busy, plus a summary per busy period; only with `-np` > 1.
+    - MTP depth cap per step: when slots x (1 + depth) > `LLAMA_AMPERE_SPEC_TOKENS` (8) and depth 1 fits. It reaches the drafter through the
+      new `common_speculative_draft_params.n_max_mtp`, and the MTP draft loop in `common/speculative.cpp` stops there.
+    - Prompt chunking while other slots generate (`LLAMA_AMPERE_PREFILL_CHUNK` 512, `LLAMA_AMPERE_PREFILL_SHARE` 0.5).
+  - `ggml-vulkan.cpp`:
+    - mat-vec-id up to `LLAMA_VK_MMV_ID_MAX_TOKENS` (64) tokens.
+    - Dense MUL_MAT with 9..`LLAMA_VK_MMV_SPLIT_COLS` (16) tokens dispatched as <= 8-column mat-vecs (`ggml_vk_mmv_cols_ok`, which the
+      MUL_MAT -> SCALE fusion check uses too).
+    - Hyper-connection kernels for 1-16 tokens.
+  - `tests/test-backend-ops.cpp`: MUL_MAT cases for 9/12/16/17/24 tokens at k 2048 (40/40 pass on gfx1151).
