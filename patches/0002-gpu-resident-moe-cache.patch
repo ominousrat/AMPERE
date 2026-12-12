@@ -3530,3 +3530,88 @@ index 0000000..dd4965e
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e..53c07ef 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1140,6 +1140,55 @@ private:
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
++    // AMPERE: generated tokens over all slots (ampere run --users N), logged every 3 s while busy and once per busy period
++    struct {
++        uint64_t n_gen          = 0;  // all slots, since start
++        int64_t  t_busy_start   = -1; // first update_slots() with a slot processing; -1 = idle
++        uint64_t n_gen_busy     = 0;  // n_gen at t_busy_start
++        int64_t  t_print_last   = 0;
++        uint64_t n_gen_print    = 0;
++        int      max_generating = 0;
++    } ampere_total;
++
++    void ampere_print_total(bool all_idle) {
++        if (params_base.n_parallel < 2) {
++            return; // one slot: its own tg / tg_3s lines are the total
++        }
++        auto & a = ampere_total;
++        const int64_t t_now = ggml_time_us();
++        if (all_idle) {
++            if (a.t_busy_start >= 0) {
++                const uint64_t n = a.n_gen - a.n_gen_busy;
++                const double   t = (t_now - a.t_busy_start) / 1e6;
++                if (n > 0) {
++                    SRV_INF("total (all slots): busy period done, %" PRIu64 " tokens generated in %.2f s = %.2f t/s (wall clock, incl. prompts), up to %d slots generating at once\n",
++                            n, t, n / t, a.max_generating);
++                }
++                a.t_busy_start = -1;
++            }
++            return;
++        }
++        int n_generating = 0;
++        for (const auto & slot : slots) {
++            n_generating += slot.state == SLOT_STATE_GENERATING;
++        }
++        if (a.t_busy_start < 0) {
++            a.t_busy_start = a.t_print_last = t_now;
++            a.n_gen_busy = a.n_gen_print = a.n_gen;
++            a.max_generating = 0;
++        }
++        a.max_generating = std::max(a.max_generating, n_generating);
++        if (t_now - a.t_print_last < 3*1000*1000) {
++            return;
++        }
++        const double tg_3s = 1e6 / (t_now - a.t_print_last) * (a.n_gen - a.n_gen_print);
++        const double tg    = 1e6 / (t_now - a.t_busy_start) * (a.n_gen - a.n_gen_busy);
++        a.t_print_last = t_now;
++        a.n_gen_print  = a.n_gen;
++        SRV_INF("total (all slots): generating = %d, n_gen = %6" PRIu64 ", tg = %6.2f t/s, tg_3s = %6.2f t/s\n",
++                n_generating, a.n_gen - a.n_gen_busy, tg, tg_3s);
++    }
++
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+@@ -3560,6 +3609,8 @@ private:
+                 }
+             }
+ 
++            ampere_print_total(all_idle);
++
+             if (all_idle) {
+                 SRV_TRC("%s", "all slots are idle\n");
+ 
+@@ -4860,6 +4911,7 @@ private:
+             const int64_t t_now = ggml_time_us();
+ 
+             slot.stats.n_gen += 1;
++            ampere_total.n_gen += 1;
+ 
+             if (slot.stats.n_gen == 1) {
+                 slot.stats.update_prompt_last();
+@@ -5022,6 +5074,7 @@ private:
+                 }
+ 
+                 slot.stats.n_gen += 1;
++                ampere_total.n_gen += 1;
+ 
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();

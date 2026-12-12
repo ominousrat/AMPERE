@@ -25,6 +25,7 @@ class UserConfig:
     experts_mode: str = "auto"       # auto | vram | ram | ssd: where the routed experts live (auto: vram on an APU, ram + VRAM cache on a dGPU)
     ngram_force: bool = False        # enforce the n-gram placement (see PLACEMENT)
     experts_force: bool = False      # enforce the expert placement
+    users: int = 1                   # concurrent conversations: llama-server slots (-np); each gets its own ctx-sized KV and recurrent state
 
 @dataclass
 class EnginePlan:
@@ -51,6 +52,21 @@ def mtp_gib(profile, ctx):
     """MTP draft context: compute + hidden-state buffers, plus its own KV (f16) for the MTP layer."""
     mem = profile.get("memory", {})
     return mem.get("mtp_ctx_gib", 0.0) + mem.get("mtp_kv_elems_per_token", 0) * ctx * 2 / 2**30
+
+def slots_ctx(cfg):
+    """Total KV positions: every slot owns a full --ctx (separate per-slot KV, not llama.cpp's shared pool, so an idle user's
+    conversation stays resident and the next turn reuses it instead of being swapped out to the RAM prompt cache)."""
+    return cfg.ctx * cfg.users
+
+def extra_slots_gib(profile, cfg):
+    """Per-slot state beyond the first slot (which overhead_gib already counts), besides its KV: the recurrent (DeltaNet) state and
+    per-sequence buffers (profile slot_extra_mib, measured), plus the DFlash2 draft's sliding-window KV when it is used."""
+    mem = profile.get("memory", {})
+    per = mem.get("slot_extra_mib", 0) + (profile.get("dflash2", {}).get("kv_mib_per_seq", 0) if cfg.dflash2 else 0)
+    return (cfg.users - 1) * per / 1024
+
+def spec_gib(profile, cfg):
+    return dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, slots_ctx(cfg)) if cfg.mtp else 0.0
 
 SPEC_NGRAM = ("ngram-mod", "ngram-simple", "ngram-map-k")
 GTT_MARGIN_GIB = 2.5     # GTT also holds the desktop, staging buffers and evicted VRAM; 15.2 - 11.2 GiB ran stable, 15.2 - 0.0x crashed
@@ -208,11 +224,11 @@ def plan_unified(profile, hw, cfg, sizes, p, experts_gpu=True, ngram_gpu=False, 
     mem = profile.get("memory", {})
     ub = cfg.ubatch or default_ubatch(profile, hw)
     ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
-    spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
+    spec = spec_gib(profile, cfg) + extra_slots_gib(profile, cfg)
     exp_gib = sizes["all_experts"] / 2**30 if sizes else mem.get("routed_experts_gib", 0.0) * 41 / 40
     ng_gib = ngram_gib_of(sizes)
     weights = gpu_weights_gib(profile, sizes) - (0.0 if experts_gpu else exp_gib) + (ng_gib if ngram_gpu else 0.0)
-    need = weights + kv_gib(profile, cfg.ctx, cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
+    need = weights + kv_gib(profile, slots_ctx(cfg), cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
     if ngram_host is None: ngram_host = cfg.ngram_mode == "ram"
     host = (sizes["token_embd"] / 2**30 if sizes else 0.0) + (ng_gib if ngram_host else 0.0) + (exp_gib if experts_host else 0.0)
     b = p.unified = unified_budget(hw, need, host, cfg.vram_reserve_gib)
@@ -259,6 +275,7 @@ def ngram_gib_of(sizes):
 
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
+    if cfg.users < 1: raise ValueError("--users must be at least 1")
     sizes = gguf_sizes(model_path, profile.get("ngram", {}).get("tensor", "per_layer_token_embd.weight"))
     unified = hw.unified and cfg.unified and cfg.backend != "cpu"
     ngram, experts = resolve_placement(profile, hw, cfg)
@@ -276,10 +293,10 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
                    cfg.ngram_force if cfg.ngram_mode == "vram" else cfg.experts_force)
     elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
-        dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, cfg.ctx, cfg.kv_type)
+        dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type)
         ub = cfg.ubatch or default_ubatch(profile, hw)
         ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
-        spec = dflash2_gib(profile, cfg.dflash2) if cfg.dflash2 else mtp_gib(profile, cfg.ctx) if cfg.mtp else 0.0
+        spec = spec_gib(profile, cfg) + extra_slots_gib(profile, cfg)
         other = mem.get("overhead_gib", 0.7) + ub_extra + spec + (CUDA_EXTRA_GIB if cfg.backend == "cuda" else 0.0)
         budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - dense - kv - other
         if ngram == "vram":
@@ -292,11 +309,12 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
             p.cache_mib = 0
         else:
             p.cache_mib = max(0, int(budget * 1024) // 256 * 256)
-            if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}; reduce context")
+            if budget < 0: p.warnings.append(f"VRAM too small for dense set + KV at ctx={cfg.ctx}" + (f" x {cfg.users} users" if cfg.users > 1 else "") + "; reduce context" + (" or --users" if cfg.users > 1 else ""))
         if hw.vram_used_gib > 3.0: p.warnings.append(f"other processes use {hw.vram_used_gib:.1f} GiB of VRAM: the expert cache is smaller (start AMPERE before heavy GPU apps)")
-    # -np 1: one local user; the recurrent state of 4 slots costs ~200 MiB of VRAM that the expert cache can use
+    # -np = --users (default 1: one local user, all VRAM beyond one slot goes to the expert cache). -c is the total over the slots;
+    # without -kvu llama.cpp gives each slot -c / -np, i.e. --ctx each
     ub = cfg.ubatch or default_ubatch(profile, hw)
-    f = ["-m", model_path, "-np", "1", "-t", str(cfg.threads), "-c", str(cfg.ctx), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
+    f = ["-m", model_path, "-np", str(cfg.users), "-t", str(cfg.threads), "-c", str(slots_ctx(cfg)), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
     f += ["--lazy-mode", "on" if ngram == "ssd" else "off"]
     lock, evict = [], []    # tensor regexes for LLAMA_AMPERE_PLACE_LOCK / _EVICT (patch 0002)
     if ngram == "ram":
@@ -365,6 +383,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
             if not 1 <= cfg.mtp_depth <= mtp.get("depth_max", cfg.mtp_depth):
                 raise ValueError(f"MTP depth must be 1..{mtp.get('depth_max')} for this profile")
             f += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(cfg.mtp_depth)]
+            if cfg.users > 1 and cfg.backend == "cuda":
+                p.warnings.append("MTP with more than one user on CUDA hits open upstream bugs (#30368, #33673); use --no-mtp if output breaks")
             if mtp.get("draft_vocab") and cfg.backend != "cpu": p.env["LLAMA_MTP_DRAFT_VOCAB"] = str(mtp["draft_vocab"])
     if cfg.spec_ngram != "off":
         if cfg.spec_ngram not in SPEC_NGRAM: raise ValueError(f"spec n-gram must be one of off, {', '.join(SPEC_NGRAM)}")

@@ -9,6 +9,8 @@
 - Every prompt runs --reps times with fixed seeds, so two configs that produce the same tokens are compared pairwise.
 - Records the VRAM and GTT peaks (sysfs, sampled every 0.2 s) for the reserve/GTT checks.
 - --pp adds a long-prompt prefill measurement (about 6k tokens of repo source).
+- --users N plans N server slots and sends the prompts N at a time; tg_ts/tg_last stay per request, agg_ts is the total
+  generated tokens over wall time (what N users get together).
 - --plain runs the same command line on unpatched llama.cpp at the same pin (build/<backend>-plain, `./ampere.sh build
   vulkan-plain`), without AMPERE's engine env vars (they do nothing there): the "plain llama.cpp" arm of a comparison.
   Only meaningful where the plan uses no patch-only feature, i.e. unified mode on an APU (no -cmoe expert cache).
@@ -66,6 +68,7 @@ def main():
     a.add_argument("--no-unified", action="store_true", help="on an APU: the dGPU plan (-cmoe + expert cache)")
     a.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"]); a.add_argument("--experts", default="auto", choices=["auto", "vram", "ram", "ssd"])
     a.add_argument("--force-ngram", action="store_true"); a.add_argument("--force-experts", action="store_true")
+    a.add_argument("--users", type=int, default=1, help="server slots; prompts are sent this many at a time")
     o = a.parse_args()
     o.model = resolve_split(o.model)
 
@@ -82,7 +85,7 @@ def main():
         draft = find_draft(prof, o.model) or sys.exit("no DFlash2 draft: run ./ampere.sh dflash2")
         o.no_mtp = True
     plan = make_plan(prof, hw, UserConfig(dflash2=draft, backend=o.backend, threads=min(6, physical_cores()), vram_reserve_gib=default_vram_reserve(hw), ctx=o.ctx, unified=not o.no_unified, mtp=not o.no_mtp, mtp_depth=o.mtp_depth, spec_ngram=o.spec_ngram, ubatch=o.ubatch,
-        ngram_mode=o.ngram, experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts), o.model)
+        ngram_mode=o.ngram, experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts, users=o.users), o.model)
     flags = list(plan.flags); env = dict(os.environ, **plan.env)
     if o.cache is not None:
         if "--moe-cache-mib" not in flags: sys.exit("--cache: this plan has no expert cache (unified mode?)")
@@ -109,7 +112,7 @@ def main():
     log = open(ROOT/"bench"/"ab-server.log", "w"); peaks = Peaks(hw.drm_card); peaks.start()
     s = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rec = {"engine": "plain" if o.plain else "ampere", "unified": bool(plan.unified), "gpu": hw.gpu_name, "plan_env": plan.env, "dflash2": o.dflash2, "backend": o.backend, "label": o.label, "model": os.path.basename(o.model), "ctx": o.ctx, "cache": flags[flags.index("--moe-cache-mib") + 1] if "--moe-cache-mib" in flags else None,
-           "env": o.env, "extra": o.extra, "placement": plan.placement, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
+           "env": o.env, "extra": o.extra, "placement": plan.placement, "mtp": not o.no_mtp, "spec_ngram": o.spec_ngram, "users": o.users, "prompts": o.prompts, "reps": o.reps, "n": o.n, "temp": o.temp}
     try:
         t0 = time.time()
         while True:
@@ -123,12 +126,19 @@ def main():
             prompts = CHAT if o.prompts == "chat" else _edit_prompts()
             req("/completion", {"prompt": "warmup", "n_predict": 32, "cache_prompt": False})
             per, dn, da, h = [], 0, 0, hashlib.md5()
+            from concurrent.futures import ThreadPoolExecutor
+            gen, wall = 0, 0.0
             if not o.no_decode:
+              with ThreadPoolExecutor(o.users) as pool:
                 for r in range(o.reps):
-                    for i, p in enumerate(prompts):
-                        res = req("/completion", {"prompt": p, "n_predict": o.n, "temperature": o.temp, "cache_prompt": False, "seed": 1000*r + i})
-                        t = res["timings"]; h.update(res["content"].encode())
+                  for g in range(0, len(prompts), o.users):   # o.users requests in flight at once
+                    batch = list(enumerate(prompts))[g:g + o.users]; t1 = time.time()
+                    results = list(pool.map(lambda ip: req("/completion", {"prompt": ip[1], "n_predict": o.n, "temperature": o.temp, "cache_prompt": False, "seed": 1000*r + ip[0]}), batch))
+                    wall += time.time() - t1
+                    for res in results:
+                        t = res["timings"]; h.update(res["content"].encode()); gen += t["predicted_n"]
                         per.append(round(t["predicted_per_second"], 2)); dn += t.get("draft_n", 0); da += t.get("draft_n_accepted", 0)
+                rec["agg_ts"] = round(gen / wall, 2) if wall else None
                 last = per[-len(prompts):]   # the last repetition: the cache has adapted to the bank size and the prompts
                 rec.update(tg_ts=round(statistics.mean(per), 2), tg_last=round(statistics.mean(last), 2), tg_sd=round(statistics.stdev(per), 2) if len(per) > 1 else 0, per_prompt=per,
                            accept=round(da/dn, 3) if dn else None, md5=h.hexdigest()[:12])
@@ -146,6 +156,8 @@ def main():
     rec.update(vram_peak_gib=round(peaks.vram/2**30, 2), gtt_peak_gib=round(peaks.gtt/2**30, 2), mem_avail_min_gib=round(peaks.avail_min/2**30, 2) if peaks.avail_min != float("inf") else None, vram_total_gib=round(hw.vram_total_gib, 2))
     for line in open(ROOT/"bench"/"ab-server.log", errors="replace"):
         if "GPU mode:" in line and "hit rate" in line: rec["cache_stats"] = line.split("GPU mode:", 1)[1].strip()
+        if "total (all slots): busy period done" in line:   # --users > 1: the server's own total t/s per busy period (patch 0002)
+            rec.setdefault("server_total_ts", []).append(float(line.split(" = ")[-1].split(" t/s")[0]))
     print(json.dumps(rec), flush=True)
     open(ROOT/"bench"/"ab.jsonl", "a").write(json.dumps(rec) + "\n")
     return 0 if "error" not in rec else 1

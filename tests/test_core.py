@@ -287,3 +287,36 @@ class TestPrune(unittest.TestCase):
             self.assertEqual(list(struct.unpack("<8i", raw[12:])), [10, 13, 15, 17, 21, -1, 24, 26])
             self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256)])
             self.assertIsNone(pruned_seed(seed, m, d, p))
+
+
+class TestUsers(unittest.TestCase):
+    """--users N: N llama-server slots, each with its own --ctx of KV and its own recurrent state."""
+    P = load_profiles()["qwen4_35b_a3b"]
+    APU = TestPlacement.APU; DGPU = TestPlacement.DGPU
+
+    def plan(self, hw, **kw):
+        return make_plan(self.P, hw, UserConfig(ctx=8192, **kw), "m")
+
+    def arg(self, p, k):
+        return p.flags[p.flags.index(k) + 1]
+
+    def test_one_user_is_the_old_plan(self):
+        for hw in (self.APU, self.DGPU):
+            self.assertEqual(self.plan(hw).flags, self.plan(hw, users=1).flags)
+            p = self.plan(hw); self.assertEqual((self.arg(p, "-np"), self.arg(p, "-c")), ("1", "8192"))
+
+    def test_slots_and_total_context(self):
+        p = self.plan(self.DGPU, users=4)
+        self.assertEqual((self.arg(p, "-np"), self.arg(p, "-c")), ("4", str(4 * 8192)))
+        self.assertNotIn("-kvu", p.flags)   # separate per-slot KV: each slot keeps exactly --ctx
+
+    def test_memory_grows_with_users(self):
+        one, four = self.plan(self.DGPU), self.plan(self.DGPU, users=4)
+        self.assertLess(four.cache_mib, one.cache_mib)   # the extra KV + recurrent state comes out of the expert bank
+        a, b = self.plan(self.APU).unified["need"], self.plan(self.APU, users=4).unified["need"]
+        self.assertGreater(b - a, 3 * 68 / 1024)        # at least 3 more recurrent states, plus KV
+
+    def test_invalid_and_cuda_mtp_warning(self):
+        with self.assertRaises(ValueError): self.plan(self.DGPU, users=0)
+        self.assertTrue(any("#30368" in w for w in self.plan(self.DGPU, users=2, backend="cuda").warnings))
+        self.assertFalse(any("#30368" in w for w in self.plan(self.DGPU, users=2).warnings))

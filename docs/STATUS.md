@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-12 (expert pruning of the GSQ-RCO IQ3_XXS: 224 of 256 experts, see docs/research/expert-pruning.md)
+**Last updated:** 2026-12-12 (`--users N`: several concurrent users; before that, expert pruning, see docs/research/expert-pruning.md)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -348,3 +348,32 @@ Owner: "prune the model without losing too much quality". Details and every numb
 - Bench on the Strix Halo: 84.7 / 86.1 t/s vs 87.9 / 88.1. MTP acceptance 0.55 vs 0.58, because the MTP block is pruned too. GTT -1.6 GiB.
 - `~/models-ampere/pruned/` holds 8 variants (103 GB); only `prune224-de` is needed. Calibration inputs, stats and logs: `~/models-ampere/pruned/calib/`.
 - Not done: the 9060 XT and the laptop (where the smaller expert set should matter), expert merging, task benchmarks.
+
+### Several users at once: `--users N` (2026-12-12)
+Owner: "add the ability to have multiple users at once". `[verified 2026-12-12, Strix Halo]`
+- **What it does:** `ampere run|plan|bench --users N` starts llama-server with `-np N -c N*ctx`: N slots, each with its own `--ctx` of KV and
+  its own recurrent state. Default 1, and the 1-user plan is unchanged (unit test).
+  - Not llama.cpp's shared KV pool (`-kvu`): with that, the server saves idle slots to the RAM prompt cache and clears them when a new task starts,
+    which would undo the next-turn reuse checked on 12-11. With separate slots, a returning user is matched to their slot by prompt similarity.
+- **Engine:** no change needed. Upstream MTP, DFlash2 and n-gram speculation are per-sequence; patch 0002 touches only the DFlash2 capture.
+- **Planner:** KV and MTP KV are counted for N x ctx, plus `slot_extra_mib` = 160 MiB per extra slot (profile, calibrated from the GTT peaks
+  below). On a dGPU this comes out of the expert bank. CUDA + MTP + N > 1 warns: upstream #30368 / #33673 are open.
+- **Measured** (GSQ-RCO IQ3_XXS, unified, MTP d2 + ngram-simple, ctx 32k, temp 0, 6 chat prompts x 256 tokens, 1 rep):
+
+| users | total t/s | per request t/s | acceptance | GTT peak |
+|---|---|---|---|---|
+| 1 | 86.9 | 89.7 (84-96) | 0.61 | 16.13 GiB |
+| 4 | 103.8 | 26-27 with 4 in flight, 57-59 with 2 | 0.62 | 18.09 GiB |
+
+  - 4 users at once get about 1.2x the throughput of one: decode is bandwidth-bound and MTP already batches 3 tokens, so more sequences add
+    little. Each user sees about 30% of the single-user speed while all 4 are generating.
+  - Correctness: 3 concurrent chats (French capital, Python, a German question) answered correctly in separate slots (0, 1, 2).
+    Greedy outputs differ from a 1-user run (different batch shapes change the summation order); that is expected in llama.cpp.
+- **Total t/s in the server log** (patch 0002, `tools/server/server-context.cpp`, only with `--users` > 1): every 3 s while busy,
+  `total (all slots): generating = K, n_gen = …, tg = … t/s, tg_3s = … t/s`, and when all slots go idle,
+  `total (all slots): busy period done, N tokens generated in T s = X t/s (wall clock, incl. prompts), up to K slots generating at once`.
+  `./ampere.sh bench` copies the busy-period values into `server_total_ts`. Builds `[verified 2026-12-12]`; the log lines are **not yet seen
+  in a run** (the owner's `-np 16` server was running on the old binary, so no second server was started).
+- **Not done:** the 9060 XT (the expert bank shrinks by about 0.65 GiB per extra user at 32k, so single-user speed drops) and the laptop
+  (CUDA bug warning above); DFlash2 with N > 1; RAM used by per-slot context checkpoints (`--ctx-checkpoints 32` per slot, host RAM; not
+  measured, matters on the 32 GB machine); bench with more prompts than 6 for a cleaner 4-wide number.

@@ -32,6 +32,8 @@ def main():
         s.add_argument("--dflash2", nargs="?", const="auto", default=None, metavar="DRAFT_GGUF",
                        help="DFlash2 block drafts instead of MTP (faster on code/math, slower on prose); draft from ./ampere.sh dflash2")
         s.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (1..7, profile default 4)")
+        s.add_argument("--users", type=int, default=1, metavar="N",
+                       help="concurrent conversations (llama-server slots, default 1); each gets its own --ctx of KV, so VRAM/RAM for KV grows N-fold")
         s.add_argument("--moe-cache-cpu-share", type=float, nargs="?", const=0.5, default=None, metavar="F",
                        help="share of expert-cache misses computed on the CPU, 0..1 (no value: 0.5)")
     o = a.parse_args()
@@ -58,7 +60,7 @@ def main():
         plan = make_plan(prof, hw, UserConfig(o.vram_reserve, o.ngram, o.ctx, backend=o.backend, threads=min(6, physical_cores()), mtp=not o.no_mtp, reasoning_effort=o.effort, gpu_mode=not o.no_gpu_mode, unified=not o.no_unified,
             mtp_depth=o.mtp_depth or prof.get("mtp", {}).get("depth_default", 2),
             ubatch=o.ubatch, dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, spec_ngram=o.spec_ngram or prof.get("spec", {}).get("ngram_default", "off"),
-            experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts), o.gguf)
+            experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts, users=o.users), o.gguf)
     except ValueError as e:
         print(f"ampere: {e}", file=sys.stderr); return 1
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +78,7 @@ def main():
     else: print(f"cache: {plan.cache_mib} MiB   env: {plan.env}")
     pl = plan.placement
     print(f"placement: n-gram -> {pl['ngram']}{' (forced)' if pl['ngram_force'] else ''}, experts -> {pl['experts']}{' (forced)' if pl['experts_force'] else ''}")
+    if o.users > 1: print(f"users: {o.users} concurrent conversations, {o.ctx} tokens of context each")
     for w in plan.warnings: print("WARNING:", w)
     print("cmd:", shlex.join(cmd))
     if plan.pinned_gib: print(f"GPU mode: {plan.pinned_gib:.1f} GiB of cold experts pinned in RAM (GTT {hw.gtt_total_gib:.1f} GiB)")
