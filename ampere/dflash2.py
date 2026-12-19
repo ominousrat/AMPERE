@@ -84,6 +84,10 @@ def setup(profile_id, outtype):
     prof = load_profiles()[profile_id]; cfg = prof.get("dflash2", {})
     if not cfg.get("supported"):
         sys.exit(f"profile {profile_id} has no DFlash2 draft")
+    if not cfg.get("repo"):
+        found = find_draft(prof)
+        sys.exit(f"profile {profile_id} has no download recipe: put its draft ({cfg['name']}*.gguf) next to the model"
+                 + (f" (found: {found})" if found else ""))
     out = os.path.join(OUT_DIR, draft_name(cfg, outtype))
     if os.path.exists(out):
         print(f"already there: {out}"); return out

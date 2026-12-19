@@ -320,3 +320,53 @@ class TestUsers(unittest.TestCase):
         with self.assertRaises(ValueError): self.plan(self.DGPU, users=0)
         self.assertTrue(any("#30368" in w for w in self.plan(self.DGPU, users=2, backend="cuda").warnings))
         self.assertFalse(any("#30368" in w for w in self.plan(self.DGPU, users=2).warnings))
+
+
+MUSE_KV = {"general.architecture": "muse-glimmer", "muse-glimmer.block_count": 52}
+
+class TestDense(unittest.TestCase):
+    """Muse-Glimmer-1.5-30B: a dense model larger than the VRAM budget (profile fallback sizes, file not read)."""
+    P = load_profiles()["muse_glimmer_30b"]
+
+    def test_matches_muse(self):
+        self.assertEqual(resolve(MUSE_KV)["identity"]["id"], "muse_glimmer_30b")
+        self.assertEqual(resolve({**MUSE_KV, "muse-glimmer.block_count": 40})["identity"]["id"], "generic")
+
+    def test_ffn_split_keeps_head_on_gpu(self):
+        p = make_plan(self.P, HW, UserConfig(), "m")
+        self.assertNotIn("-cmoe", p.flags); self.assertNotIn("--moe-cache-mib", p.flags)
+        self.assertEqual(p.flags[p.flags.index("-ngl") + 1], "99")
+        ot = p.flags[p.flags.index("-ot") + 1]
+        self.assertTrue(ot.endswith(r")\.ffn_(up|gate|down)\.weight=CPU"))
+        self.assertEqual(p.dense["gpu_layers"] + len(p.dense["cpu_layers"]), 52)
+        self.assertEqual(p.dense["cpu_layers"], list(range(len(p.dense["cpu_layers"]))))   # the first layers go to RAM
+        self.assertTrue(0 < len(p.dense["cpu_layers"]) < 52)
+        # a larger reserve or a draft moves more layers to the CPU; a big card needs no -ot
+        more = make_plan(self.P, HW, UserConfig(vram_reserve_gib=4.0), "m")
+        self.assertGreater(len(more.dense["cpu_layers"]), len(p.dense["cpu_layers"]))
+        big = Hardware("t", 32.0, 1.0, 31.9, 20.0, 8, False, 8192, "", [])
+        self.assertNotIn("-ot", make_plan(self.P, big, UserConfig(), "m").flags)
+
+    def test_dflash2_block_16(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as d:
+            d.truncate(1784 * 2**20)
+            nod = make_plan(self.P, HW, UserConfig(), "m"); d2 = make_plan(self.P, HW, UserConfig(dflash2=d.name), "m")
+            self.assertEqual(d2.flags[d2.flags.index("--spec-draft-n-max") + 1], "4")
+            self.assertGreater(len(d2.dense["cpu_layers"]), len(nod.dense["cpu_layers"]))   # the draft's VRAM comes out of the FFN layers
+            make_plan(self.P, HW, UserConfig(dflash2=d.name, dflash2_n_max=15), "m")
+            with self.assertRaises(ValueError): make_plan(self.P, HW, UserConfig(dflash2=d.name, dflash2_n_max=16), "m")
+            with self.assertRaises(ValueError):   # Qwen's draft keeps block 8
+                make_plan(load_profiles()["qwen4_35b_a3b"], HW, UserConfig(dflash2=d.name, dflash2_n_max=8), "m")
+
+    @unittest.skipUnless(__import__("os").path.isdir("/home/rat/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL"), "Muse model not present")
+    def test_real_file_and_draft(self):
+        from ampere.splits import model_in_dir
+        from ampere.dflash2 import find_draft, check_draft
+        from ampere.planner.plan import gguf_sizes
+        d = "/home/rat/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL"
+        m = model_in_dir(d); self.assertTrue(m.endswith("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"))
+        g = gguf_sizes(m); self.assertEqual(len(g["dense_ffn"]), 52)
+        self.assertAlmostEqual(sum(g["dense_ffn"].values()) / 2**30, 10.86, delta=0.01)
+        draft = find_draft(self.P, m); self.assertTrue(draft and "dflash" in draft)
+        self.assertEqual(check_draft(self.P, draft), [])

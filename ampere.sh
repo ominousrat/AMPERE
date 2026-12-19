@@ -20,7 +20,7 @@
 #
 # Options for run/plan (see README): --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
 #                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
-# Model: the first argument ending in .gguf, else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
+# Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with
 # patches/0002-*.patch. The sync is two-way and runs before every build:
@@ -134,7 +134,7 @@ build() {
 
 find_model() {
     local prev=""
-    for a in "$@"; do [[ $a == *.gguf && $prev != --dflash2 ]] && { echo "$a"; return; }; prev=$a; done
+    for a in "$@"; do [[ ($a == *.gguf || ( -d $a && -n $(ls "$a"/*.gguf 2>/dev/null) )) && $prev != --dflash2 ]] && { echo "$a"; return; }; prev=$a; done
     [ -n "${AMPERE_MODEL:-}" ] && { echo "$AMPERE_MODEL"; return; }
     local m
     m=$(ls "$HOME"/models/*-00001-of-*.gguf "$HOME"/Documents/model/*/*-00001-of-*.gguf 2>/dev/null | head -1 || true)

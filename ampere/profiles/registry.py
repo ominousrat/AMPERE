@@ -40,6 +40,7 @@ def score(profile, kv):
     s = 0.5
     if m.get("min_experts") and expert_count(kv, arch) >= m["min_experts"]: s += 0.25
     if m.get("expert_used") and kv.get(f"{arch}.expert_used_count") == m["expert_used"]: s += 0.25
+    if m.get("block_count") and kv.get(f"{arch}.block_count") == m["block_count"]: s += 0.5   # dense models: no expert keys to match
     return s
 
 def resolve(kv):

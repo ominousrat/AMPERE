@@ -1,0 +1,57 @@
+schema_version = 1
+# Muse-Glimmer-1.5-30B: a DENSE 28B model (no experts, no MTP block, no n-gram table). Checked against
+# Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf with tools/gguf_dump.py, 2026-12-19:
+#   52 blocks, n_embd 6656, n_ff 19968, 32 q heads / 2 kv heads x 128, vocab 202048, sliding window 2048 on 3 of every 4 layers
+#   (13 full-attention layers), final logit softcap 20. Q4_K_XL: 14.60 GiB = FFN 10.86 + attention/norms 2.33 + output 0.70 + token_embd 0.70.
+# On a 16 GB card that does not fit next to the 2.5 GiB desktop reserve, so the planner keeps attention, output head, KV and the draft
+# on the GPU and puts as many whole FFN blocks (214 MiB each) as fit there; the rest run on the CPU (planner: plan_dense).
+[identity]
+id = "muse_glimmer_30b"
+display = "Muse-Glimmer-1.5-30B (dense)"
+tier = "supported"            # runs with planned offload; no AMPERE-specific kernels or caches
+
+[match]
+architecture = "muse-glimmer"
+block_count = 52
+
+[dense]
+# fallbacks for when the GGUF can't be read (UD-Q4_K_XL values); the planner reads the real sizes from the file
+layers = 52
+ffn_gib_per_layer = 0.2089
+fixed_gpu_gib = 3.03          # attention + norms + output head (token_embd stays on the host)
+
+[mtp]
+supported = false
+
+[spec]
+ngram_default = "off"         # not measured on this model
+
+[looping]
+supported = false
+
+[thinking]
+# the template has no "off": reasoning_effort maps to a reasoning strength of 8 / 32 / 256 / 512 (default xhigh)
+reasoning_effort = ["xhigh", "high", "medium", "low"]
+
+[memory]
+kv_default = "q8_0"
+kv_elems_per_token = 6656     # 13 full-attention layers x 2 kv heads x 128 x (K + V)
+kv_fixed_gib = 0.06           # per slot: 39 sliding-window layers x 512 x (2048 + ubatch) elements, q8_0
+overhead_gib = 0.8            # compute buffers (the 202k-vocab logits alone are 395 MiB at -ub 512) + slack; calibrate from the log
+slot_extra_mib = 64
+
+[prefill]
+ubatch_default = 512
+
+[dflash2]
+# draft: dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf (architecture dflash with the DFlash2 candidate selector), 1.74 GiB, block 16,
+# taps target layers [2, 14, 26, 38, 50]. No download recipe: the owner supplies the file next to the model.
+supported = true
+name = "dflash-Muse-Glimmer-1.5-30B"
+target_layers = [2, 14, 26, 38, 50]
+block_size = 16
+n_max_default = 4            # measured 2026-12-19, 9060 XT, 6 chat prompts x 256, temp 0: no draft 10.2 t/s; n2 14.2 (acc 0.63),
+                             # n3 15.1 (0.52), n4 15.1 (0.45), n7 13.4 (0.29), n15 11.8 (0.14)
+n_ubatch = 128
+ctx_gib = 0.35                # draft KV (sliding window) + compute (202k-vocab selector) + feature buffer; calibrate from the log
+kv_mib_per_seq = 40

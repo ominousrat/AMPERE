@@ -124,7 +124,7 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 - `--no-gpu-mode` switches to upstream's dynamic cache.
 - `--moe-cache-cpu-share [F]` computes this share (0–1, 0.5 if no value) of expert-cache misses on the CPU. It was slower in every test so far.
 - `--port N` sets the server port (default 8080).
-- `--effort off|low|high|xhigh` sets the thinking effort.
+- `--effort off|low|high|xhigh` sets the thinking effort (`off` turns reasoning off; any other value is also passed as the server's default `reasoning_effort` template argument).
 - `--vram-reserve GiB` sets the VRAM left free for the desktop (default 2.5, 0.5 on cards up to 8 GiB).
 
 Use `plan` instead of `run` to print the command without starting it.
@@ -185,6 +185,30 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 - Speed on the IQ4_XS + q4_K-dense file (6 prompts, 400 tokens): through `ampere run` with thinking on, **94–96 t/s vs 89–92 for MTP**. Without thinking it's a tie on average (89.6 vs 88.7 t/s), with a big split by task: code and math 105–115 t/s (MTP 87–99), prose 66–90 (MTP 81–93).
 - It needs 0.66 GiB of VRAM against MTP's 0.41, so the expert bank is about 256 MiB smaller. It replaces MTP; n-gram drafting still runs first.
 - It needs a build with patch 0002 (`ampere.sh` always applies it; run on Vulkan and CUDA, not tested on HIP), which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
+
+## Muse-Glimmer-1.5-30B (dense)
+
+Muse-Glimmer-1.5-30B is a dense 28B model with no experts, so the expert cache does not apply. Point `run` at the model folder:
+
+```bash
+./ampere.sh run ~/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL --dflash2     # DFlash2 draft (dflash-Muse-Glimmer-*.gguf) found in the same folder
+./ampere.sh run ~/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL               # without the draft
+```
+
+- **Placement:** the Q4_K_XL file (14.6 GiB) does not fit in VRAM next to the 2.5 GiB reserve. The planner keeps the attention weights, the output head,
+  the KV cache and the draft on the GPU. It also puts as many whole FFN blocks (214 MiB each) there as fit, and runs the rest on the CPU (`-ot ...=CPU`).
+  On the RX 9060 XT that is 38 of 52 layers without the draft and 28 with it. `plan` prints the split.
+- **Speed** (RX 9060 XT, Vulkan, 6 chat prompts × 256 tokens, temp 0, 1 run each, 2026-12-19):
+
+  | | no draft | DFlash2 n2 | n3 | **n4 (default)** | n7 | n15 |
+  |---|---|---|---|---|---|---|
+  | t/s | 10.2 | 14.2 | 15.1 | **15.1** | 13.4 | 11.8 |
+  | draft acceptance | – | 0.63 | 0.52 | 0.45 | 0.29 | 0.14 |
+
+  The draft's block is 16, so `--dflash2-n-max` takes 1–15. VRAM peak 12.8–13.0 GiB of 15.9.
+- **Thinking:** the template always reasons, and has no "off". `--effort low|medium|high|xhigh` sets the server's default reasoning strength
+  (default xhigh).
+- There is no download recipe for this draft (`./ampere.sh dflash2` is for Qwen4); keep the draft GGUF next to the model.
 
 ## Re-quantizing to 4 bit
 

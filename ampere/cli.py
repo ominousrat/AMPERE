@@ -1,7 +1,7 @@
 """ampere CLI:  python3 -m ampere profile list | profile check <gguf> | plan <gguf> [--backend ..] | run <gguf> ..."""
-import argparse, os, shlex, subprocess, sys
+import argparse, json, os, shlex, subprocess, sys
 from ampere.hw.detect import detect, physical_cores
-from ampere.splits import resolve_split
+from ampere.splits import resolve_split, model_in_dir
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
 from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_ctx, DEVICES
 
@@ -40,6 +40,7 @@ def main():
     if o.cmd == "profile" and o.action == "list":
         for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
         return 0
+    if o.gguf and os.path.isdir(o.gguf): o.gguf = model_in_dir(o.gguf)
     if o.cmd != "profile": o.gguf = resolve_split(o.gguf)
     kv = read_gguf_kv(o.gguf); prof = resolve(kv)
     if o.cmd == "profile":
@@ -69,15 +70,22 @@ def main():
         if "--moe-cache-mib" not in plan.flags: print("--moe-cache-cpu-share needs the expert cache, which this plan does not use (unified mode or --experts vram)", file=sys.stderr); return 1
         plan.flags += ["--moe-cache-cpu-share", str(o.moe_cache_cpu_share)]
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
-    mode = "" if prof["identity"]["tier"] == "optimized" else "  [Unoptimized / Generic Mode]"
+    if o.effort and o.effort != "off" and o.effort in prof.get("thinking", {}).get("reasoning_effort", []):
+        cmd += ["--chat-template-kwargs", json.dumps({"reasoning_effort": o.effort})]   # server default; requests can still override it
+    mode = "  [Unoptimized / Generic Mode]" if prof["identity"]["tier"] == "generic" else ""
     print(f"profile: {prof['identity']['display']}{mode}")
     if plan.unified:
         u = plan.unified
         print(f"gpu: {hw.gpu_name}\nunified memory: {u['need']:.1f} GiB on the iGPU ({u['from_carve']:.1f} carve-out + {u['from_sys']:.1f} GTT of {u['gtt_free']:.1f} free), "
               f"{u['host']:.1f} GiB host-side; RAM left {u['ram_left']:.1f} GiB after reserve + OS   env: {plan.env}")
+    elif plan.dense:
+        d = plan.dense; n = d["gpu_layers"] + len(d["cpu_layers"])
+        print(f"dense model: FFN of {d['gpu_layers']}/{n} layers on the GPU ({d['gpu_gib']:.1f} GiB of weights in VRAM), "
+              f"{len(d['cpu_layers'])} in RAM on the CPU ({d['cpu_gib']:.1f} GiB)   env: {plan.env}")
     else: print(f"cache: {plan.cache_mib} MiB   env: {plan.env}")
     pl = plan.placement
-    print(f"placement: n-gram -> {pl['ngram']}{' (forced)' if pl['ngram_force'] else ''}, experts -> {pl['experts']}{' (forced)' if pl['experts_force'] else ''}")
+    if not prof.get("dense"):
+        print(f"placement: n-gram -> {pl['ngram']}{' (forced)' if pl['ngram_force'] else ''}, experts -> {pl['experts']}{' (forced)' if pl['experts_force'] else ''}")
     if o.users > 1: print(f"users: {o.users} concurrent conversations, {o.ctx} tokens of context each")
     for w in plan.warnings: print("WARNING:", w)
     print("cmd:", shlex.join(cmd))

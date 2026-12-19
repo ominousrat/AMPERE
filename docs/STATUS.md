@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-12 (several users at once: `--users N`, Vulkan kernels for 9-64 token steps, prompt chunking; committed as aee0b77 on main, not pushed: no GitHub credentials on this machine)
+**Last updated:** 2026-12-19 (Muse-Glimmer-1.5-30B dense model + its DFlash2 draft; not committed yet)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -509,3 +509,21 @@ With everything on (kernels too), 4 users mixed: short 39 t/s, wait 16 s; long 2
   prompt chunks). Default chosen for the stated goal; raise the chunk or share to favour long prompts.
 - Not done: the 9060 XT and CUDA (the kernel changes are Vulkan-only; the split and mat-vec-id thresholds were tuned on gfx1151 only);
   a DFlash2 version of the MTP cap; repeat runs (all single).
+
+### Muse-Glimmer-1.5-30B (dense) + its DFlash2 draft (2026-12-19)
+Owner: "make sure i can use muse 1.5 from /home/rat/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL too, i also have the dflash2 there". `[verified 2026-12-19, RX 9060 XT]`
+- **The files** (`tools/gguf_dump.py`): `muse-glimmer`, a dense 28B model (52 blocks, n_embd 6656, 2 kv heads, iSWA with 13 full-attention
+  layers, vocab 202k), 14.60 GiB (FFN 10.86, attention 2.33, output 0.70, token_embd 0.70). The draft `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
+  is architecture `dflash` with the DFlash2 candidate selector (block 16, taps layers 2/14/26/38/50, 1.74 GiB). Pin 4066b9d supports both
+  without engine changes.
+- **Before:** the generic profile planned `-ngl 99 -cmoe`, which would put all 14.6 GiB on the card, breaking the 2.5 GiB reserve, and `--dflash2` was refused.
+- **Changes:** profile `profiles/muse_glimmer_30b` (tier `supported`, matched on arch + 52 blocks); planner `plan_dense` for `[dense]` profiles
+  on a dGPU: `-ngl 99` plus `-ot blk.(0..K-1).ffn_(up|gate|down).weight=CPU`, K from the real tensor sizes, so the output head stays on the GPU;
+  DFlash2 n_max limit from the profile's `block_size` (Qwen keeps 8); `run|plan <folder>` picks the model GGUF in a folder (ampere.sh too);
+  `--effort` other than off is passed as `--chat-template-kwargs {"reasoning_effort": ...}` (this also applies to Qwen now);
+  `ampere.dflash2 setup` refuses profiles with no download recipe. 4 new tests (41 pass).
+- **Measured** (`ampere.bench.ab`, 6 chat prompts x 256, temp 0, 1 rep): no draft 10.2 t/s (38/52 FFN layers on the GPU, VRAM peak 12.81 GiB);
+  DFlash2 (28/52 on the GPU) n2 14.2 / n3 15.1 / **n4 15.1 (default)** / n7 13.4 / n15 11.8 t/s, acceptance 0.63 / 0.52 / 0.45 / 0.29 / 0.14.
+  VRAM peaks 12.8-13.0 GiB, plus one at 13.8 GiB during the n2 run. Planned use was about 0.4 GiB above actual, so `overhead_gib` 0.8 is conservative. The 13.8 peak was most likely the desktop growing; that is what the reserve is for.
+- Greedy outputs differ between configs (different batch shapes), as with Qwen. Chat answers checked by hand: correct.
+- **Not done:** long context / prefill, ubatch > 512, ngram-simple, HIP, the CPU thread count (`-t 6`), lowering `overhead_gib` to fit one more layer.

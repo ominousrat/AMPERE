@@ -33,6 +33,7 @@ class EnginePlan:
     cache_mib: int = 0; warnings: list[str] = field(default_factory=list); pinned_gib: float = 0.0
     unified: dict | None = None      # unified-memory budget (GiB), set only on an APU
     placement: dict = field(default_factory=dict)   # {"ngram": mode, "experts": mode, "ngram_force": bool, "experts_force": bool}
+    dense: dict | None = None        # dense model on a dGPU: FFN layers on the GPU / in RAM (plan_dense)
 
 DEVICES = {"cuda": "CUDA0", "hip": "ROCm0", "vulkan": "Vulkan0"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
@@ -115,9 +116,12 @@ def gguf_sizes(model_path, ngram_tensor="per_layer_token_embd.weight"):
     except (OSError, struct.error, UnicodeDecodeError):
         return None
     if n_block is None: return None
-    r = dict(trunk_experts=0, all_experts=0, ngram=0, token_embd=0, total=0, n_trunk=n_block - n_nextn, n_expert=n_expert)
+    r = dict(trunk_experts=0, all_experts=0, ngram=0, token_embd=0, total=0, n_trunk=n_block - n_nextn, n_expert=n_expert,
+             n_block=n_block, dense_ffn={})
     for name, size in sizes:
         r["total"] += size
+        d = re.match(DENSE_FFN_RE, name)
+        if d: r["dense_ffn"][int(d.group(1))] = r["dense_ffn"].get(int(d.group(1)), 0) + size
         m = re.match(r"blk\.(\d+)\.ffn_\w+_exps\.weight$", name)
         if m:
             r["all_experts"] += size
@@ -125,6 +129,8 @@ def gguf_sizes(model_path, ngram_tensor="per_layer_token_embd.weight"):
         elif name == ngram_tensor: r["ngram"] += size
         elif name == "token_embd.weight": r["token_embd"] += size
     return r
+
+DENSE_FFN_RE = r"blk\.(\d+)\.ffn_(up|gate|down)\.weight$"   # a dense model's FFN matrices (MoE files: shared expert only, not used)
 
 def routed_experts_gib_from_gguf(model_path):
     """Trunk routed experts in GiB (see gguf_sizes), None if unknown."""
@@ -273,6 +279,38 @@ def resolve_placement(profile, hw, cfg):
 def ngram_gib_of(sizes):
     return sizes["ngram"] / 2**30 if sizes and sizes.get("ngram") else 10.8   # 10.8: the Qwen4 table when the file can't be read
 
+def is_dense(profile):
+    """A dense model (profile [dense]): no routed experts, so no expert cache. What does not fit in VRAM is whole FFN blocks in RAM."""
+    return bool(profile.get("dense"))
+
+def plan_dense(profile, hw, cfg, sizes, p):
+    """dGPU, dense model: attention, norms, output head, KV and the draft always on the GPU (-ngl 99); the FFN matrices (about 80% of
+    the weights) of as many layers as fit go there too, the rest stay in RAM and run on the CPU (-ot ...=CPU). That keeps the 0.7 GiB
+    output head, which a plain -ngl N would leave on the CPU, on the GPU. Sizes come from the file; without it, all layers on the GPU
+    is not assumed: the profile's [dense] fallbacks are used."""
+    mem, d = profile.get("memory", {}), profile["dense"]
+    ub = cfg.ubatch or default_ubatch(profile, hw)
+    ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
+    if sizes and sizes["dense_ffn"]:
+        ffn = sizes["dense_ffn"]; fixed = (sizes["total"] - sum(ffn.values()) - sizes["token_embd"]) / 2**30
+    else:
+        n = d["layers"]; ffn = {i: d["ffn_gib_per_layer"] * 2**30 for i in range(n)}; fixed = d["fixed_gpu_gib"]
+    kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type) + mem.get("kv_fixed_gib", 0.0) * cfg.users
+    other = mem.get("overhead_gib", 0.7) + ub_extra + spec_gib(profile, cfg) + extra_slots_gib(profile, cfg) + (CUDA_EXTRA_GIB if cfg.backend == "cuda" else 0.0)
+    budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - fixed - kv - other
+    layers = sorted(ffn)
+    on_gpu, left = [], budget * 2**30
+    for i in reversed(layers):    # the last layers first: the CPU part then runs as one block at the start of the graph
+        if ffn[i] > left: break
+        on_gpu.append(i); left -= ffn[i]
+    cpu = [i for i in layers if i not in on_gpu]
+    p.dense = dict(gpu_layers=len(on_gpu), cpu_layers=cpu, cpu_gib=round(sum(ffn[i] for i in cpu) / 2**30, 2),
+                   gpu_gib=round(fixed + sum(ffn[i] for i in on_gpu) / 2**30, 2), budget_gib=round(budget, 2))
+    if budget < 0:
+        p.warnings.append(f"VRAM too small even for attention + output head + KV at ctx={cfg.ctx} ({-budget:.1f} GiB short); reduce --ctx"
+                          + (" or drop the draft" if cfg.dflash2 else ""))
+    if hw.vram_used_gib > 3.0: p.warnings.append(f"other processes use {hw.vram_used_gib:.1f} GiB of VRAM: fewer FFN layers fit on the GPU")
+
 def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     p = EnginePlan(); mem = profile.get("memory", {})
     if cfg.users < 1: raise ValueError("--users must be at least 1")
@@ -291,6 +329,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         if (cfg.ngram_mode == "vram" or cfg.experts_mode == "vram") and (b["gtt_left"] < 0 or b["ram_left"] < 0):
             no_fit("ngram" if cfg.ngram_mode == "vram" else "experts", f"unified memory: {b['need']:.1f} GiB do not fit in GPU-mappable memory",
                    cfg.ngram_force if cfg.ngram_mode == "vram" else cfg.experts_force)
+    elif cfg.backend != "cpu" and is_dense(profile):
+        plan_dense(profile, hw, cfg, sizes, p)
     elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
         dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type)
@@ -331,7 +371,11 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     if experts in ("ssd", "vram") and cfg.experts_force: evict.append(EXPERTS_RE)
     if cfg.backend == "cpu": f += ["-ngl", "0"]
     else:
-        if experts == "vram": f += ["-ngl", "99"]
+        if is_dense(profile):
+            f += ["-ngl", "99"]
+            if p.dense and p.dense["cpu_layers"]:   # the first K layers' FFN in RAM (computed there), everything else on the GPU
+                f += ["-ot", r"blk\.(" + "|".join(map(str, p.dense["cpu_layers"])) + r")\.ffn_(up|gate|down)\.weight=CPU"]
+        elif experts == "vram": f += ["-ngl", "99"]
         elif unified: f += ["-ngl", "99", "-cmoe"]
         else: f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         if cfg.backend == "cuda": p.env["CUDA_VISIBLE_DEVICES"] = "0"
@@ -371,7 +415,8 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         d2 = profile.get("dflash2", {})
         if not d2.get("supported"): raise ValueError(f"profile {profile['identity']['id']} has no DFlash2 draft")
         n_max = cfg.dflash2_n_max or d2.get("n_max_default", 4)
-        if not 1 <= n_max <= 7: raise ValueError("DFlash2 n_max must be 1..7 (block size 8)")
+        block = d2.get("block_size", 8)
+        if not 1 <= n_max <= block - 1: raise ValueError(f"DFlash2 n_max must be 1..{block - 1} (block size {block})")
         f += ["-md", cfg.dflash2, "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(n_max),
               "--spec-draft-n-ubatch", str(d2.get("n_ubatch", 128))]
         if cfg.backend != "cpu": f += ["-ngld", "99", "-devd", DEVICES[cfg.backend]]

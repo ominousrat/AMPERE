@@ -20,3 +20,11 @@ def resolve_split(path, out_root="~/models-ampere"):
         if os.path.islink(link): os.remove(link)
         os.symlink(target, link)
     return os.path.join(out, os.path.basename(path))
+
+def model_in_dir(d):
+    """A model folder (e.g. ~/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL): its first shard or largest GGUF that is not a draft (dflash)."""
+    files = [f for f in glob.glob(os.path.join(glob.escape(d), "*.gguf")) if not os.path.islink(f) or os.path.exists(f)]
+    models = [f for f in files if read_gguf_kv(f).get("general.architecture") != "dflash"]
+    firsts = [f for f in models if "-00001-of-" in f]
+    if not (firsts or models): raise SystemExit(f"error: no model GGUF in {d}")
+    return sorted(firsts)[0] if firsts else max(models, key=os.path.getsize)
