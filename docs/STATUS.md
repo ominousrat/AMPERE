@@ -1,8 +1,45 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-20 (Qwen3.5-0.8B dense profile; generic dense models no longer get MoE flags)
+**Last updated:** 2026-12-20 (branch custom-engine: native engine with batched WMMA prefill, see the first section)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Branch `custom-engine`: native engine, no llama.cpp at runtime (2026-12-20, ADR-0003)
+
+Owner request: "write a custom setup with a custom kernel from scratch … do NOT use llama.cpp … keep all features". `ampere run` defaults to `--backend native` (engine/ plus ampere/native/). The llama.cpp backends remain available as legacy fallbacks.
+
+**Measurements** [verified 2026-12-20, RX 9060 XT, all agent-measured]:
+
+| Test | File | Result |
+|---|---|---|
+| Decode | AMPERE q4_K re-quant | 71.5 t/s greedy, 94% expert-cache hits |
+| Decode | stock UD-IQ4_XS | 57–61 t/s |
+| Decode | stock UD-Q4_K_M | 58 t/s (38 before the per-layer expert-size fix) |
+| Decode at about 3.6k context | stock UD-IQ4_XS | 45–52 t/s |
+| Prefill, batched WMMA, ubatch 1024 (the new default) | stock UD-IQ4_XS | about 1000 t/s at 1–4k tokens; 802 t/s for a cold 3.5k chat prompt |
+| Prefill, old token-by-token path | stock UD-IQ4_XS | 67 t/s |
+| Prefill, ubatch 512 | stock UD-IQ4_XS | about 650 t/s |
+| Prefill, ubatch 2048 | stock UD-IQ4_XS | about 1030 t/s, but costs 0.7 GiB of expert bank |
+
+- **Accuracy:**
+  - Decode megakernel against the fp32 reference (`tools/engine_ref.py`): max |Δlogit| 7e-4.
+  - Batched prefill against token-by-token: identical arg-max, top-8 and 16-token greedy continuation. KL 1e-4 to 2e-3 (f16 operands), which the owner accepted.
+- **Front end:** tokenizer matches the HF tokenizer on 5,000 fuzz strings. Chat template, reasoning split, tool calls, streaming, /completion, /tokenize and /stats were all tested.
+- **Unit tests:** 56 of 56 pass.
+
+**Missing compared with the llama.cpp path (the work list, in order):**
+1. **Speculation (MTP, n-gram, DFlash2).**
+   - The batched path is too slow to verify drafts: 2 tokens take 31 ms and 4 take 43 ms, against 18 ms for one step.
+   - A skinny one-wave-per-row kernel was slower still and was removed.
+   - It needs a multi-token megakernel, or the verify tokens run inside the decode megakernel, plus GDN/conv/PLE state snapshots for rollback (`gdn_rec` already supports per-token snapshots).
+2. QSA sparse attention. The engine uses full attention, so it is exact only below 2048 tokens of context [unverified how much quality changes above that].
+3. Further prefill gains.
+   - At ubatch 1024: MoE about 520 ms, partly PCIe streaming of the pinned experts; dense 190–290 ms; GDN 158 ms (sequential per token); hc 78 ms.
+   - Options: chunked GDN, and keeping hot experts resident for prefill.
+4. KV quantization; multiple users.
+5. PLE n-gram host page faults: about 0.3–2.3 ms per decode step.
+6. IQ1/IQ2/IQ3 quant types. Other models: qwen35 0.8B, Muse Glimmer, NemoChonk.
+7. Vulkan, CUDA and gfx1151 ports.
 
 ## Current state (read this first; the sections below are a chronological log)
 
