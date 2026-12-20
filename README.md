@@ -104,6 +104,7 @@ Requirements: Python 3.10 or newer, plus Vulkan headers, SPIR-V headers and shad
 `ampere run` options:
 - `--backend vulkan|cuda|hip|cpu` picks the build (default: CUDA on NVIDIA, else Vulkan).
 - `--ctx N` sets the context length.
+- `--kv-type-k` and `--kv-type-v` (`f16|q8_0|q4_0`, default `q8_0`) set the K and V cache types. Give only one and it sets both. `f16` doubles the KV memory, `q4_0` halves it at some quality cost; the planner sizes VRAM for the chosen types. To save memory, quantize V before K: `--kv-type-k q8_0 --kv-type-v q4_0` keeps most of q8_0's quality, because K errors are amplified by the softmax and V errors average out. Only the attention layers have a KV cache; the recurrent state of linear-attention layers is not affected.
 - `--users N` (default 1) serves N conversations at once, each with its own `--ctx` of context. Each extra user costs about 0.72 GiB at ctx 32k.
   See [Several users at once](#several-users-at-once).
 - `--mtp-depth N` (1–8) or `--no-mtp` controls MTP.

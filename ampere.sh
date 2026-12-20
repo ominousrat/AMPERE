@@ -18,7 +18,7 @@
 #   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
+# Options for run/plan (see README): --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --kv-type-k/--kv-type-v f16|q8_0|q4_0  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
 #                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
 # Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #

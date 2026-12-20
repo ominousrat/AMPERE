@@ -9,7 +9,8 @@ class UserConfig:
     vram_reserve_gib: float = 2.5
     ngram_mode: str = "ssd"          # auto | vram | ram | ssd: where the n-gram table lives (see PLACEMENT below; auto = the profile's default_mode)
     ctx: int = 32768
-    kv_type: str = "q8_0"
+    kv_type_k: str = "q8_0"          # -ctk; K is the more precision-sensitive half (softmax amplifies score errors)
+    kv_type_v: str = "q8_0"          # -ctv
     mtp: bool = True
     mtp_depth: int = 2
     ubatch: int = 0                  # -ub; 0 = the profile's default. Bigger = faster prompt processing, more VRAM for compute
@@ -38,12 +39,13 @@ class EnginePlan:
 DEVICES = {"cuda": "CUDA0", "hip": "ROCm0", "vulkan": "Vulkan0"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
 
-def kv_gib(profile, ctx, kv_type):
+def kv_gib(profile, ctx, kv_type, kv_type_v=None):
     """KV of the main context. The profile gives the cached elements per token over all attention layers (qwen4exp, measured
     2026-12-05: 10 layers x (1024 compressed K/V + 256 indexer) = 12800; llama-server logged 340 + 85 MiB at 32k, q8_0).
     Without that, the old conservative estimate (10 layers x 2 x 2 heads x 256, no compression credit)."""
     per_tok = profile.get("memory", {}).get("kv_elems_per_token", 10 * 2 * 2 * 256)
-    return per_tok * ctx * KV_BYTES[kv_type] / 2**30
+    bytes_per_elem = (KV_BYTES[kv_type] + KV_BYTES[kv_type_v or kv_type]) / 2   # K and V cache equal element counts
+    return per_tok * ctx * bytes_per_elem / 2**30
 
 def dflash2_gib(profile, draft_path):
     """DFlash2 draft: its weights (file size) + KV, compute, the target feature buffer and the capture outputs (profile ctx_gib)."""
@@ -234,7 +236,7 @@ def plan_unified(profile, hw, cfg, sizes, p, experts_gpu=True, ngram_gpu=False, 
     exp_gib = sizes["all_experts"] / 2**30 if sizes else mem.get("routed_experts_gib", 0.0) * 41 / 40
     ng_gib = ngram_gib_of(sizes)
     weights = gpu_weights_gib(profile, sizes) - (0.0 if experts_gpu else exp_gib) + (ng_gib if ngram_gpu else 0.0)
-    need = weights + kv_gib(profile, slots_ctx(cfg), cfg.kv_type) + mem.get("overhead_gib", 0.7) + ub_extra + spec
+    need = weights + kv_gib(profile, slots_ctx(cfg), cfg.kv_type_k, cfg.kv_type_v) + mem.get("overhead_gib", 0.7) + ub_extra + spec
     if ngram_host is None: ngram_host = cfg.ngram_mode == "ram"
     host = (sizes["token_embd"] / 2**30 if sizes else 0.0) + (ng_gib if ngram_host else 0.0) + (exp_gib if experts_host else 0.0)
     b = p.unified = unified_budget(hw, need, host, cfg.vram_reserve_gib)
@@ -297,7 +299,7 @@ def plan_dense(profile, hw, cfg, sizes, p):
         ffn = sizes["dense_ffn"]; fixed = (sizes["total"] - sum(ffn.values()) - sizes["token_embd"]) / 2**30
     else:
         n = d["layers"]; ffn = {i: d["ffn_gib_per_layer"] * 2**30 for i in range(n)}; fixed = d["fixed_gpu_gib"]
-    kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type) + mem.get("kv_fixed_gib", 0.0) * cfg.users
+    kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type_k, cfg.kv_type_v) + mem.get("kv_fixed_gib", 0.0) * cfg.users
     other = mem.get("overhead_gib", 0.7) + ub_extra + spec_gib(profile, cfg) + extra_slots_gib(profile, cfg) + (CUDA_EXTRA_GIB if cfg.backend == "cuda" else 0.0)
     budget = hw.vram_total_gib - hw.vram_used_gib - cfg.vram_reserve_gib - fixed - kv - other
     layers = sorted(ffn)
@@ -335,7 +337,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         plan_dense(profile, hw, cfg, sizes, p)
     elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
-        dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type)
+        dense = dense_vram_gib(profile, sizes); kv = kv_gib(profile, slots_ctx(cfg), cfg.kv_type_k, cfg.kv_type_v)
         ub = cfg.ubatch or default_ubatch(profile, hw)
         ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
         spec = spec_gib(profile, cfg) + extra_slots_gib(profile, cfg)
@@ -356,7 +358,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     # -np = --users (default 1: one local user, all VRAM beyond one slot goes to the expert cache). -c is the total over the slots;
     # without -kvu llama.cpp gives each slot -c / -np, i.e. --ctx each
     ub = cfg.ubatch or default_ubatch(profile, hw)
-    f = ["-m", model_path, "-np", str(cfg.users), "-t", str(cfg.threads), "-c", str(slots_ctx(cfg)), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type, "-ctv", cfg.kv_type, "--load-mode", "mmap"]
+    f = ["-m", model_path, "-np", str(cfg.users), "-t", str(cfg.threads), "-c", str(slots_ctx(cfg)), "-b", str(max(2048, ub)), "-ub", str(ub), "-fa", "on", "-ctk", cfg.kv_type_k, "-ctv", cfg.kv_type_v, "--load-mode", "mmap"]
     f += ["--lazy-mode", "on" if ngram == "ssd" else "off"]
     lock, evict = [], []    # tensor regexes for LLAMA_AMPERE_PLACE_LOCK / _EVICT (patch 0002)
     if ngram == "ram":
