@@ -1,0 +1,88 @@
+"""ctypes binding of the native engine (engine/build/libampere_engine.so). No llama.cpp involved."""
+import ctypes, os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LIB = os.path.join(ROOT, "engine", "build", "libampere_engine.so")
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class Engine:
+    def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
+        # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
+        os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
+        os.environ.setdefault("ROCR_VISIBLE_DEVICES", "0")
+        for k, v in (env or {}).items():
+            os.environ[k] = str(v)
+        path = lib or LIB
+        if not os.path.exists(path):
+            raise EngineError(f"{path} is missing: build it with ./ampere.sh engine-build")
+        L = self.lib = ctypes.CDLL(path)
+        vp, c_int, c_float, c_double = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_double
+        L.ae_load.restype = vp; L.ae_load.argtypes = [ctypes.c_char_p, c_int, c_double]
+        L.ae_step.restype = c_int; L.ae_step.argtypes = [vp, c_int, c_int]
+        L.ae_logits.restype = ctypes.POINTER(c_float); L.ae_logits.argtypes = [vp]
+        L.ae_n_vocab.restype = c_int; L.ae_n_vocab.argtypes = [vp]
+        L.ae_n_past.restype = c_int; L.ae_n_past.argtypes = [vp]
+        L.ae_n_ctx.restype = c_int; L.ae_n_ctx.argtypes = [vp]
+        L.ae_reset.argtypes = [vp]; L.ae_free.argtypes = [vp]
+        L.ae_topk.restype = c_int
+        L.ae_topk.argtypes = [vp, c_int, c_float, ctypes.POINTER(c_int), ctypes.POINTER(c_float), ctypes.POINTER(c_float)]
+        L.ae_state_save.restype = c_int; L.ae_state_save.argtypes = [vp, c_int]
+        L.ae_state_load.restype = c_int; L.ae_state_load.argtypes = [vp, c_int]
+        L.ae_stats.argtypes = [vp, ctypes.POINTER(c_double)]
+        L.ae_info.argtypes = [vp, ctypes.POINTER(c_double)]
+        self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
+        if not self.e:
+            raise EngineError("ae_load failed (see the log above)")
+        self.n_vocab = L.ae_n_vocab(self.e)
+        self.n_ctx = L.ae_n_ctx(self.e)
+        self._ids = (c_int * 64)(); self._lg = (c_float * 64)(); self._lse = c_float()
+
+    # one token; returns the greedy next token when want_logits, else -1
+    def step(self, tok, want_logits=True):
+        r = self.lib.ae_step(self.e, int(tok), 1 if want_logits else 0)
+        if r < -1:
+            raise EngineError("ae_step failed (see the log above)")
+        return r
+
+    def logits(self):
+        import numpy as np
+        p = self.lib.ae_logits(self.e)
+        return np.ctypeslib.as_array(p, shape=(self.n_vocab,)).copy()
+
+    def topk(self, k, temp):
+        n = self.lib.ae_topk(self.e, int(k), float(temp), self._ids, self._lg, ctypes.byref(self._lse))
+        if n < 0:
+            raise EngineError("ae_topk failed")
+        return list(self._ids[:n]), list(self._lg[:n]), self._lse.value
+
+    def n_past(self):
+        return self.lib.ae_n_past(self.e)
+
+    def reset(self):
+        self.lib.ae_reset(self.e)
+
+    def save(self, slot=0):
+        return self.lib.ae_state_save(self.e, slot)
+
+    def load(self, slot=0):
+        return self.lib.ae_state_load(self.e, slot)
+
+    def stats(self):
+        a = (ctypes.c_double * 6)()
+        self.lib.ae_stats(self.e, a)
+        return {"expert_hits": int(a[0]), "expert_misses": int(a[1]), "promotions": int(a[2]), "steps": int(a[3]),
+                "bank_experts": int(a[4]), "cold_experts": int(a[5])}
+
+    def info(self):
+        a = (ctypes.c_double * 5)()
+        self.lib.ae_info(self.e, a)
+        return {"dense_gib": a[0], "bank_gib": a[1], "cold_gib": a[2], "hot_experts": int(a[3]), "cold_experts": int(a[4])}
+
+    def close(self):
+        if getattr(self, "e", None):
+            self.lib.ae_free(self.e)
+            self.e = None

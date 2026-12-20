@@ -14,6 +14,13 @@ void          ae_free(ae_engine * e);                                 // also sa
 void          ae_set_dump(ae_engine * e, void (*fn)(ae_engine *, int));
 const float * ae_debug_res(ae_engine * e, float * host);
 void          ae_info(ae_engine * e, double * out);
+// sampling: the K (<= 64) largest logits of the last step with logits, sorted, and log sum exp(logits / temp) over the vocabulary
+int           ae_topk(ae_engine * e, int K, float temp, int * ids, float * logits, float * lse);
+// recurrent state checkpoints in host RAM (GDN state, conv windows, PLE history, token history; KV entries are append-only)
+int           ae_state_save(ae_engine * e, int slot);
+int           ae_state_load(ae_engine * e, int slot);   // -1 if the slot is empty
+int           ae_n_ctx(ae_engine * e);
+void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
 #ifdef __cplusplus
 }
 #endif

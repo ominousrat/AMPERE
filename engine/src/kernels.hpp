@@ -26,4 +26,5 @@ void launch_attn(hipStream_t st, const float * qkv, const float * qnw, const flo
 void launch_ple(hipStream_t st, float * res, const float * kv, const float * wk, const float * wq, const float * wc, const __half * cw,
                 float * hist, int n, int hc, int kern, int dil, float eps);
 void launch_argmax(hipStream_t st, const float * x, int n, int * out);
+void launch_topk(hipStream_t st, const float * x, int n, int K, float temp, unsigned long long * keys, float * lse, void * scratch);
 }  // namespace k

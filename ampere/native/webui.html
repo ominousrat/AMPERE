@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMPERE</title>
+<style>
+  :root { --bg:#f7f7f5; --panel:#ffffff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e2e2dc; --accent:#2f6f5e; --user:#eef3f1; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --panel:#1f1f1d; --ink:#ecece8; --muted:#9a9a93; --line:#33332f; --accent:#6fbfa6; --user:#22302b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--ink); display:flex; height:100vh; }
+  aside { width:270px; border-right:1px solid var(--line); padding:16px; overflow:auto; background:var(--panel); flex-shrink:0; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  h1 { font-size:16px; margin:0 0 4px; } .sub { color:var(--muted); font-size:12px; margin-bottom:14px; word-break:break-all; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 3px; }
+  input, select, textarea { width:100%; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  #log { flex:1; overflow:auto; padding:20px max(20px, calc(50% - 400px)); }
+  .msg { margin:0 0 18px; white-space:pre-wrap; word-wrap:break-word; }
+  .msg.user { background:var(--user); padding:10px 14px; border-radius:10px; }
+  .msg .meta { color:var(--muted); font-size:12px; margin-top:4px; }
+  details { color:var(--muted); font-size:13px; margin-bottom:6px; } details pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
+  form { display:flex; gap:8px; padding:12px max(20px, calc(50% - 400px)); border-top:1px solid var(--line); background:var(--panel); }
+  form textarea { resize:none; height:64px; }
+  button { font:inherit; border:0; border-radius:6px; padding:0 18px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--muted); border:1px solid var(--line); padding:6px 10px; width:100%; margin-top:12px; }
+  table { width:100%; font-size:12px; border-collapse:collapse; margin-top:6px; } td { padding:2px 0; } td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
+  .sec { margin-top:18px; font-size:12px; font-weight:600; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>AMPERE</h1>
+  <div class="sub" id="model">native engine</div>
+  <label>System prompt</label><textarea id="sys" rows="3"></textarea>
+  <label>Reasoning effort</label>
+  <select id="effort"><option value="">model default</option><option>xhigh</option><option>high</option><option>low</option><option>off</option></select>
+  <label>Temperature</label><input id="temp" type="number" step="0.05" min="0" placeholder="model default">
+  <label>Top-p</label><input id="topp" type="number" step="0.01" min="0" max="1" placeholder="model default">
+  <label>Top-k</label><input id="topk" type="number" step="1" min="0" placeholder="model default">
+  <label>Max tokens</label><input id="maxt" type="number" step="1" min="1" placeholder="no limit">
+  <button class="ghost" id="clear">New chat</button>
+  <div class="sec">Telemetry</div>
+  <table id="tele"></table>
+</aside>
+<main>
+  <div id="log"></div>
+  <form id="f"><textarea id="q" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea><button id="send">Send</button></form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let msgs = [], busy = false, ctrl = null;
+function add(role, text) {
+  const d = document.createElement('div'); d.className = 'msg ' + role; d.textContent = text; $('log').appendChild(d);
+  $('log').scrollTop = $('log').scrollHeight; return d;
+}
+function num(id) { const v = $(id).value; return v === '' ? undefined : Number(v); }
+async function send(text) {
+  busy = true; $('send').textContent = 'Stop';
+  msgs.push({role: 'user', content: text}); add('user', text);
+  const box = add('assistant', ''); const det = document.createElement('details'); const pre = document.createElement('pre');
+  det.appendChild(document.createElement('summary')).textContent = 'Reasoning'; det.appendChild(pre);
+  const body = document.createElement('span'); const meta = document.createElement('div'); meta.className = 'meta';
+  box.append(det, body, meta); det.style.display = 'none';
+  const all = ($('sys').value.trim() ? [{role: 'system', content: $('sys').value.trim()}] : []).concat(msgs);
+  const req = {messages: all, stream: true, temperature: num('temp'), top_p: num('topp'), top_k: num('topk'), max_tokens: num('maxt')};
+  if ($('effort').value) req.chat_template_kwargs = {reasoning_effort: $('effort').value};
+  let content = '', reasoning = '';
+  ctrl = new AbortController();
+  try {
+    const r = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req), signal: ctrl.signal});
+    if (!r.ok) { body.textContent = 'error: ' + await r.text(); throw 0; }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const {value, done} = await rd.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+        const o = JSON.parse(line.slice(6)); const d = o.choices[0].delta || {};
+        if (d.reasoning_content) { reasoning += d.reasoning_content; pre.textContent = reasoning; det.style.display = ''; }
+        if (d.content) { content += d.content; body.textContent = content; }
+        if (d.tool_calls) body.textContent += '\n[tool call] ' + JSON.stringify(d.tool_calls);
+        if (o.timings) { const t = o.timings;
+          meta.textContent = `${t.predicted_n} tokens · ${t.predicted_per_second.toFixed(1)} t/s · prompt ${t.prompt_n} tok ${t.prompt_per_second.toFixed(0)} t/s` +
+            (t.draft_n ? ` · drafts ${t.draft_n_accepted}/${t.draft_n}` : ''); }
+        $('log').scrollTop = $('log').scrollHeight;
+      }
+    }
+  } catch (e) { if (e && e.name === 'AbortError') meta.textContent = 'stopped'; }
+  msgs.push(Object.assign({role: 'assistant', content}, reasoning ? {reasoning_content: reasoning} : {}));
+  busy = false; $('send').textContent = 'Send'; ctrl = null; tele();
+}
+$('f').onsubmit = e => { e.preventDefault(); if (busy) { ctrl && ctrl.abort(); return; } const t = $('q').value.trim(); if (!t) return; $('q').value = ''; send(t); };
+$('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('f').requestSubmit(); } };
+$('clear').onclick = () => { if (!busy) { msgs = []; $('log').innerHTML = ''; } };
+async function tele() {
+  try {
+    const s = await (await fetch('/stats')).json(); const m = s.memory || {}, l = s.last || {};
+    $('model').textContent = s.model + ' · ctx ' + s.n_ctx;
+    const rows = [['Generation', l.predicted_per_second ? l.predicted_per_second.toFixed(1) + ' t/s' : '-'],
+      ['Prompt', l.prompt_per_second ? l.prompt_per_second.toFixed(0) + ' t/s' : '-'],
+      ['Draft acceptance', l.draft_n ? (100 * l.draft_n_accepted / l.draft_n).toFixed(0) + ' %' : '-'],
+      ['Expert cache hits', s.expert_cache_hit_rate != null ? (100 * s.expert_cache_hit_rate).toFixed(1) + ' %' : '-'],
+      ['VRAM', m.vram_used_gib ? m.vram_used_gib.toFixed(1) + ' / ' + m.vram_total_gib.toFixed(1) + ' GiB' : '-'],
+      ['GTT (pinned)', m.gtt_used_gib != null ? m.gtt_used_gib.toFixed(1) + ' / ' + m.gtt_total_gib.toFixed(1) + ' GiB' : '-'],
+      ['RAM', m.ram_used_gib ? m.ram_used_gib.toFixed(1) + ' / ' + m.ram_total_gib.toFixed(1) + ' GiB' : '-']];
+    $('tele').innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
+  } catch (e) {}
+}
+tele(); setInterval(tele, 3000);
+</script>
+</body>
+</html>

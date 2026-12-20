@@ -5,6 +5,36 @@ from ampere.splits import resolve_split, model_in_dir
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check
 from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_ctx, DEVICES
 
+def run_native(o, prof, kv):
+    """plan/run on the native engine (engine/, no llama.cpp)"""
+    from ampere.native.__main__ import SUPPORTED_ARCH, main as native_main
+    arch = kv.get("general.architecture")
+    if arch not in SUPPORTED_ARCH:
+        print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
+              f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. The legacy llama.cpp path still runs it: --backend vulkan", file=sys.stderr)
+        return 1
+    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--dflash2": o.dflash2, "--spec-ngram": o.spec_ngram, "--users": o.users != 1,
+               "--kv-type-k/v": o.kv_type_k or o.kv_type_v, "--ubatch": o.ubatch, "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
+               "--no-gpu-mode": o.no_gpu_mode, "--moe-cache-cpu-share": o.moe_cache_cpu_share is not None}
+    ignored = [k for k, v in pending.items() if v]
+    reserve = 2.5 if o.vram_reserve is None else o.vram_reserve
+    ctx = o.ctx or 32768
+    print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
+    print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", effort {o.effort}" if o.effort else ""))
+    if ignored:
+        print("WARNING: not implemented in the native engine yet, ignored: " + ", ".join(ignored))
+    if o.host in ("0.0.0.0", "::"):
+        try:
+            import socket; sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sk.connect(("10.255.255.255", 1)); lan = sk.getsockname()[0]; sk.close()
+            print(f"web UI: http://localhost:{o.port} on this PC, http://{lan}:{o.port} from the local network")
+        except OSError: pass
+    if o.cmd == "plan":
+        return 0
+    sys.stdout.flush()
+    argv = ["serve", o.gguf, "--ctx", str(ctx), "--vram-reserve", str(reserve), "--host", o.host, "--port", str(o.port)]
+    if o.effort: argv += ["--effort", o.effort]
+    return native_main(argv)
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "quantize":
         from ampere.quantize import main as quantize_main
@@ -12,7 +42,8 @@ def main():
     a = argparse.ArgumentParser(prog="ampere"); sub = a.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("profile"); pl.add_argument("action", choices=["list", "check"]); pl.add_argument("gguf", nargs="?")
     for n in ("plan", "run"):
-        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default=None, choices=["vulkan", "cuda", "hip", "cpu"], help="default: cuda on NVIDIA, else vulkan")
+        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default="native", choices=["native", "vulkan", "cuda", "hip", "cpu"],
+                                                       help="native (default): the ground-up HIP engine, no llama.cpp; vulkan|cuda|hip|cpu: the legacy llama.cpp path")
         s.add_argument("--vram-reserve", type=float, default=None, help="GiB; default 2.5, 0.5 on cards up to 8 GiB")
         s.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"],
                        help="where the n-gram table lives: vram (GPU memory), ram (resident), ssd (read from the file on demand); auto = profile default (ssd)")
@@ -51,6 +82,8 @@ def main():
     if o.cmd == "profile":
         bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
         print("OK: profile assertions match the file" if not bad else "MISMATCH:\n  " + "\n  ".join(bad)); return 1 if bad else 0
+    if o.backend == "native":
+        return run_native(o, prof, kv)
     if o.dflash2:
         from ampere.dflash2 import find_draft, check_draft
         if o.dflash2 == "auto":

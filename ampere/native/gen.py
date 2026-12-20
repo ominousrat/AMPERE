@@ -1,0 +1,123 @@
+"""Generation loop of the native engine: prompt reuse, sampling, stop conditions, timings."""
+import time
+from dataclasses import dataclass, field
+
+from ampere.native.sampling import Sampler, SamplingParams
+from ampere.native.tokenizer import StreamDecoder
+
+
+def lcp(a, b):
+    n = min(len(a), len(b)); i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+@dataclass
+class Result:
+    tokens: list = field(default_factory=list)
+    text: str = ""
+    finish_reason: str = "stop"
+    prompt_n: int = 0          # prompt tokens evaluated (after cache reuse)
+    prompt_total: int = 0
+    prompt_ms: float = 0.0
+    predicted_n: int = 0
+    predicted_ms: float = 0.0
+    draft_n: int = 0
+    draft_n_accepted: int = 0
+    cached: int = 0
+
+    def timings(self):
+        return {"prompt_n": self.prompt_n, "prompt_ms": self.prompt_ms,
+                "prompt_per_token_ms": self.prompt_ms / max(self.prompt_n, 1),
+                "prompt_per_second": 1000.0 * self.prompt_n / self.prompt_ms if self.prompt_ms > 0 else 0.0,
+                "predicted_n": self.predicted_n, "predicted_ms": self.predicted_ms,
+                "predicted_per_token_ms": self.predicted_ms / max(self.predicted_n, 1),
+                "predicted_per_second": 1000.0 * self.predicted_n / self.predicted_ms if self.predicted_ms > 0 else 0.0,
+                "draft_n": self.draft_n, "draft_n_accepted": self.draft_n_accepted, "cache_n": self.cached}
+
+
+class Generator:
+    """Owns one engine sequence. Not thread safe: the server serialises requests."""
+    CKPT = 0   # checkpoint slot: state before the last token of the previous prompt
+
+    def __init__(self, eng, tok, stop_ids=()):
+        self.eng, self.tok = eng, tok
+        self.hist = []          # tokens the engine has consumed
+        self.ckpt = None        # tokens covered by the checkpoint
+        self.stop_ids = set(stop_ids)
+        self.last = {}          # telemetry of the last request
+
+    # bring the engine to: all of ids[:-1] consumed; returns logits-ready greedy token after feeding ids[-1]
+    def _prefill(self, ids, cache=True):
+        e = self.eng
+        reuse = 0
+        if cache:
+            c = lcp(self.hist, ids)
+            if c == len(self.hist) and c < len(ids):
+                reuse = c
+            elif self.ckpt is not None and lcp(self.ckpt, ids) == len(self.ckpt) and len(self.ckpt) < len(ids):
+                if e.load(self.CKPT) >= 0:
+                    self.hist = list(self.ckpt); reuse = len(self.hist)
+        if reuse == 0 and self.hist:
+            e.reset(); self.hist = []
+        todo = ids[reuse:]
+        for t in todo[:-1]:
+            e.step(t, False); self.hist.append(t)
+        # checkpoint just before the last prompt token: the next turn's prompt usually extends at least this far
+        if cache and len(ids) > 1:
+            e.save(self.CKPT); self.ckpt = list(self.hist)
+        g = e.step(todo[-1], True); self.hist.append(todo[-1])
+        return g, reuse, len(todo)
+
+    def generate(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None):
+        """on_token(token_id, text_piece) -> False to cancel; stop: strings that end generation (not included)"""
+        if not ids:
+            raise ValueError("empty prompt")
+        if len(ids) + 1 >= self.eng.n_ctx:
+            raise ValueError(f"prompt of {len(ids)} tokens does not fit the context of {self.eng.n_ctx}")
+        r = Result(prompt_total=len(ids))
+        t0 = time.perf_counter()
+        greedy, r.cached, r.prompt_n = self._prefill(ids, cache)
+        t1 = time.perf_counter(); r.prompt_ms = 1000 * (t1 - t0)
+        sampler = Sampler(params)
+        dec = StreamDecoder(self.tok)
+        text = ""; stop = [s for s in stop if s]
+        hold = max((len(s) for s in stop), default=0)
+        emitted = 0; hit = -1
+        while True:
+            tok = sampler.sample(self.eng, greedy, self.hist)
+            if tok in self.stop_ids:
+                r.finish_reason = "stop"; break
+            r.tokens.append(tok)
+            text += dec.push(tok)
+            hit = -1
+            for s in stop:
+                j = text.find(s, max(0, emitted - len(s)))
+                if j >= 0 and (hit < 0 or j < hit):
+                    hit = j
+            if hit >= 0:
+                text = text[:hit]
+                if on_token and len(text) > emitted:
+                    on_token(tok, text[emitted:])
+                emitted = len(text); r.finish_reason = "stop"; break
+            safe = len(text) - hold if stop else len(text)
+            if on_token and safe > emitted:
+                if on_token(tok, text[emitted:safe]) is False:
+                    r.finish_reason = "cancelled"; break
+                emitted = safe
+            if should_stop and should_stop():
+                r.finish_reason = "cancelled"; break
+            if len(r.tokens) >= max_tokens:
+                r.finish_reason = "length"; break
+            if len(self.hist) + 1 >= self.eng.n_ctx:
+                r.finish_reason = "length"; break
+            greedy = self.eng.step(tok, True); self.hist.append(tok)
+        text += dec.flush() if r.finish_reason != "stop" or hit < 0 else ""
+        if on_token and len(text) > emitted and r.finish_reason != "cancelled":
+            on_token(None, text[emitted:])
+        r.text = text
+        r.predicted_n = len(r.tokens)
+        r.predicted_ms = 1000 * (time.perf_counter() - t1)
+        self.last = r.timings()
+        return r

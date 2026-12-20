@@ -447,3 +447,93 @@ __global__ __launch_bounds__(1024) void argmax(const float * __restrict__ x, int
 void launch_argmax(hipStream_t st, const float * x, int n, int * out) { argmax<<<1, 1024, 0, st>>>(x, n, out); }
 
 }  // namespace k
+
+// ---------------------------------------------------------------- sampling support: top-K + log-sum-exp
+// keys: order-preserving float bits << 32 | (~index) (ties -> lower index first); sorted descending
+namespace k {
+__device__ __forceinline__ unsigned long long fkey(float v, unsigned i) {
+    unsigned u = __float_as_uint(v); u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((unsigned long long) u << 32) | (0xffffffffu - i);
+}
+// bitonic sort of 1024 keys in LDS (descending), 256 threads
+__device__ void sort1024(unsigned long long * a) {
+    for (int k = 2; k <= 1024; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int t = threadIdx.x; t < 512; t += 256) {
+                const int i = 2 * t - (t & (j - 1)), p = i + j;   // pairs (i, i+j) with bit j of i clear
+                const bool desc = (i & k) == 0;
+                const unsigned long long x = a[i], y = a[p];
+                if (desc ? x < y : x > y) { a[i] = y; a[p] = x; }
+            }
+            __syncthreads();
+        }
+}
+// stage 1: block b takes logits [1024b, 1024b+1024): its top K keys and (max, sum exp((x - max) / temp))
+__global__ __launch_bounds__(256) void topk_stage1(const float * __restrict__ x, int n, int K, float itemp,
+                                                    unsigned long long * __restrict__ keys, float2 * __restrict__ ms) {
+    __shared__ unsigned long long a[1024]; __shared__ float red[32];
+    const int base = blockIdx.x * 1024;
+    float mx = -FLT_MAX;
+    for (int i = threadIdx.x; i < 1024; i += 256) {
+        const int g = base + i;
+        const float v = g < n ? x[g] : -FLT_MAX;
+        a[i] = g < n ? fkey(v, g) : 0ull;
+        mx = fmaxf(mx, v);
+    }
+    mx = wmax(mx);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = red[0]; for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    float s = 0.f;
+    for (int i = threadIdx.x; i < 1024; i += 256) { const int g = base + i; if (g < n) s += __expf((x[g] - mx) * itemp); }
+    __syncthreads();
+    s = bsum(s, red);
+    sort1024(a);
+    for (int i = threadIdx.x; i < K; i += 256) keys[(size_t) blockIdx.x * K + i] = a[i];
+    if (threadIdx.x == 0) ms[blockIdx.x] = make_float2(mx, s);
+}
+// stage 2: blocks merge 1024 / K candidate lists each
+__global__ __launch_bounds__(256) void topk_merge(const unsigned long long * __restrict__ in, int m, int K, unsigned long long * __restrict__ out) {
+    __shared__ unsigned long long a[1024];
+    const int base = blockIdx.x * 1024;
+    for (int i = threadIdx.x; i < 1024; i += 256) a[i] = base + i < m ? in[base + i] : 0ull;
+    __syncthreads();
+    sort1024(a);
+    for (int i = threadIdx.x; i < K; i += 256) out[(size_t) blockIdx.x * K + i] = a[i];
+}
+// log-sum-exp of all logits / temp from the per-block (max, sum) pairs
+__global__ void topk_lse(const float2 * __restrict__ ms, int nb, float itemp, float * __restrict__ out) {
+    __shared__ float red[32];
+    float m = -FLT_MAX;
+    for (int i = threadIdx.x; i < nb; i += 256) m = fmaxf(m, ms[i].x);
+    m = wmax(m);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    m = red[0]; for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float s = 0.f;
+    for (int i = threadIdx.x; i < nb; i += 256) s += ms[i].y * __expf((ms[i].x - m) * itemp);
+    s = bsum(s, red);
+    if (threadIdx.x == 0) *out = m * itemp + logf(s);
+}
+
+// top K (K <= 64) of x[0..n) -> keys[0..K) (sorted), lse = log sum exp(x / temp); scratch: >= (n/1024 + 2) * K * 8 + n/1024 * 8 bytes
+void launch_topk(hipStream_t st, const float * x, int n, int K, float temp, unsigned long long * keys, float * lse, void * scratch) {
+    const int nb = (n + 1023) / 1024;
+    unsigned long long * a = (unsigned long long *) scratch, * b = a + (size_t) nb * K;
+    float2 * ms = (float2 *) (b + (size_t) nb * K);
+    const float itemp = 1.0f / temp;
+    topk_stage1<<<nb, 256, 0, st>>>(x, n, K, itemp, a, ms);
+    int m = nb * K;
+    while (m > K) {
+        const int blocks = (m + 1023) / 1024;
+        unsigned long long * dst = blocks == 1 ? keys : b;
+        topk_merge<<<blocks, 256, 0, st>>>(a, m, K, dst);
+        m = blocks * K;
+        std::swap(a, b);
+        if (blocks == 1) break;
+    }
+    if (m <= K && nb == 1) (void) hipMemcpyAsync(keys, a, K * 8, hipMemcpyDeviceToDevice, st);
+    topk_lse<<<1, 256, 0, st>>>(ms, nb, itemp, lse);
+}
+}  // namespace k

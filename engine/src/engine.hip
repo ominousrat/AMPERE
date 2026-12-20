@@ -78,6 +78,19 @@ struct ae_engine {
     float * logits_r, * wts, * h, * ffn_out, * logits; int * ids; unsigned * counts;
     Inputs * in = nullptr; Inputs * in_d = nullptr;
     std::vector<float> logits_host;
+    unsigned long long * tk_keys = nullptr; float * tk_lse = nullptr; void * tk_scratch = nullptr;
+    struct Ckpt { std::vector<std::vector<uint8_t>> bufs; std::vector<int> history; bool ok = false; };
+    std::vector<Ckpt> ckpt = std::vector<Ckpt>(8);
+    // every device buffer that holds per-sequence recurrent state: (pointer, bytes)
+    std::vector<std::pair<void *, size_t>> state_bufs() const {
+        std::vector<std::pair<void *, size_t>> v;
+        const size_t nch = (size_t) 2 * ssm_nk * ssm_dk + (size_t) ssm_nv * ssm_dk;
+        for (auto & l : L) {
+            if (l.recr) { v.push_back({l.conv_state, sizeof(float) * 2 * (conv_k - 1) * nch}); v.push_back({l.state, sizeof(float) * ssm_nv * ssm_dk * ssm_dk}); }
+            if (l.ple) v.push_back({l.ple_hist, sizeof(float) * (ple_kern - 1) * ple_ngram * hc * n_embd});
+        }
+        return v;
+    }
 
     hipStream_t st;
     hipGraphExec_t g_full = nullptr, g_nohead = nullptr;
@@ -369,6 +382,8 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     HC(hipHostMalloc((void **) &in, sizeof(Inputs), hipHostMallocMapped)); memset(in, 0, sizeof(Inputs));
     HC(hipHostGetDevicePointer((void **) &in_d, in, 0));
     logits_host.resize(n_vocab);
+    tk_keys = dalloc<unsigned long long>(64); tk_lse = dalloc<float>(1);
+    tk_scratch = dalloc<uint8_t>((size_t) ((n_vocab + 1023) / 1024 + 2) * 64 * 8 * 2 + (size_t) ((n_vocab + 1023) / 1024) * 8);
 
     const double t1 = now();
     place_experts(reserve_gib);
@@ -845,6 +860,41 @@ const float * ae_debug_res(ae_engine * e, float * host) {  // the hc residual [h
     HC(hipStreamSynchronize(e->st));
     HC(hipMemcpy(host, e->res, sizeof(float) * e->hc * e->n_embd, hipMemcpyDeviceToHost));
     return host;
+}
+int ae_topk(ae_engine * e, int K, float temp, int * ids, float * logits, float * lse) {
+    if (K < 1 || K > 64 || !(temp > 0.f)) return -1;
+    k::launch_topk(e->st, e->logits, e->n_vocab, K, temp, e->tk_keys, e->tk_lse, e->tk_scratch);
+    unsigned long long keys[64];
+    HC(hipMemcpyAsync(keys, e->tk_keys, K * 8, hipMemcpyDeviceToHost, e->st));
+    HC(hipMemcpyAsync(lse, e->tk_lse, 4, hipMemcpyDeviceToHost, e->st));
+    HC(hipStreamSynchronize(e->st));
+    for (int i = 0; i < K; ++i) {
+        unsigned u = (unsigned) (keys[i] >> 32); u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
+        float v; memcpy(&v, &u, 4);
+        ids[i] = (int) (0xffffffffu - (unsigned) (keys[i] & 0xffffffffull)); logits[i] = v;
+    }
+    return K;
+}
+int ae_state_save(ae_engine * e, int slot) {
+    if (slot < 0 || slot >= (int) e->ckpt.size()) return -1;
+    auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
+    HC(hipStreamSynchronize(e->st));
+    c.bufs.resize(bufs.size());
+    for (size_t i = 0; i < bufs.size(); ++i) { c.bufs[i].resize(bufs[i].second); HC(hipMemcpy(c.bufs[i].data(), bufs[i].first, bufs[i].second, hipMemcpyDeviceToHost)); }
+    c.history = e->history; c.ok = true;
+    return 0;
+}
+int ae_state_load(ae_engine * e, int slot) {
+    if (slot < 0 || slot >= (int) e->ckpt.size() || !e->ckpt[slot].ok) return -1;
+    auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
+    HC(hipStreamSynchronize(e->st));
+    for (size_t i = 0; i < bufs.size(); ++i) HC(hipMemcpy(bufs[i].first, c.bufs[i].data(), bufs[i].second, hipMemcpyHostToDevice));
+    e->history = c.history;
+    return (int) e->history.size();
+}
+int ae_n_ctx(ae_engine * e) { return e->ctx; }
+void ae_stats(ae_engine * e, double * out) {
+    out[0] = (double) e->x_hits; out[1] = (double) e->x_miss; out[2] = (double) e->x_prom; out[3] = e->x_steps; out[4] = e->n_hot; out[5] = e->n_cold;
 }
 void ae_info(ae_engine * e, double * out) {  // dense GiB, bank GiB, cold GiB, hot experts, cold experts
     out[0] = e->dev_bytes / 1073741824.0; out[1] = e->bank_bytes / 1073741824.0; out[2] = e->cold_bytes / 1073741824.0;

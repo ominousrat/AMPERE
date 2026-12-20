@@ -1,0 +1,87 @@
+"""python3 -m ampere.native serve MODEL.gguf [options]   OpenAI-compatible server on the native engine
+   python3 -m ampere.native chat  MODEL.gguf "prompt"     one chat turn on the terminal (streams)"""
+import argparse, json, os, sys
+
+from ampere.splits import resolve_split, model_in_dir
+
+SUPPORTED_ARCH = {"qwen4exp"}
+
+
+def hot_map_for(path):
+    """the expert ranking learned by the earlier llama.cpp GPU mode, as a seed for the engine's VRAM bank"""
+    b = os.path.basename(path).replace("-00001-of-00002", "").removesuffix(".gguf")
+    p = os.path.expanduser(f"~/.cache/ampere/qwen4_35b_a3b-{b}-hot.bin")
+    return p if os.path.exists(p) else None
+
+
+def add_args(s):
+    s.add_argument("gguf")
+    s.add_argument("--ctx", type=int, default=32768)
+    s.add_argument("--vram-reserve", type=float, default=2.5, help="GiB of VRAM left free for the desktop (default 2.5)")
+    s.add_argument("--host", default="0.0.0.0"); s.add_argument("--port", type=int, default=8080)
+    s.add_argument("--effort", default=None, help="default reasoning effort (xhigh, high, low, off); requests can override it")
+    s.add_argument("--temp", type=float, default=None); s.add_argument("--top-k", type=int, default=None); s.add_argument("--top-p", type=float, default=None)
+    s.add_argument("--min-p", type=float, default=None); s.add_argument("--presence-penalty", type=float, default=None)
+    s.add_argument("--alias", default=None, help="model name reported by the API")
+    s.add_argument("--learn", action="store_true", help="save expert usage at exit to rank the VRAM bank next time (AE_LEARN)")
+
+
+def open_model(o):
+    from ampere.native.gguf_meta import read_kv
+    from ampere.native.server import Model
+    path = model_in_dir(o.gguf) if os.path.isdir(o.gguf) else o.gguf
+    path = resolve_split(path)
+    arch = read_kv(path).get("general.architecture")
+    if arch not in SUPPORTED_ARCH:
+        sys.exit(f"ampere-native: architecture {arch!r} is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))})")
+    env = {}
+    hot = hot_map_for(path)
+    if hot:
+        env["AE_HOT_MAP"] = hot
+    if o.learn:
+        env["AE_LEARN"] = "1"
+    kw = {}
+    if o.effort:
+        kw["reasoning_effort"] = o.effort
+    d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
+    return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env)
+
+
+def main(argv=None):
+    a = argparse.ArgumentParser(prog="ampere.native"); sub = a.add_subparsers(dest="cmd", required=True)
+    add_args(sub.add_parser("serve"))
+    c = sub.add_parser("chat"); add_args(c); c.add_argument("prompt"); c.add_argument("-n", type=int, default=1024)
+    o = a.parse_args(argv)
+    M = open_model(o)
+    if o.cmd == "serve":
+        from ampere.native.server import serve
+        serve(M, o.host, o.port)
+        return 0
+    text, thinking, _ = M.chat_prompt({"messages": [{"role": "user", "content": o.prompt}]})
+    ids = M.tok.encode(text)
+    from ampere.native.chat import StreamSplitter
+    sp = StreamSplitter(thinking)
+    shown = {"reasoning": False}
+
+    def out(kind, s):
+        if kind == "reasoning" and not shown["reasoning"]:
+            sys.stdout.write("\x1b[2m"); shown["reasoning"] = True
+        if kind == "content" and shown["reasoning"] is True:
+            sys.stdout.write("\x1b[0m\n\n"); shown["reasoning"] = "done"
+        sys.stdout.write(s); sys.stdout.flush()
+
+    def on(t, s):
+        for k, p in sp.push(s):
+            out(k, p)
+        if t is None:
+            for k, p in sp.finish():
+                out(k, p)
+    r = M.gen.generate(ids, M.params({}), max_tokens=o.n, on_token=on)
+    print("\x1b[0m")
+    print(json.dumps(r.timings()), file=sys.stderr)
+    M.eng.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

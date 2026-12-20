@@ -1,0 +1,157 @@
+"""Chat prompts from the GGUF's own Jinja template (rendered like transformers' apply_chat_template), and parsing of
+the model's reply into reasoning, content and tool calls (Qwen formats: <think>...</think>, <tool_call><function=..>)."""
+import json, re, uuid
+from datetime import datetime
+
+import jinja2
+from jinja2 import nodes
+from jinja2.ext import Extension
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+
+class _Generation(Extension):
+    """{% generation %}...{% endgeneration %} (transformers' assistant-mask marker): renders its body unchanged"""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
+def _raise(msg):
+    raise jinja2.exceptions.TemplateError(msg)
+
+
+def _tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+    return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+
+
+class ChatTemplate:
+    def __init__(self, template, bos="", eos=""):
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[_Generation, "jinja2.ext.loopcontrols"])
+        env.filters["tojson"] = _tojson
+        env.globals["raise_exception"] = _raise
+        env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
+        self.t = env.from_string(template)
+        self.bos, self.eos = bos, eos
+
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        return self.t.render(messages=messages, tools=tools or None, add_generation_prompt=add_generation_prompt,
+                             bos_token=self.bos, eos_token=self.eos, **kwargs)
+
+
+# ------------------------------------------------------------------ reply parsing
+
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+TC_OPEN, TC_CLOSE = "<tool_call>", "</tool_call>"
+_FUNC = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.S)
+_PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def _param_value(v, schema_type=None):
+    if schema_type == "string":
+        return v
+    try:
+        return json.loads(v)
+    except (ValueError, TypeError):
+        return v
+
+
+def parse_tool_calls(text, tools=None):
+    """<tool_call><function=name><parameter=p>v</parameter></function></tool_call> (also a JSON body) -> OpenAI tool_calls"""
+    types = {}
+    for t in tools or []:
+        f = t.get("function", t)
+        props = (f.get("parameters") or {}).get("properties") or {}
+        types[f.get("name")] = {k: (v or {}).get("type") for k, v in props.items()}
+    calls = []
+    for blk in re.findall(r"<tool_call>(.*?)(?:</tool_call>|$)", text, re.S):
+        m = _FUNC.search(blk)
+        if m:
+            name = m.group(1).strip()
+            args = {k.strip(): _param_value(v, types.get(name, {}).get(k.strip())) for k, v in _PARAM.findall(m.group(2))}
+        else:
+            try:
+                j = json.loads(blk.strip())
+                name, args = j.get("name"), j.get("arguments", {})
+            except ValueError:
+                continue
+        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+    return calls
+
+
+def split_reply(text, thinking):
+    """-> (reasoning, content, tool_calls_text). thinking: the prompt ended inside an open <think> block."""
+    reasoning = ""
+    if thinking:
+        i = text.find(THINK_CLOSE)
+        if i < 0:
+            return text.strip(), "", ""
+        reasoning, text = text[:i], text[i + len(THINK_CLOSE):]
+    elif text.lstrip().startswith(THINK_OPEN):   # a model that opens its own block
+        t = text.lstrip()[len(THINK_OPEN):]
+        i = t.find(THINK_CLOSE)
+        if i >= 0:
+            reasoning, text = t[:i], t[i + len(THINK_CLOSE):]
+    j = text.find(TC_OPEN)
+    tc = ""
+    if j >= 0:
+        tc, text = text[j:], text[:j]
+    return reasoning.strip(), text.strip(), tc
+
+
+class StreamSplitter:
+    """Streaming version of split_reply: routes text pieces to 'reasoning' or 'content', holds back tool calls."""
+    def __init__(self, thinking):
+        self.state = "reasoning" if thinking else "content"
+        self.hold = ""          # text that may be the start of a marker
+        self.tool = ""          # everything from <tool_call> on
+        self.lead = True        # strip leading whitespace of each part
+
+    def _emit(self, kind, s, out):
+        if self.lead:
+            s = s.lstrip()
+            if not s:
+                return
+            self.lead = False
+        out.append((kind, s))
+
+    def push(self, s):
+        out = []
+        if self.state == "tool":
+            self.tool += s
+            return out
+        buf = self.hold + s; self.hold = ""
+        while buf:
+            marker = THINK_CLOSE if self.state == "reasoning" else TC_OPEN
+            i = buf.find(marker)
+            if i >= 0:
+                self._emit(self.state, buf[:i], out)
+                buf = buf[i + len(marker):]
+                if self.state == "reasoning":
+                    self.state = "content"; self.lead = True
+                else:
+                    self.state = "tool"; self.tool = TC_OPEN + buf
+                    return out
+                continue
+            # keep a possible marker prefix at the end
+            k = 0
+            for n in range(min(len(marker) - 1, len(buf)), 0, -1):
+                if marker.startswith(buf[-n:]):
+                    k = n; break
+            self._emit(self.state, buf[:len(buf) - k], out) if len(buf) > k else None
+            self.hold = buf[len(buf) - k:]
+            break
+        return out
+
+    def finish(self):
+        out = []
+        if self.hold and self.state != "tool":
+            self._emit(self.state, self.hold, out)
+        self.hold = ""
+        return out
