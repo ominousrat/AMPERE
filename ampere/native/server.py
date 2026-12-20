@@ -8,6 +8,7 @@ import json, os, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
+from ampere.native.draft import NgramDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator
 from ampere.native.gguf_meta import read_kv
@@ -48,7 +49,7 @@ def _sysfs_mem():
 
 
 class Model:
-    def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None):
+    def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True):
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
@@ -62,7 +63,7 @@ class Model:
                 stop.add(t)
         stop.discard(None)
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
-        self.gen = Generator(self.eng, self.tok, stop)
+        self.gen = Generator(self.eng, self.tok, stop, spec=NgramDraft() if spec_ngram else None)
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
         d.top_k = int(self.kv.get("general.sampling.top_k", d.top_k))
@@ -105,6 +106,18 @@ class Model:
         text = self.template.render(body.get("messages") or [], tools=tools, add_generation_prompt=True, **kw)
         thinking = text.rstrip().endswith("<think>")
         return text, thinking, tools
+
+
+def log_timings(n, r):
+    """per-request speed in the server log (as llama-server prints it)"""
+    t = r.timings()
+    pr = f"{t['prompt_n']} tokens in {t['prompt_ms']:.0f} ms, {t['prompt_per_second']:.1f} t/s"
+    if t["cache_n"]:
+        pr += f" ({t['cache_n']} reused from cache)"
+    gen = f"{t['predicted_n']} tokens in {t['predicted_ms']:.0f} ms, {t['predicted_per_second']:.1f} t/s"
+    if t["draft_n"]:
+        gen += f", drafts {t['draft_n_accepted']}/{t['draft_n']} accepted ({100.0 * t['draft_n_accepted'] / t['draft_n']:.0f}%)"
+    print(f"request {n}: prompt {pr} | generation {gen} | {r.finish_reason}", flush=True)
 
 
 def _sse(h, obj):
@@ -193,6 +206,7 @@ def make_handler(M: Model):
                 M.requests += 1
                 r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache)
                 M.last = dict(r.timings(), finish_reason=r.finish_reason)
+                log_timings(M.requests, r)
                 return r
 
         def _stream_head(self):

@@ -13,7 +13,7 @@ def run_native(o, prof, kv):
         print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
               f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. The legacy llama.cpp path still runs it: --backend vulkan", file=sys.stderr)
         return 1
-    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--dflash2": o.dflash2, "--spec-ngram": o.spec_ngram, "--users": o.users != 1,
+    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--dflash2": o.dflash2, "--users": o.users != 1,
                "--kv-type-k/v": o.kv_type_k or o.kv_type_v, "--ubatch": o.ubatch, "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
                "--no-gpu-mode": o.no_gpu_mode, "--moe-cache-cpu-share": o.moe_cache_cpu_share is not None}
     ignored = [k for k, v in pending.items() if v]
@@ -33,6 +33,8 @@ def run_native(o, prof, kv):
     sys.stdout.flush()
     argv = ["serve", o.gguf, "--ctx", str(ctx), "--vram-reserve", str(reserve), "--host", o.host, "--port", str(o.port)]
     if o.effort: argv += ["--effort", o.effort]
+    # the native engine's n-gram drafts are on unless switched off (any llama.cpp ngram mode name means on)
+    if o.spec_ngram == "off": argv += ["--spec-ngram", "off"]
     return native_main(argv)
 
 def main():

@@ -143,3 +143,20 @@ class TestSamplingAndGen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNgramDraft(unittest.TestCase):
+    def test_lookup_and_incremental(self):
+        from ampere.native.draft import NgramDraft
+        d = NgramDraft(max_draft=3)
+        h = [1, 2, 3, 4, 5, 6, 9, 9, 1, 2, 3]
+        self.assertEqual(d(h), [4, 5, 6])          # "1 2 3" seen before -> what followed
+        h += [4]
+        self.assertEqual(d(h), [5, 6, 9])          # incremental call, longer match
+        self.assertEqual(d([7, 8, 9, 7, 8]), [9, 7, 8])   # a new conversation rebuilds the index
+        self.assertEqual(d([5, 6, 7]), [])         # no earlier occurrence
+
+    def test_latest_occurrence_wins(self):
+        from ampere.native.draft import NgramDraft
+        d = NgramDraft(n_min=2, max_draft=1)
+        self.assertEqual(d([1, 2, 3, 1, 2, 4, 1, 2]), [4])

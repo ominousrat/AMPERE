@@ -24,6 +24,8 @@ def add_args(s):
     s.add_argument("--min-p", type=float, default=None); s.add_argument("--presence-penalty", type=float, default=None)
     s.add_argument("--alias", default=None, help="model name reported by the API")
     s.add_argument("--learn", action="store_true", help="save expert usage at exit to rank the VRAM bank next time (AE_LEARN)")
+    s.add_argument("--spec-ngram", default="on", choices=["on", "off"],
+                   help="speculative decoding with prompt-lookup drafts (default on; output is unchanged, only faster on repetitive text)")
 
 
 def open_model(o):
@@ -44,7 +46,7 @@ def open_model(o):
     if o.effort:
         kw["reasoning_effort"] = o.effort
     d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
-    return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env)
+    return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off")
 
 
 def main(argv=None):
