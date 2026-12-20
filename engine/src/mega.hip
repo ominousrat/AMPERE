@@ -62,11 +62,14 @@ template <class P> __device__ __forceinline__ P tbp(P p) {
 #define TB(p) tbp(p)
 // a launch past its deadline: long loops stop (only loops without a block barrier inside, so stopping per wave is safe)
 // and the host reports an error. A hung persistent kernel cannot be killed and takes the desktop GPU down with it.
+// the clock read is a message to the shader processor (slow): hot loops check it only every 64th pass (dead_every)
 __device__ __forceinline__ bool dead() {
     if (wall_clock64() <= s.t_dead) return false;
     __hip_atomic_store(&g.in->err, 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     return true;
 }
+
+__device__ __forceinline__ bool dead_every(int & n) { return ((++n) & 63) == 0 && dead(); }
 // phases split their work over the blocks given to the current token (all of them, or a share when tokens run side by side)
 #define VG ((unsigned) s.vg)
 #define VB ((unsigned) s.vb)
@@ -204,8 +207,9 @@ __device__ __forceinline__ void mv_t(int nrows, XL && xl, RP && rowp, OUT && out
 #pragma unroll
     for (int i = 0; i < 32; ++i) { xs0 += xr[i]; xs1 += xr[32 + i]; }
     if constexpr (C <= 32) {
+        int dk = 0;
         for (int it = VB; it < nit; it += VG) {
-            if (dead()) break;
+            if (dead_every(dk)) break;
             float v[R];
 #pragma unroll
             for (int k = 0; k < R; ++k) {
@@ -365,8 +369,9 @@ __device__ void hc_up_t(const MatD & wup, const float * li, float * xm) {
 #pragma unroll
     for (int i = 0; i < 32; ++i) { xs0 += xr[i]; xs1 += xr[32 + i]; }
     TP(xs0);
+    int dk = 0;
     for (int it = VB; it < nit; it += VG) {
-        if (dead()) break;
+        if (dead_every(dk)) break;
         float v[R];
 #pragma unroll
         for (int k = 0; k < R; ++k) {
@@ -696,8 +701,9 @@ __device__ void down_t(const LayerD & l) {
     TP(xs0);
     for (int u = VB; u < nunits; u += VG) {
         const int r0 = u * RB, re = min(r0 + RB, E);
+        int dk = 0;
         for (int rr = 0; rr < RB; rr += DR * rows_pp) {
-            if (dead()) break;
+            if (dead_every(dk)) break;
             float v[DR];
 #pragma unroll
             for (int k = 0; k < DR; ++k) {
