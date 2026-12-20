@@ -4,7 +4,7 @@ Endpoints: POST /v1/chat/completions, /v1/completions, /completion (llama-server
 /tokenize, /detokenize; GET /v1/models, /health, /stats (telemetry), / (web UI).
 One engine sequence: requests are served one at a time (others wait).
 """
-import json, os, threading, time, traceback, uuid
+import sys, json, os, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
@@ -108,16 +108,33 @@ class Model:
         return text, thinking, tools
 
 
-def log_timings(n, r):
-    """per-request speed in the server log (as llama-server prints it)"""
+# llama-server style log lines (slot 0: the native server runs one sequence)
+def _log(task, msg):
+    print(f"slot {msg[0]:>12}: id  0 | task {task} | {msg[1]}", flush=True)
+
+
+def log_event(task, kind, r, n_ctx):
     t = r.timings()
-    pr = f"{t['prompt_n']} tokens in {t['prompt_ms']:.0f} ms, {t['prompt_per_second']:.1f} t/s"
-    if t["cache_n"]:
-        pr += f" ({t['cache_n']} reused from cache)"
-    gen = f"{t['predicted_n']} tokens in {t['predicted_ms']:.0f} ms, {t['predicted_per_second']:.1f} t/s"
-    if t["draft_n"]:
-        gen += f", drafts {t['draft_n_accepted']}/{t['draft_n']} accepted ({100.0 * t['draft_n_accepted'] / t['draft_n']:.0f}%)"
-    print(f"request {n}: prompt {pr} | generation {gen} | {r.finish_reason}", flush=True)
+    if kind == "start":
+        _log(task, ("launch_slot_", "processing task"))
+    elif kind == "prefill":
+        if r.cached:
+            _log(task, ("update_slots", f"n_past = {r.cached}, prompt cache reused"))
+        _log(task, ("update_slots", f"new prompt, n_ctx_slot = {n_ctx}, n_prompt_tokens = {r.prompt_total}, n_tokens evaluated = {r.prompt_n}"))
+        _log(task, ("update_slots", f"prompt done, n_past = {r.prompt_total}, {t['prompt_ms']:.2f} ms, {t['prompt_per_second']:.2f} tokens per second"))
+    elif kind == "progress":
+        d = f", draft acceptance {t['draft_n_accepted']}/{t['draft_n']}" if t["draft_n"] else ""
+        _log(task, ("update_slots", f"generating, n_decoded = {t['predicted_n']}, {t['predicted_per_second']:.2f} tokens per second{d}"))
+    elif kind == "end":
+        _log(task, ("print_timing", ""))
+        pn, pm, gn, gm = t["prompt_n"], t["prompt_ms"], t["predicted_n"], t["predicted_ms"]
+        print(f"prompt eval time = {pm:10.2f} ms / {pn:5d} tokens ({pm / max(pn, 1):8.2f} ms per token, {t['prompt_per_second']:8.2f} tokens per second)")
+        print(f"       eval time = {gm:10.2f} ms / {gn:5d} tokens ({gm / max(gn, 1):8.2f} ms per token, {t['predicted_per_second']:8.2f} tokens per second)")
+        print(f"      total time = {pm + gm:10.2f} ms / {pn + gn:5d} tokens")
+        if t["draft_n"]:
+            print(f"draft acceptance rate = {t['draft_n_accepted'] / t['draft_n']:.5f} ({t['draft_n_accepted']:5d} accepted / {t['draft_n']:5d} generated)")
+        _log(task, ("release", f"stop processing: n_past = {r.prompt_total + gn}, finish reason = {r.finish_reason}"))
+        sys.stdout.flush()
 
 
 def _sse(h, obj):
@@ -204,9 +221,12 @@ def make_handler(M: Model):
         def _run(self, ids, params, max_tokens, stop, cache, on_piece):
             with M.lock:
                 M.requests += 1
-                r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache)
+                task = M.requests
+                _log(task, ("launch_slot_", "processing task"))
+                r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache,
+                                   on_event=lambda kind, res: log_event(task, kind, res, M.eng.n_ctx))
                 M.last = dict(r.timings(), finish_reason=r.finish_reason)
-                log_timings(M.requests, r)
+                log_event(task, "end", r, M.eng.n_ctx)
                 return r
 
         def _stream_head(self):

@@ -77,7 +77,9 @@ class Generator:
         g = e.step(todo[-1], True); self.hist.append(todo[-1])
         return g, reuse, len(todo)
 
-    def generate(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None):
+    def generate(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None,
+                 on_event=None):
+        """on_event(kind, result) for logs: 'prefill' after the prompt, 'progress' every few seconds while generating"""
         """on_token(token_id, text_piece) -> False to cancel; stop: strings that end generation (not included)"""
         if not ids:
             raise ValueError("empty prompt")
@@ -87,6 +89,9 @@ class Generator:
         t0 = time.perf_counter()
         greedy, r.cached, r.prompt_n = self._prefill(ids, cache)
         t1 = time.perf_counter(); r.prompt_ms = 1000 * (t1 - t0)
+        if on_event:
+            on_event("prefill", r)
+        t_note = t1
         sampler = Sampler(params)
         dec = StreamDecoder(self.tok)
         text = ""; stop = [s for s in stop if s]
@@ -116,6 +121,10 @@ class Generator:
                 if on_token(tok, text[emitted:safe]) is False:
                     r.finish_reason = "cancelled"; break
                 emitted = safe
+            if on_event and time.perf_counter() - t_note > 5.0:
+                t_note = time.perf_counter()
+                r.predicted_ms = 1000 * (t_note - t1); r.predicted_n = len(r.tokens)
+                on_event("progress", r)
             if should_stop and should_stop():
                 r.finish_reason = "cancelled"; break
             if len(r.tokens) >= max_tokens:
