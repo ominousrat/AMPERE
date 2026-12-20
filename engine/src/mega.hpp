@@ -8,15 +8,22 @@ namespace mk {
 
 struct TabUpd { int layer, expert; unsigned long long base; };
 
+// One launch runs nt <= TMAX consecutive tokens (decode: 1; draft verification: up to TMAX). The recurrent state
+// (GDN conv window, GDN state, PLE history) lives in a ring of NSL slots: token t of a launch reads slot (slot+t) and
+// writes slot (slot+t+1), so after verification keeping m tokens is just slot += m (no copies, nothing to undo).
+constexpr int TMAX = 4, NSL = TMAX + 1;
+
 struct Inputs {        // pinned, device-mapped: written by the host before each step
-    float emb[2048];
-    float ple[2048];
-    int pos;
-    int tok;
+    float emb[TMAX][2048];
+    float ple[TMAX][2048];
+    int pos;             // position of token 0
+    int nt;              // tokens in this launch
+    int slot;            // state slot token 0 reads
+    int tok[TMAX];       // out: arg-max after each token (when the head runs)
     int err;
     int n_upd;           // expert-table updates applied at the start of the step
     TabUpd upd[64];
-    int ids[64 * 8];     // out: the routed experts of every layer
+    int ids[TMAX][64 * 8];   // out: the routed experts of every layer, per token
     int prog[256];       // debug: the last barrier each block reached
 };
 
@@ -30,8 +37,8 @@ struct LayerD {
     MatD hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;
     MatS qkvz_ba; MatD ssm_out;
     const float * conv_w, * dt, * ssm_a, * ssm_norm;
-    float * conv_state;   // [2][conv_k-1][nch], ping-pong by token parity
-    float * state;        // [nv][128 j][128 i]
+    float * conv_state;   // [NSL][conv_k-1][nch]
+    float * state;        // [NSL][nv][128 j][128 i]
     MatS wqkv; MatD wo;
     const float * q_norm, * k_norm;
     __half * kc, * vc;
@@ -42,7 +49,7 @@ struct LayerD {
     MatD ple_kv;
     const float * ple_nk, * ple_nq, * ple_nc;
     const __half * ple_cw;
-    float * ple_hist;     // [(kern-1)*dil][hc*n_embd]
+    float * ple_hist;     // [NSL][(kern-1)*dil][hc*n_embd]
 };
 
 struct Glob {
@@ -51,6 +58,8 @@ struct Glob {
     const LayerD * L;
     MatD head_down, head_up, output;
     const float * head_norm;
+    // per-token scratch: token t's copy of every buffer below (through moe_ids, attn_cnt, amax) is at + t * tsb bytes
+    unsigned long long tsb;
     float * res0, * res1, * xn, * li_a, * li_f, * li_s, * xm, * big, * gdn_o, * blk_out, * qbuf, * part, * logits_r, * h, * ffn_out,
           * logits, * ple_kv, * moe_w;
     int * moe_ids;

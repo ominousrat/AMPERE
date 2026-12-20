@@ -26,6 +26,12 @@ int           ae_batch(ae_engine * e, const int * toks, int n, int n_out);
 int           ae_batch_max(ae_engine * e);
 int           ae_batch_argmax(ae_engine * e, int * out);   // arg-max of each of the n_out rows; returns n_out
 int           ae_batch_select(ae_engine * e, int i);       // make row i the logits ae_logits / ae_topk read
+// draft verification in one megakernel launch: n (<= ae_verify_max) tokens, out[i] = arg-max after toks[i]; every
+// row's logits stay readable (ae_verify_select). Then ae_accept(m) keeps toks[0..m) (1 <= m <= n); nothing is undone.
+int           ae_verify(ae_engine * e, const int * toks, int n, int * out);
+int           ae_accept(ae_engine * e, int m);
+int           ae_verify_max(ae_engine * e);
+int           ae_verify_select(ae_engine * e, int i);
 void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
 #ifdef __cplusplus
 }

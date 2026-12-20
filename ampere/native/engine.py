@@ -37,6 +37,10 @@ class Engine:
         L.ae_batch_max.restype = c_int; L.ae_batch_max.argtypes = [vp]
         L.ae_batch_argmax.restype = c_int; L.ae_batch_argmax.argtypes = [vp, ctypes.POINTER(c_int)]
         L.ae_batch_select.restype = c_int; L.ae_batch_select.argtypes = [vp, c_int]
+        L.ae_verify.restype = c_int; L.ae_verify.argtypes = [vp, ctypes.POINTER(c_int), c_int, ctypes.POINTER(c_int)]
+        L.ae_accept.restype = c_int; L.ae_accept.argtypes = [vp, c_int]
+        L.ae_verify_max.restype = c_int; L.ae_verify_max.argtypes = [vp]
+        L.ae_verify_select.restype = c_int; L.ae_verify_select.argtypes = [vp, c_int]
         L.ae_info.argtypes = [vp, ctypes.POINTER(c_double)]
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
@@ -44,6 +48,7 @@ class Engine:
         self.n_vocab = L.ae_n_vocab(self.e)
         self.n_ctx = L.ae_n_ctx(self.e)
         self.batch_max = L.ae_batch_max(self.e)
+        self.verify_max = L.ae_verify_max(self.e)
         self._ids = (c_int * 64)(); self._lg = (c_float * 64)(); self._lse = c_float()
 
     # one token; returns the greedy next token when want_logits, else -1
@@ -70,6 +75,23 @@ class Engine:
                 m = self.lib.ae_batch_argmax(self.e, am)
                 out = list(am[:m])
         return out
+
+    # draft verification: one launch over toks (<= verify_max); returns the arg-max after each token. Every row's
+    # logits stay readable via verify_select(i). Must be followed by accept(m): keep toks[:m] (1 <= m <= len(toks)).
+    def verify(self, toks):
+        n = len(toks)
+        arr = (ctypes.c_int * n)(*toks); out = (ctypes.c_int * n)()
+        if self.lib.ae_verify(self.e, arr, n, out) < 0:
+            raise EngineError("ae_verify failed (see the log above)")
+        return list(out)
+
+    def accept(self, m):
+        if self.lib.ae_accept(self.e, int(m)) != 0:
+            raise EngineError("ae_accept failed")
+
+    def verify_select(self, i):
+        if self.lib.ae_verify_select(self.e, int(i)) != 0:
+            raise EngineError("ae_verify_select: no such row")
 
     def select(self, i):
         if self.lib.ae_batch_select(self.e, int(i)) != 0:

@@ -28,8 +28,8 @@ void hc_init(hipStream_t st, float * res, const float * emb, int n, int E, int H
 
 // gated delta net: conv over the tokens (state window in cs, final window to cn), then the recurrence and the gated norm
 void gdn_conv(hipStream_t st, const float * x, int ldx, const float * cs, float * cn, const float * w, float * out, int nch, int n);
-void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int ldb, const float * dt, const float * a, float * state,
-             const float * nw, float * out, int nk, int nv, float eps, int n, float * snap, size_t snap_stride);
+void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int ldb, const float * dt, const float * a, const float * sin,
+             float * sout, const float * nw, float * out, int nk, int nv, float eps, int n);
 
 // attention: q/k norm + rope, k/v into the cache at pos0 + t; causal attention over the cache; * sigmoid(gate)
 void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, __half * kc, __half * vc,
@@ -48,7 +48,7 @@ void moe_combine(hipStream_t st, const float * dn, const float * sh, const float
 
 // PLE (n-gram embedding) layer: gate per token and stream, then the dilated conv over the tokens
 void ple(hipStream_t st, const float * rin, float * rout, const float * add, const float * inj, int ld_inj, const float * kv, int ldkv,
-         const float * wk, const float * wq, const float * wc, const __half * cw, float * hist, float * gates, int n, int E, int HC, int kern,
+         const float * wk, const float * wq, const float * wc, const __half * cw, const float * hin, float * hout, float * gates, int n, int E, int HC, int kern,
          int dil, float eps);
 
 void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, int n);
