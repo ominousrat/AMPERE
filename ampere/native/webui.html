@@ -82,8 +82,8 @@ async function send(text) {
         if (d.reasoning_content) { reasoning += d.reasoning_content; pre.textContent = reasoning; det.style.display = ''; }
         if (d.content) { content += d.content; body.textContent = content; }
         if (d.tool_calls) body.textContent += '\n[tool call] ' + JSON.stringify(d.tool_calls);
-        if (o.timings) { const t = o.timings;
-          meta.textContent = `${t.predicted_n} tokens · ${t.predicted_per_second.toFixed(1)} t/s · prompt ${t.prompt_n} tok ${t.prompt_per_second.toFixed(0)} t/s` +
+        if (o.timings) { const t = o.timings, live = !o.choices[0].finish_reason;
+          meta.textContent = (live ? '● ' : '') + `${t.predicted_n} tokens · ${t.predicted_per_second.toFixed(1)} t/s · prompt ${t.prompt_n} tok ${t.prompt_per_second.toFixed(0)} t/s` +
             (t.draft_n ? ` · drafts ${t.draft_n_accepted}/${t.draft_n}` : ''); }
         $('log').scrollTop = $('log').scrollHeight;
       }

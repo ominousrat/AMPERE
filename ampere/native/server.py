@@ -268,6 +268,8 @@ def make_handler(M: Model):
                      "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
                 if extra:
                     o.update(extra)
+                elif M.gen.live is not None:
+                    o["timings"] = M.gen.live.timings()   # live speed in every chunk (the final one carries the totals)
                 _sse(self, o)
 
             chunk({"role": "assistant", "content": None})
@@ -325,9 +327,12 @@ def make_handler(M: Model):
             def on_piece(_t, s):
                 try:
                     if s:
-                        _sse(self, {"content": s, "stop": False} if native else
+                        o = ({"content": s, "stop": False} if native else
                              {"id": cid, "object": "text_completion", "created": created, "model": M.name,
                               "choices": [{"index": 0, "text": s, "finish_reason": None}]})
+                        if M.gen.live is not None:
+                            o["timings"] = M.gen.live.timings()
+                        _sse(self, o)
                 except (BrokenPipeError, ConnectionResetError):
                     return False
                 return True

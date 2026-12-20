@@ -49,6 +49,7 @@ class Generator:
         self.ckpt = None        # tokens covered by the checkpoint
         self.stop_ids = set(stop_ids)
         self.last = {}          # telemetry of the last request
+        self.live = None        # the Result of the request in progress
 
     # bring the engine to: all of ids[:-1] consumed; returns logits-ready greedy token after feeding ids[-1]
     def _prefill(self, ids, cache=True):
@@ -86,6 +87,7 @@ class Generator:
         if len(ids) + 1 >= self.eng.n_ctx:
             raise ValueError(f"prompt of {len(ids)} tokens does not fit the context of {self.eng.n_ctx}")
         r = Result(prompt_total=len(ids))
+        self.live = r   # read by the server while streaming (live tokens/s); predicted_* kept current below
         t0 = time.perf_counter()
         greedy, r.cached, r.prompt_n = self._prefill(ids, cache)
         t1 = time.perf_counter(); r.prompt_ms = 1000 * (t1 - t0)
@@ -105,6 +107,7 @@ class Generator:
             if tok in self.stop_ids:
                 r.finish_reason = "stop"; break
             r.tokens.append(tok)
+            r.predicted_n = len(r.tokens); r.predicted_ms = 1000 * (time.perf_counter() - t1)
             text += dec.push(tok)
             hit = -1
             for s in stop:

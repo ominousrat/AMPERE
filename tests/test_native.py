@@ -204,3 +204,15 @@ class TestAdaptiveDraft(unittest.TestCase):
             d = a([0])
             if d: a.feedback(len(d), len(d))
         self.assertEqual(len(a([0])), 3)
+
+
+class TestLiveTimings(unittest.TestCase):
+    def test_live_counts_while_streaming(self):
+        from ampere.native.gen import Generator
+        from ampere.native.sampling import SamplingParams
+        g = Generator(FakeEngine(), FakeTok(), stop_ids=[1])
+        seen = []
+        p = SamplingParams(); p.temperature = 0
+        g.generate([3, 4], p, max_tokens=5, on_token=lambda t, s: seen.append(g.live.timings()["predicted_n"]) or True)
+        self.assertTrue(seen and seen[0] >= 1 and seen == sorted(seen))   # counts grow during the stream
+        self.assertIn("predicted_per_second", g.live.timings())
