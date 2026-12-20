@@ -766,6 +766,7 @@ void ae_engine::build_mega() {
     }
     g.exp_sg = (unsigned) x_sg;
     g.counts = counts; g.bar = bar; g.in = in_d;
+    g.deadline = (unsigned long long) (getenv("AE_DEADLINE_MS") ? atof(getenv("AE_DEADLINE_MS")) : 2000.0) * 100000ull;   // 100 MHz clock
     hipDeviceProp_t pr; HC(hipGetDeviceProperties(&pr, 0));
     const int per_cu = mk::max_blocks_per_cu();
     // leave room for the desktop's own waves: a block that cannot become resident would stall every grid barrier
@@ -846,6 +847,7 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
         }
     }
     HC(hipStreamSynchronize(st));
+    if (in->err == 2) { in->err = 0; throw std::runtime_error("megakernel launch passed its deadline (AE_DEADLINE_MS) and was abandoned"); }
     if (in->err) throw std::runtime_error("megakernel barrier timeout (blocks not co-resident?)");
     const double ts3 = now();
     cache_step(nt);

@@ -1,6 +1,6 @@
-# ADR-0003: Native HIP engine replaces llama.cpp at runtime (branch `custom-engine`)
+# ADR-0003: Native HIP engine replaces llama.cpp at runtime
 
-Status: ACCEPTED for branch `custom-engine` (2026-12-20). It supersedes ADR-0001 **on this branch only**; `main` stays on llama.cpp + patches.
+Status: ACCEPTED (2026-12-20, written on branch `custom-engine`; merged into `main` on 2026-12-21 at the owner's request). It supersedes ADR-0001: the native engine is the default runtime, and llama.cpp + patches remain only as the legacy `--backend vulkan|cuda|hip|cpu` path.
 
 Owner request of 2026-12-20: "please write a custom setup with a custom kernel from scratch. for this project, do not and i repeat do NOT use llama.cpp, but a custom kernel, test it for speed etc. make sure to keep all features." A follow-up the same day: "u dont need the exact same output if the performance makes up for it".
 
@@ -12,7 +12,7 @@ This builds on the `engine` branch experiment (its ADR-0002, commits 1a7ee58 and
 - That engine lacked everything around decoding: tokenizer, chat template, sampling, server, batched prefill and speculation.
 
 ## Decision
-- **Engine.** `engine/` is the only runtime compute path on this branch: HIP/C++ with its own GGUF reader and no ggml or llama.cpp code.
+- **Engine.** `engine/` is the default runtime compute path: HIP/C++ with its own GGUF reader and no ggml or llama.cpp code.
   - **Decode:** one persistent megakernel per token (`mega.hip`).
   - **Prefill and verification:** batched kernels (`batch.hip`). Dequantizing GEMM tiles on the RDNA4 WMMA units, with f16 operands and f32 accumulation.
 - **Front end.** `ampere/native/` is pure Python: GGUF tokenizer, Jinja chat template, sampler, generator with prompt-cache checkpoints, and an OpenAI-compatible server plus web UI. `ampere run` defaults to it (`--backend native`).

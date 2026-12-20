@@ -70,6 +70,7 @@ struct Glob {
     Inputs * in;
     int want_head;
     int prefetch;      // L2 prefetch of the next phase during barrier waits
+    unsigned long long deadline;   // wall-clock ticks (100 MHz) a launch may run before every loop gives up (in->err = 2)
     unsigned exp_sg;   // bytes of one expert's gate (= up) slice: base, base+sg, base+2sg
     unsigned long long * trace;   // AE_TRACE: [2*barrier] = phase, wall clock (block 0)
 };

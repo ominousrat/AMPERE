@@ -27,11 +27,29 @@ Owner request: "write a custom setup with a custom kernel from scratch … do NO
 - **Front end:** tokenizer matches the HF tokenizer on 5,000 fuzz strings. Chat template, reasoning split, tool calls, streaming, /completion, /tokenize and /stats were all tested.
 - **Unit tests:** 56 of 56 pass.
 
+**Since then** [verified 2026-12-20 unless marked]:
+- **Multi-token megakernel launches (draft verification, up to 4 tokens).**
+  - Recurrent state sits in a 5-slot ring, so a rollback is just a slot index.
+  - Verify logits equal step-by-step decode (max |Δ| 1e-4).
+  - Verify costs 19.7 / 25.3 / 29.5 ms for 2 / 3 / 4 tokens, against 15.0 ms for one step.
+- **N-gram (prompt lookup) speculative decoding in the generator** (`ampere/native/draft.py`). Output is identical with and without it.
+  - Code-edit prompt: 63–68 → 125 t/s.
+  - Chat: no change.
+  - It is not yet switched on by the server or CLI: `Generator.spec` is None by default.
+- **Prefill is deterministic** (split-K sums in a fixed order).
+- **Retired:** the per-op graph path (`AE_MODE=graph`, per-layer dumps).
+- **Incident:** an experimental multi-row output head (`mv_output_multi`, reverted) hung the desktop GPU and crashed the PC twice. Rules since then:
+  - test new device code in a standalone kernel first;
+  - stop after the first hang;
+  - ask the owner before the first run of untested kernel code.
+- **Megakernel launch deadline** (`AE_DEADLINE_MS`, default 2000): long loops and the barrier spin give up, and the launch fails with an error instead of hanging the GPU. **Committed untested [unverified]**: auto mode blocked GPU runs after the crashes. The first run after this commit should be a plain decode, then a run with `AE_DEADLINE_MS=1`, which must fail cleanly.
+
 **Missing compared with the llama.cpp path (the work list, in order):**
-1. **Speculation (MTP, n-gram, DFlash2).**
-   - The batched path is too slow to verify drafts: 2 tokens take 31 ms and 4 take 43 ms, against 18 ms for one step.
-   - A skinny one-wave-per-row kernel was slower still and was removed.
-   - It needs a multi-token megakernel, or the verify tokens run inside the decode megakernel, plus GDN/conv/PLE state snapshots for rollback (`gdn_rec` already supports per-token snapshots).
+1. **Speculation, rest of it.**
+   - Switch n-gram drafts on in the server and CLI.
+   - MTP drafts: plan is the nextn layer fused into the verify launch, with input (h_j, argmax_j) per row and a reduced draft vocabulary.
+   - DFlash2.
+   - A multi-row output head; the first attempt hung, see the incident above.
 2. QSA sparse attention. The engine uses full attention, so it is exact only below 2048 tokens of context [unverified how much quality changes above that].
 3. Further prefill gains.
    - At ubatch 1024: MoE about 520 ms, partly PCIe streaming of the pinned experts; dense 190–290 ms; GDN 158 ms (sequential per token); hc 78 ms.

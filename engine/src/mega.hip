@@ -42,6 +42,7 @@ struct Smem {
     float sm[8], sl[8];
     int last;
     int tt;              // the token this pass of a phase works on (multi-token launches)
+    unsigned long long t_dead;   // wall clock after which this launch is abandoned (desktop safety)
     int vb, vg;          // this block's rank among the blocks working on token tt, and their number
     float xs[9 * NFF];   // the phase's input vector, staged once per block (instead of every thread reading it from L2)
     union {
@@ -59,6 +60,13 @@ template <class P> __device__ __forceinline__ P tbp(P p) {
     return reinterpret_cast<P>(reinterpret_cast<uintptr_t>(p) + (uintptr_t) s.tt * (uintptr_t) g.tsb);
 }
 #define TB(p) tbp(p)
+// a launch past its deadline: long loops stop (only loops without a block barrier inside, so stopping per wave is safe)
+// and the host reports an error. A hung persistent kernel cannot be killed and takes the desktop GPU down with it.
+__device__ __forceinline__ bool dead() {
+    if (wall_clock64() <= s.t_dead) return false;
+    __hip_atomic_store(&g.in->err, 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return true;
+}
 // phases split their work over the blocks given to the current token (all of them, or a share when tokens run side by side)
 #define VG ((unsigned) s.vg)
 #define VB ((unsigned) s.vb)
@@ -125,7 +133,7 @@ __device__ __forceinline__ void gsync(unsigned & target, int ph = 0, const MatD 
         while (__hip_atomic_load(g.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
             __builtin_amdgcn_s_sleep(AE_SLEEP);
             if ((++spins & 1023) == 0) {   // a block never arrived: give up instead of hanging the desktop GPU
-                if (spins > (1u << 22) || __hip_atomic_load(&g.in->err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) {
+                if (spins > (1u << 22) || dead() || __hip_atomic_load(&g.in->err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) {
                     __hip_atomic_store(&g.in->err, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                     break;
                 }
@@ -197,6 +205,7 @@ __device__ __forceinline__ void mv_t(int nrows, XL && xl, RP && rowp, OUT && out
     for (int i = 0; i < 32; ++i) { xs0 += xr[i]; xs1 += xr[32 + i]; }
     if constexpr (C <= 32) {
         for (int it = VB; it < nit; it += VG) {
+            if (dead()) break;
             float v[R];
 #pragma unroll
             for (int k = 0; k < R; ++k) {
@@ -357,6 +366,7 @@ __device__ void hc_up_t(const MatD & wup, const float * li, float * xm) {
     for (int i = 0; i < 32; ++i) { xs0 += xr[i]; xs1 += xr[32 + i]; }
     TP(xs0);
     for (int it = VB; it < nit; it += VG) {
+        if (dead()) break;
         float v[R];
 #pragma unroll
         for (int k = 0; k < R; ++k) {
@@ -511,6 +521,7 @@ __device__ __attribute__((noinline)) void attn_split(const LayerD & l, int pos) 
 #pragma unroll
         for (int i = 0; i < PL; ++i) acc[i] = 0.f;
         for (int p = p0 + w; p < p1; p += 8) {
+            if (((p - p0) & 255) == 0 && dead()) break;
             const uint4 kr = *(const uint4 *) (l.kc + ((size_t) p * nkv + gq) * HD + lane * PL);
             const __half * kh = (const __half *) &kr;
             float sc = 0.f;
@@ -686,6 +697,7 @@ __device__ void down_t(const LayerD & l) {
     for (int u = VB; u < nunits; u += VG) {
         const int r0 = u * RB, re = min(r0 + RB, E);
         for (int rr = 0; rr < RB; rr += DR * rows_pp) {
+            if (dead()) break;
             float v[DR];
 #pragma unroll
             for (int k = 0; k < DR; ++k) {
@@ -884,7 +896,8 @@ __device__ __attribute__((noinline)) void mv_output_multi(int nt) {
 #endif
 __global__ __launch_bounds__(NT, AE_WPE) void decode(int want_head) {
     unsigned target = 0;
-    if (threadIdx.x == 0) s.tp_n = 0;
+    if (threadIdx.x == 0) { s.tp_n = 0; s.t_dead = wall_clock64() + g.deadline; }
+    __syncthreads();
     const int pos0 = g.in->pos, nt = uni(g.in->nt);
     float * res[2] = {g.res0, g.res1};
     int cur = 0;
