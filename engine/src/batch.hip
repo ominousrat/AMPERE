@@ -159,18 +159,19 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRo
 
 template <int T, int TN>
 __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, size_t rb, int K, int rows, const float * __restrict__ X, int ldx,
-                                              float * __restrict__ Y, int ldy, int n, float alpha) {
+                                              float * __restrict__ Y, int ldy, int n, float alpha, float * __restrict__ part) {
     const int r0 = blockIdx.x * TM, t0 = blockIdx.y * TN;
     const int nrow = min(TM, rows - r0), ntok = min(TN, n - t0);
-    // split-K (gridDim.z > 1): each split adds its K range into the zeroed output
+    // split-K (gridDim.z > 1): each split writes its partial sums to part[z][token][row]; split_sum adds them in order
+    // (deterministic, unlike atomics: the same prompt gives the same logits)
     const int kc = K / gridDim.z, kb = blockIdx.z * kc;
     const bool split = gridDim.z > 1;
+    float * pz = part + (size_t) blockIdx.z * n * rows;
     tile_gemm<T, TN>(kb, kb + kc, nrow, ntok,
         [&](int r) { return W + (size_t) (r0 + r) * rb; },
         [&](int t) { return X + (size_t) (t0 + t) * ldx; },
         [&](int t, int r, float v) {
-            float * y = &Y[(size_t) (t0 + t) * ldy + r0 + r];
-            if (split) atomicAdd(y, alpha * v); else *y = alpha * v;
+            if (split) pz[(size_t) (t0 + t) * rows + r0 + r] = v; else Y[(size_t) (t0 + t) * ldy + r0 + r] = alpha * v;
         });
 }
 
@@ -195,6 +196,15 @@ __global__ __launch_bounds__(256) void gemm_moe_k(const uint8_t * const * __rest
     }
 }
 
+__global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int rows, float * __restrict__ Y, int ldy, float alpha) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x, tot = (size_t) n * rows;
+    if (i >= tot) return;
+    float a = 0.f;
+    for (int z = 0; z < sp; ++z) a += part[(size_t) z * tot + i];
+    Y[(i / rows) * ldy + i % rows] = alpha * a;
+}
+static float * g_part = nullptr; static size_t g_part_n = 0;
+
 #define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS)
 
 void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n, float alpha) {
@@ -207,15 +217,23 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
     if (tiles < 128 && ksteps >= 8) {
         int sp = std::min((256 + tiles - 1) / tiles, ksteps / 4);
         while (ksteps % sp) --sp;
-        if (sp > 1) {
-            grid.z = sp;
-            (void) hipMemset2DAsync(Y, sizeof(float) * ldy, 0, sizeof(float) * rows, n, st);
+        const size_t need = (size_t) sp * n * rows;
+        if (sp > 1 && need > g_part_n) {   // grows once to the largest split GEMM (sized on the first, largest batches)
+            (void) hipStreamSynchronize(st);
+            if (g_part) (void) hipFree(g_part);
+            if (hipMalloc(&g_part, need * sizeof(float)) != hipSuccess) { g_part = nullptr; g_part_n = 0; sp = 1; }
+            else g_part_n = need;
         }
+        if (sp > 1) grid.z = sp;
     }
-#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha); \
-                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha); break;
+#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, g_part); \
+                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, g_part); break;
     switch (type) { BK_TYPES(C) default: abort(); }
 #undef C
+    if (grid.z > 1) {
+        const size_t tot = (size_t) n * rows;
+        split_sum_k<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha);
+    }
 }
 
 void gemm_moe(hipStream_t st, int type, const uint8_t * const * ta, const uint8_t * const * tb, size_t rb, int K, int rows, const int * off,

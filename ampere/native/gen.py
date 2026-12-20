@@ -41,8 +41,10 @@ class Generator:
     """Owns one engine sequence. Not thread safe: the server serialises requests."""
     CKPT = 0   # checkpoint slot: state before the last token of the previous prompt
 
-    def __init__(self, eng, tok, stop_ids=()):
+    def __init__(self, eng, tok, stop_ids=(), spec=None):
         self.eng, self.tok = eng, tok
+        # speculative decoding: drafter(history) -> list of proposed next tokens (verified in one engine launch)
+        self.spec = spec
         self.hist = []          # tokens the engine has consumed
         self.ckpt = None        # tokens covered by the checkpoint
         self.stop_ids = set(stop_ids)
@@ -90,8 +92,11 @@ class Generator:
         text = ""; stop = [s for s in stop if s]
         hold = max((len(s) for s in stop), default=0)
         emitted = 0; hit = -1
+        e = self.eng
+        vmax = getattr(e, "verify_max", 1)
+        queue = [sampler.sample(e, greedy, self.hist)]   # sampled, not yet emitted; all but the last already consumed
         while True:
-            tok = sampler.sample(self.eng, greedy, self.hist)
+            tok = queue.pop(0)
             if tok in self.stop_ids:
                 r.finish_reason = "stop"; break
             r.tokens.append(tok)
@@ -115,9 +120,33 @@ class Generator:
                 r.finish_reason = "cancelled"; break
             if len(r.tokens) >= max_tokens:
                 r.finish_reason = "length"; break
-            if len(self.hist) + 1 >= self.eng.n_ctx:
+            if len(self.hist) + 1 >= e.n_ctx:
                 r.finish_reason = "length"; break
-            greedy = self.eng.step(tok, True); self.hist.append(tok)
+            if queue:
+                continue   # an accepted draft: the engine has consumed it already
+            drafts = []
+            if self.spec is not None and vmax > 1:
+                room = min(vmax - 1, max_tokens - len(r.tokens) - 1, e.n_ctx - len(self.hist) - 2)
+                if room > 0:
+                    drafts = list(self.spec(self.hist + [tok]))[:room]
+            if not drafts:
+                greedy = e.step(tok, True); self.hist.append(tok)
+                queue.append(sampler.sample(e, greedy, self.hist))
+                continue
+            # one launch over tok + drafts; position i is sampled from the target model, a draft stands while it
+            # equals that sample (exact for any sampler, the drafts being deterministic)
+            out = e.verify([tok] + drafts)
+            acc = []
+            for i in range(len(drafts) + 1):
+                e.verify_select(i)
+                y = sampler.sample(e, out[i], self.hist + [tok] + acc)
+                if i < len(drafts) and y == drafts[i]:
+                    acc.append(y); continue
+                break
+            e.accept(1 + len(acc))
+            self.hist += [tok] + acc
+            r.draft_n += len(drafts); r.draft_n_accepted += len(acc)
+            queue = acc + [y]
         text += dec.flush() if r.finish_reason != "stop" or hit < 0 else ""
         if on_token and len(text) > emitted and r.finish_reason != "cancelled":
             on_token(None, text[emitted:])
