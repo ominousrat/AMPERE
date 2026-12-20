@@ -269,7 +269,7 @@ def resolve_placement(profile, hw, cfg):
         if v not in PLACEMENTS: raise ValueError(f"--{name} must be one of {', '.join(PLACEMENTS)}")
     ngram = cfg.ngram_mode if cfg.ngram_mode != "auto" else profile.get("ngram", {}).get("default_mode", "ssd")
     unified = hw.unified and cfg.unified and cfg.backend != "cpu"
-    experts = cfg.experts_mode if cfg.experts_mode != "auto" else ("vram" if unified else "ram")
+    experts = cfg.experts_mode if cfg.experts_mode != "auto" else ("vram" if unified else profile.get("placement", {}).get("experts_dgpu", "ram"))
     if cfg.backend == "cpu" and "vram" in (ngram, experts):
         raise ValueError("vram placement needs a GPU backend (--backend cpu has none)")
     if experts == "vram" and not profile.get("moe") and cfg.experts_mode == "vram":

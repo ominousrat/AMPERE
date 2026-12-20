@@ -370,3 +370,30 @@ class TestDense(unittest.TestCase):
         self.assertAlmostEqual(sum(g["dense_ffn"].values()) / 2**30, 10.86, delta=0.01)
         draft = find_draft(self.P, m); self.assertTrue(draft and "dflash" in draft)
         self.assertEqual(check_draft(self.P, draft), [])
+
+
+NEMO_KV = {"general.architecture": "nemochonk", "nemochonk.expert_count": 512, "nemochonk.expert_used_count": 10, "nemochonk.block_count": 40}
+
+class TestNemoChonk(unittest.TestCase):
+    P = load_profiles()["nemochonk_95b_a7b"]
+
+    def test_matches(self):
+        self.assertEqual(resolve(NEMO_KV)["identity"]["id"], "nemochonk_95b_a7b")
+        self.assertEqual(check(self.P, NEMO_KV), [])
+
+    def test_experts_stream_from_the_file_on_a_dgpu(self):
+        p = make_plan(self.P, HW, UserConfig(mtp=False), "m")
+        self.assertEqual(p.placement["experts"], "ssd")
+        self.assertIn("-cmoe", p.flags); self.assertIn("--moe-cache-mib", p.flags)
+        self.assertNotIn("LLAMA_MOE_CACHE_GPU", p.env)            # never pins the experts
+        self.assertEqual(make_plan(self.P, HW, UserConfig(mtp=False, experts_mode="ram"), "m").placement["experts"], "ram")
+        self.assertEqual(make_plan(load_profiles()["qwen4_35b_a3b"], HW, UserConfig(), "m").placement["experts"], "ram")   # unchanged
+
+    @unittest.skipUnless(__import__("os").path.isdir("/home/rat/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL"), "NemoChonk not present")
+    def test_real_file(self):
+        from ampere.splits import model_in_dir
+        from ampere.planner.plan import gguf_sizes
+        from ampere.profiles.registry import read_gguf_kv
+        m = model_in_dir("/home/rat/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL"); self.assertIn("-00001-of-00002", m)
+        self.assertEqual(resolve(read_gguf_kv(m))["identity"]["id"], "nemochonk_95b_a7b")
+        self.assertAlmostEqual(gguf_sizes(m)["all_experts"] / 2**30, 44.62, delta=0.01)   # both shards counted

@@ -1,0 +1,46 @@
+schema_version = 1
+# NemoChonk-Nano-95B-A7B-Preview (Mistral): hybrid MoE. Checked against the unsloth UD-Q4_K_XL split GGUF with tools/gguf_dump.py, 2026-12-19:
+#   40 blocks (29 gated-delta-product recurrent, 8 attention + 7 sparse-attention indexers, 3 hyper-connection streams), 512 routed experts
+#   (10 used, 1 shared) in 28 MoE layers with a 768-wide latent, dense FFN in layers 0, 1, 38, 39; vocab 262144; no MTP block.
+#   49.70 GiB = routed experts 44.62 + the rest 4.28 + token_embd 0.80.
+# Pin 4066b9d has no nemochonk: patch 0002 carries a backport of upstream 80ca635 ("model : add Mistral NemoChonk Nano and Flash support").
+# The experts are larger than this machine's RAM (30 GiB), so they stay in the file: hot ones in the VRAM expert cache, the rest read through
+# the page cache and, when evicted, from the SSD. GPU mode would have to pin ~38 GiB and is never used.
+[identity]
+id = "nemochonk_95b_a7b"
+display = "NemoChonk-Nano-95B-A7B"
+tier = "supported"
+
+[match]
+architecture = "nemochonk"
+min_experts = 512
+expert_used = 10
+
+[moe]
+experts = 512
+used = 10
+shared = 1
+
+[placement]
+experts_dgpu = "ssd"          # default --experts on a dGPU (-cmoe, VRAM cache, misses from the mmapped file, nothing pinned)
+
+[mtp]
+supported = false
+
+[spec]
+ngram_default = "off"
+
+[looping]
+supported = false
+
+[thinking]
+reasoning_effort = ["max", "high", "low"]   # template default high; no "off" in the template
+
+[memory]
+kv_default = "q8_0"
+kv_elems_per_token = 4992     # 8 attention layers x 1 kv head x 256 x (K + V) + 7 indexer keys x 128
+overhead_gib = 1.7            # compute (262k-vocab logits: 512 MiB at -ub 512) + recurrent and indexer state + slack; calibrated 2026-12-19 from VRAM peaks (server 12.49 GiB with a 6656 MiB cache at ctx 32k)
+slot_extra_mib = 64
+
+[prefill]
+ubatch_default = 512

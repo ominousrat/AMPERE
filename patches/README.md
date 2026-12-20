@@ -93,3 +93,9 @@ gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
       MUL_MAT -> SCALE fusion check uses too).
     - Hyper-connection kernels for 1-16 tokens.
   - `tests/test-backend-ops.cpp`: MUL_MAT cases for 9/12/16/17/24 tokens at k 2048 (40/40 pass on gfx1151).
+- **NemoChonk backport** (2026-12-19): upstream commit 80ca635 ("model : add Mistral NemoChonk Nano and Flash support", #35028), `src/` part
+  only (no converter, mtmd or tests), applied by hand on the pin. New: `src/models/nemochonk.cpp`, the arch/KV/tensor names, hparams
+  `ssm_householder_count`, `ssm_decay_min`, `router_bias_on_logits`, `relu_clamp` (`build_relu_clamp` in the relu² FFN paths),
+  an optional mask argument to `build_attn`, and nemochonk in the hybrid-memory filters (with an indexer cache). One hunk did not apply:
+  `auto_fkvr` in `llama-context.cpp` is `kv_unified` on the pin, so it became `kv_unified && arch != NEMOCHONK`. The later MTP commit
+  (3ea58b1) is not included (the unsloth file has no MTP block). Drop this part when the pin moves past 80ca635.
