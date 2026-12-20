@@ -84,7 +84,7 @@ def main():
               f"{len(d['cpu_layers'])} in RAM on the CPU ({d['cpu_gib']:.1f} GiB)   env: {plan.env}")
     else: print(f"cache: {plan.cache_mib} MiB   env: {plan.env}")
     pl = plan.placement
-    if not prof.get("dense"):
+    if not plan.dense:
         print(f"placement: n-gram -> {pl['ngram']}{' (forced)' if pl['ngram_force'] else ''}, experts -> {pl['experts']}{' (forced)' if pl['experts_force'] else ''}")
     if o.users > 1: print(f"users: {o.users} concurrent conversations, {o.ctx} tokens of context each")
     for w in plan.warnings: print("WARNING:", w)

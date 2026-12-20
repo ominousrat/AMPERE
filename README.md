@@ -186,6 +186,20 @@ DFlash2 is a separate 395M-parameter draft model ([RadixArk/Qwen4-35B-A3B-Dflash
 - It needs 0.66 GiB of VRAM against MTP's 0.41, so the expert bank is about 256 MiB smaller. It replaces MTP; n-gram drafting still runs first.
 - It needs a build with patch 0002 (`ampere.sh` always applies it; run on Vulkan and CUDA, not tested on HIP), which carries the Qwen4 attention-mix capture (upstream PR #33695, not merged yet). Without that capture, acceptance drops to ~15% and it's slower than no drafting.
 
+## Qwen3.5-0.8B (small dense, hybrid attention)
+
+```bash
+./ampere.sh run ~/models/Qwen3.5-0.8B-Q4_K_M --users 4 --ctx 65536
+```
+
+- The whole model (0.5 GiB) runs on the GPU: no expert cache and no CPU offload. Its 18 linear-attention layers need no KV cache, so even
+  4 users with 64k tokens each fit in about 2.6 GiB of VRAM (measured).
+- About 330 t/s decode on the RX 9060 XT (Vulkan, 1 user, 2026-12-20).
+- Use the sampler Qwen recommends (for example temperature 0.6, top_p 0.95, top_k 20). At temperature 0 the model can think in a loop and never answer.
+  `"chat_template_kwargs": {"enable_thinking": false}` in a request turns thinking off.
+- Any dense GGUF without its own profile now also gets the dense plan (all layers that fit on the GPU, no `-cmoe`), instead of the MoE
+  flags that llama.cpp rejects ("MoE cache requires a MoE model").
+
 ## Muse-Glimmer-1.5-30B (dense)
 
 Muse-Glimmer-1.5-30B is a dense 28B model with no experts, so the expert cache does not apply. Point `run` at the model folder:

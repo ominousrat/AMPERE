@@ -397,3 +397,40 @@ class TestNemoChonk(unittest.TestCase):
         m = model_in_dir("/home/rat/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL"); self.assertIn("-00001-of-00002", m)
         self.assertEqual(resolve(read_gguf_kv(m))["identity"]["id"], "nemochonk_95b_a7b")
         self.assertAlmostEqual(gguf_sizes(m)["all_experts"] / 2**30, 44.62, delta=0.01)   # both shards counted
+
+
+Q35_DIR = "/home/rat/models/Qwen3.5-0.8B-Q4_K_M"
+Q35_KV = {"general.architecture": "qwen35", "qwen35.block_count": 24}
+
+class TestDenseWithoutProfile(unittest.TestCase):
+    """A dense file must never get the MoE flags: llama.cpp aborts with 'MoE cache requires a MoE model' (Qwen3.5-0.8B, 2026-12-20)."""
+
+    def test_generic_dense_file_gets_no_moe_flags(self):
+        from unittest import mock
+        sizes = dict(trunk_experts=0, all_experts=0, ngram=0, token_embd=200 * 2**20, total=500 * 2**20, n_trunk=24, n_expert=0,
+                     n_block=24, dense_ffn={i: 6 * 2**20 for i in range(24)})
+        with mock.patch("ampere.planner.plan.gguf_sizes", return_value=sizes):
+            p = make_plan(load_profiles()["generic"], HW, UserConfig(users=4, ctx=65536, ubatch=2048, vram_reserve_gib=0.5), "m")
+        self.assertNotIn("-cmoe", p.flags); self.assertNotIn("--moe-cache-mib", p.flags)
+        self.assertEqual(p.flags[p.flags.index("-ngl") + 1], "99"); self.assertNotIn("-ot", p.flags)
+        self.assertEqual((p.dense["gpu_layers"], p.dense["cpu_layers"]), (24, []))
+        # a MoE file under the generic profile keeps the expert cache
+        with mock.patch("ampere.planner.plan.gguf_sizes", return_value=dict(sizes, all_experts=2**30, trunk_experts=2**30, n_expert=64)):
+            self.assertIn("-cmoe", make_plan(load_profiles()["generic"], HW, UserConfig(), "m").flags)
+
+    def test_qwen35_profile(self):
+        p = load_profiles()["qwen35_0_8b"]
+        self.assertEqual(resolve(Q35_KV)["identity"]["id"], "qwen35_0_8b")
+        self.assertEqual(resolve({**Q35_KV, "qwen35.block_count": 32})["identity"]["id"], "generic")
+        self.assertEqual(check(p, Q35_KV), [])
+        pl = make_plan(p, HW, UserConfig(users=4, ctx=65536), "m")   # file not read: profile fallbacks
+        self.assertNotIn("-cmoe", pl.flags); self.assertEqual(pl.dense["cpu_layers"], [])
+
+    @unittest.skipUnless(__import__("os").path.isdir(Q35_DIR), "Qwen3.5-0.8B not present")
+    def test_real_file(self):
+        from ampere.splits import model_in_dir
+        from ampere.profiles.registry import read_gguf_kv
+        m = model_in_dir(Q35_DIR); kv = read_gguf_kv(m); p = resolve(kv)
+        self.assertEqual(p["identity"]["id"], "qwen35_0_8b"); self.assertEqual(check(p, kv), [])
+        pl = make_plan(p, HW, UserConfig(users=4, ctx=65536, ubatch=2048, vram_reserve_gib=0.5), m)
+        self.assertNotIn("-cmoe", pl.flags); self.assertEqual(pl.dense["gpu_layers"], 24)

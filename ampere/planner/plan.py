@@ -279,16 +279,18 @@ def resolve_placement(profile, hw, cfg):
 def ngram_gib_of(sizes):
     return sizes["ngram"] / 2**30 if sizes and sizes.get("ngram") else 10.8   # 10.8: the Qwen4 table when the file can't be read
 
-def is_dense(profile):
-    """A dense model (profile [dense]): no routed experts, so no expert cache. What does not fit in VRAM is whole FFN blocks in RAM."""
-    return bool(profile.get("dense"))
+def is_dense(profile, sizes=None):
+    """A dense model: no routed experts, so no expert cache (and no -cmoe). What does not fit in VRAM is whole FFN blocks in RAM.
+    Either the profile says so ([dense]) or the file has dense FFN matrices and no routed experts, so a model that only matches
+    the generic profile is not given the MoE flags (llama.cpp refuses --moe-cache-mib on a dense model)."""
+    return bool(profile.get("dense")) or bool(sizes and not sizes["all_experts"] and sizes["dense_ffn"])
 
 def plan_dense(profile, hw, cfg, sizes, p):
     """dGPU, dense model: attention, norms, output head, KV and the draft always on the GPU (-ngl 99); the FFN matrices (about 80% of
     the weights) of as many layers as fit go there too, the rest stay in RAM and run on the CPU (-ot ...=CPU). That keeps the 0.7 GiB
     output head, which a plain -ngl N would leave on the CPU, on the GPU. Sizes come from the file; without it, all layers on the GPU
     is not assumed: the profile's [dense] fallbacks are used."""
-    mem, d = profile.get("memory", {}), profile["dense"]
+    mem, d = profile.get("memory", {}), profile.get("dense", {})
     ub = cfg.ubatch or default_ubatch(profile, hw)
     ub_extra = profile.get("prefill", {}).get("ubatch_extra_gib", {}).get(str(ub), 0.0 if ub <= 512 else 0.8 * ub / 2048)
     if sizes and sizes["dense_ffn"]:
@@ -329,7 +331,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         if (cfg.ngram_mode == "vram" or cfg.experts_mode == "vram") and (b["gtt_left"] < 0 or b["ram_left"] < 0):
             no_fit("ngram" if cfg.ngram_mode == "vram" else "experts", f"unified memory: {b['need']:.1f} GiB do not fit in GPU-mappable memory",
                    cfg.ngram_force if cfg.ngram_mode == "vram" else cfg.experts_force)
-    elif cfg.backend != "cpu" and is_dense(profile):
+    elif cfg.backend != "cpu" and is_dense(profile, sizes):
         plan_dense(profile, hw, cfg, sizes, p)
     elif cfg.backend != "cpu":
         # VRAM: what the desktop uses now + the reserve stay free; the rest minus weights, KV, compute and MTP is the expert bank
@@ -371,7 +373,7 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
     if experts in ("ssd", "vram") and cfg.experts_force: evict.append(EXPERTS_RE)
     if cfg.backend == "cpu": f += ["-ngl", "0"]
     else:
-        if is_dense(profile):
+        if is_dense(profile, sizes):
             f += ["-ngl", "99"]
             if p.dense and p.dense["cpu_layers"]:   # the first K layers' FFN in RAM (computed there), everything else on the GPU
                 f += ["-ot", r"blk\.(" + "|".join(map(str, p.dense["cpu_layers"])) + r")\.ffn_(up|gate|down)\.weight=CPU"]

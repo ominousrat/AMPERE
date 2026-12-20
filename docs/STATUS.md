@@ -1,7 +1,7 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-19 (Muse-Glimmer-1.5-30B dense model + its DFlash2 draft; not committed yet)
+**Last updated:** 2026-12-20 (Qwen3.5-0.8B dense profile; generic dense models no longer get MoE flags)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Current state (read this first; the sections below are a chronological log)
@@ -527,3 +527,16 @@ Owner: "make sure i can use muse 1.5 from /home/rat/models/Muse-Glimmer-1.5-30B-
   VRAM peaks 12.8-13.0 GiB, plus one at 13.8 GiB during the n2 run. Planned use was about 0.4 GiB above actual, so `overhead_gib` 0.8 is conservative. The 13.8 peak was most likely the desktop growing; that is what the reserve is for.
 - Greedy outputs differ between configs (different batch shapes), as with Qwen. Chat answers checked by hand: correct.
 - **Not done:** long context / prefill, ubatch > 512, ngram-simple, HIP, the CPU thread count (`-t 6`), lowering `overhead_gib` to fit one more layer.
+
+## Qwen3.5-0.8B (2026-12-20): dense hybrid model, plus a generic dense fix
+- Bug: a model without its own profile got the generic profile, and the planner gave every non-`[dense]` profile `-cmoe --moe-cache-mib`.
+  llama.cpp then refused to load a dense file: "MoE cache requires a MoE model". Fix: `is_dense(profile, sizes)` is also true when the file
+  has dense FFN matrices and no routed experts, so such a file takes `plan_dense`. The CLI prints the placement line only for MoE plans.
+  Test: `TestDenseWithoutProfile`.
+- New profile `profiles/qwen35_0_8b` (arch `qwen35`, 24 blocks). [verified 2026-12-20, gguf_dump] 6 full-attention layers (interval 4,
+  2 kv heads x 256), so KV = 6144 elements per token; 18 gated-DeltaNet layers; vocab 248320. Other Qwen3.5 dense sizes still fall back to the
+  generic dense plan (the KV estimate there is the conservative default).
+- Measured on the RX 9060 XT, Vulkan, with the owner's command (`--ubatch 2048 --vram-reserve 0.5 --ctx 65536 --users 4`): loads; about
+  330 t/s decode at 1 user; 2.6 GiB of VRAM in use (planner estimate about 3.5: conservative). `slot_extra_mib`/`overhead_gib` are estimates,
+  not calibrated (the server does not log buffer sizes at this verbosity). At temperature 0 it thinks in a loop (3000 tokens, no answer);
+  with temperature 0.6 it answers correctly.

@@ -1,0 +1,39 @@
+schema_version = 1
+# Qwen3.5-0.8B: a small DENSE hybrid model (no experts, no MTP block, no n-gram table). Checked against
+# Qwen3.5-0.8B-Q4_K_M.gguf with tools/gguf_dump.py, 2026-12-20:
+#   architecture qwen35, 24 blocks, n_embd 1024, n_ff 3584, vocab 248320, context_length 262144.
+#   full_attention_interval 4 -> 6 full-attention layers (8 q heads / 2 kv heads x 256); the other 18 are linear-attention
+#   (gated DeltaNet: ssm inner 2048, state 128, 16 heads, conv kernel 4) with a fixed per-sequence recurrent state.
+# The whole model (~0.5 GiB) fits in VRAM on any supported card, so the planner's dense path puts every layer on the GPU.
+[identity]
+id = "qwen35_0_8b"
+display = "Qwen3.5-0.8B (dense, hybrid attention)"
+tier = "supported"            # runs fully on the GPU; no AMPERE-specific kernels or caches
+
+[match]
+architecture = "qwen35"
+block_count = 24              # other Qwen3.5 dense sizes have different head/layer counts (KV below) and fall back to generic
+
+[dense]
+# fallbacks for when the GGUF can't be read (Q4_K_M values); the planner reads the real sizes from the file
+layers = 24
+ffn_gib_per_layer = 0.0063
+fixed_gpu_gib = 0.14
+
+[mtp]
+supported = false
+
+[spec]
+ngram_default = "off"         # not measured on this model
+
+[looping]
+supported = false
+
+[memory]
+kv_default = "q8_0"
+kv_elems_per_token = 6144     # 6 full-attention layers x 2 kv heads x 256 x (K + V)
+slot_extra_mib = 24           # per slot: 18 DeltaNet layers x (16 x 128 x 128 f32 state = 1 MiB + conv state); calibrate from the log
+overhead_gib = 0.8            # compute buffers (the 248k-vocab logits) + slack; calibrate from the log
+
+[prefill]
+ubatch_default = 512
