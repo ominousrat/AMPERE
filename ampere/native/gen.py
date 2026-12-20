@@ -155,6 +155,9 @@ class Generator:
             e.accept(1 + len(acc))
             self.hist += [tok] + acc
             r.draft_n += len(drafts); r.draft_n_accepted += len(acc)
+            fb = getattr(self.spec, "feedback", None)
+            if fb:
+                fb(len(drafts), len(acc))
             queue = acc + [y]
         text += dec.flush() if r.finish_reason != "stop" or hit < 0 else ""
         if on_token and len(text) > emitted and r.finish_reason != "cancelled":

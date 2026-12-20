@@ -8,7 +8,7 @@ import sys, json, os, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import NgramDraft
+from ampere.native.draft import AdaptiveDraft, NgramDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator
 from ampere.native.gguf_meta import read_kv
@@ -63,7 +63,7 @@ class Model:
                 stop.add(t)
         stop.discard(None)
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
-        self.gen = Generator(self.eng, self.tok, stop, spec=NgramDraft() if spec_ngram else None)
+        self.gen = Generator(self.eng, self.tok, stop, spec=AdaptiveDraft(NgramDraft()) if spec_ngram else None)
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
         d.top_k = int(self.kv.get("general.sampling.top_k", d.top_k))

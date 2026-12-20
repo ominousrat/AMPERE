@@ -176,3 +176,31 @@ class TestToolHistory(unittest.TestCase):
                          ["tool_calls"][0]["function"]["arguments"], {})
         self.assertEqual(normalize_messages([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "oops"}}]}])[0]
                          ["tool_calls"][0]["function"]["arguments"], {"arguments": "oops"})
+
+
+class TestAdaptiveDraft(unittest.TestCase):
+    def test_draft_length_from_acceptance(self):
+        from ampere.native.draft import best_draft_len
+        self.assertEqual(best_draft_len(0.15, 3), 0)   # chat-like: verification costs more than it saves
+        self.assertEqual(best_draft_len(0.38, 3), 1)
+        self.assertEqual(best_draft_len(0.9, 3), 3)    # repetitive text: long drafts
+        self.assertEqual(best_draft_len(0.9, 1), 1)
+
+    def test_backs_off_and_probes(self):
+        from ampere.native.draft import AdaptiveDraft
+
+        class Always:
+            last_n = 2
+            def __call__(self, hist): return [1, 2, 3]
+        a = AdaptiveDraft(Always(), probe=4)
+        self.assertEqual(len(a([0])), 1)               # prior 0.5 -> one token
+        for _ in range(20):                            # nothing ever stands
+            d = a([0])
+            if d: a.feedback(len(d), 0)
+        self.assertLess(a.p[2], 0.25)                 # below the break-even point: no drafts but probes
+        calls = [len(a([0])) for _ in range(8)]
+        self.assertEqual(calls.count(1), 2)            # only the probes draft
+        for _ in range(30):                            # text turns repetitive
+            d = a([0])
+            if d: a.feedback(len(d), len(d))
+        self.assertEqual(len(a([0])), 3)

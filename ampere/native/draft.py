@@ -11,6 +11,7 @@ class NgramDraft:
 
     def __init__(self, n_max=4, n_min=2, max_draft=3):
         self.n_max, self.n_min, self.max_draft = n_max, n_min, max_draft
+        self.last_n = 0   # length of the n-gram match behind the last proposal (acceptance is tracked per length)
         self._reset([])
 
     def _reset(self, hist):
@@ -43,5 +44,65 @@ class NgramDraft:
             if end is not None:
                 follow = hist[end + 1:end + 1 + self.max_draft]
                 if follow:
+                    self.last_n = n
                     return follow
+        self.last_n = 0
         return []
+
+
+# cost of verifying 1 + k tokens in one launch, in single steps (RX 9060 XT, stock IQ4_XS, 2026-12-20:
+# 15.0 / 19.7 / 25.3 / 29.5 ms for 1 / 2 / 3 / 4 tokens)
+VERIFY_COST = (1.0, 1.31, 1.69, 1.97)
+
+
+def best_draft_len(p, k_max, cost=VERIFY_COST):
+    """draft length that maximises expected tokens per unit of time, a draft token standing with probability p
+    (given the ones before it stood); 0 = do not draft"""
+    best, best_rate = 0, 1.0
+    gain, pk = 1.0, 1.0
+    for k in range(1, min(k_max, len(cost) - 1) + 1):
+        pk *= p; gain += pk
+        rate = gain / cost[k]
+        if rate > best_rate * 1.02:   # demand a small margin: the estimate is noisy
+            best, best_rate = k, rate
+    return best
+
+
+class AdaptiveDraft:
+    """Wraps a drafter: tracks how often its tokens stand (per n-gram match length, exponential average) and proposes
+    only as many as pay for their verification. While drafting does not pay, it still probes one token every
+    `probe` calls, so a turn to repetitive text (code, quotes) is noticed."""
+
+    def __init__(self, inner, k_max=3, alpha=0.15, prior=0.5, probe=8):
+        self.inner, self.k_max, self.alpha, self.probe = inner, k_max, alpha, probe
+        self.p = {}            # match length -> estimated per-token acceptance
+        self.prior = prior
+        self.skipped = 0
+        self.pending = None    # (match length, tokens proposed) awaiting feedback
+
+    def __call__(self, hist):
+        d = self.inner(hist)
+        n = getattr(self.inner, "last_n", 0)
+        if not d:
+            return []
+        k = best_draft_len(self.p.get(n, self.prior), min(self.k_max, len(d)))
+        if k == 0:
+            self.skipped += 1
+            if self.skipped < self.probe:
+                return []
+            k = 1
+        self.skipped = 0
+        self.pending = (n, k)
+        return d[:k]
+
+    def feedback(self, proposed, accepted):
+        """called by the generator after verification: accepted of proposed draft tokens stood"""
+        if not self.pending or proposed <= 0:
+            return
+        n, _ = self.pending; self.pending = None
+        # a draft token is only tested if all before it stood: accepted successes in min(proposed, accepted + 1) tries
+        tries = min(proposed, accepted + 1)
+        obs = accepted / tries
+        p = self.p.get(n, self.prior)
+        self.p[n] = p + self.alpha * (obs - p)
+
