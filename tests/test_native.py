@@ -160,3 +160,19 @@ class TestNgramDraft(unittest.TestCase):
         from ampere.native.draft import NgramDraft
         d = NgramDraft(n_min=2, max_draft=1)
         self.assertEqual(d([1, 2, 3, 1, 2, 4, 1, 2]), [4])
+
+
+class TestToolHistory(unittest.TestCase):
+    def test_string_arguments_render(self):
+        from ampere.native.chat import normalize_messages
+        msgs = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Berlin\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "3 C"}]
+        n = normalize_messages(msgs)
+        self.assertEqual(n[1]["tool_calls"][0]["function"]["arguments"], {"city": "Berlin"})
+        self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], "{\"city\": \"Berlin\"}")   # input untouched
+        self.assertEqual(normalize_messages([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": ""}}]}])[0]
+                         ["tool_calls"][0]["function"]["arguments"], {})
+        self.assertEqual(normalize_messages([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "oops"}}]}])[0]
+                         ["tool_calls"][0]["function"]["arguments"], {"arguments": "oops"})

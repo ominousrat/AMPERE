@@ -40,8 +40,39 @@ class ChatTemplate:
         self.bos, self.eos = bos, eos
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
-        return self.t.render(messages=messages, tools=tools or None, add_generation_prompt=add_generation_prompt,
+        return self.t.render(messages=normalize_messages(messages), tools=tools or None, add_generation_prompt=add_generation_prompt,
                              bos_token=self.bos, eos_token=self.eos, **kwargs)
+
+
+def _parse_args(a):
+    """OpenAI clients send tool-call arguments as a JSON string; chat templates expect a dict (llama-server parses too)"""
+    if not isinstance(a, str):
+        return a
+    if not a.strip():
+        return {}
+    try:
+        v = json.loads(a)
+    except ValueError:
+        return {"arguments": a}   # not JSON: keep the text rather than failing the request
+    return v if isinstance(v, dict) else {"arguments": v}
+
+
+def normalize_messages(messages):
+    out = []
+    for m in messages or []:
+        if isinstance(m, dict) and m.get("tool_calls"):
+            m = dict(m); calls = []
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict):
+                    tc = dict(tc)
+                    if isinstance(tc.get("function"), dict):
+                        f = dict(tc["function"]); f["arguments"] = _parse_args(f.get("arguments")); tc["function"] = f
+                    elif "arguments" in tc:
+                        tc["arguments"] = _parse_args(tc["arguments"])
+                calls.append(tc)
+            m["tool_calls"] = calls
+        out.append(m)
+    return out
 
 
 # ------------------------------------------------------------------ reply parsing
