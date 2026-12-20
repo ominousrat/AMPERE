@@ -19,7 +19,7 @@
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
 # Options for run/plan (see README): --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
-#                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N
+#                                    --backend vulkan|cuda|hip|cpu  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
 # Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with

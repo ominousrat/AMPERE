@@ -18,6 +18,8 @@
 
 **Laptop re-quant (2026-12-09):** q4_K dense + lm_head (imatrix) is built and measured, opt-in, see the last section.
 
+**LAN access (2026-12-20):** `ampere run` now passes `--host 0.0.0.0` (new `--host` option; `--host 127.0.0.1` = this PC only) and prints the LAN URL. ufw is active on the 9060 XT PC, so port 8080 must be allowed there (`sudo ufw allow from 192.168.178.0/24 to any port 8080 proto tcp`). No API key is set: anyone on the LAN can use the server.
+
 **Open (owner's call):**
 - Using the expert-pruned file (224 of 256 experts, -1.57 GiB, opt-in), and on which machine. It is not measured on a dGPU; on the Strix Halo it is 3% slower.
 - A CUDA kernel for the IQ3_S expert weights (63% of the laptop model's expert data). Offered 12-08, not answered. Experts are about 20% of measured GPU time, and beating ggml's kernel is not certain.

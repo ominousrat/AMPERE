@@ -92,7 +92,7 @@ Everything goes through one script, `ampere.sh`:
 
 ```bash
 ./ampere.sh                      # checks deps, fetches + patches llama.cpp, builds, starts the server (model from ~/models or ~/Documents/model/*/)
-./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080
+./ampere.sh run /path/to/model-00001-of-00002.gguf --ctx 16384     # then open http://localhost:8080 (or http://<this-PC-IP>:8080 from another device; --host 127.0.0.1 = this PC only)
 ./ampere.sh plan                 # show settings and command only
 ./ampere.sh help                 # all commands: run plan build sync save test bench quantize dflash2 imatrix ppl clean
 ```

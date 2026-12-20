@@ -24,6 +24,7 @@ def main():
         s.add_argument("--force-experts", action="store_true", help="enforce --experts (same rules as --force-ngram)")
         s.add_argument("--ctx", type=int, default=None, help="default 32768, 16384 on cards up to 8 GiB"); s.add_argument("--no-mtp", action="store_true"); s.add_argument("--effort")
         s.add_argument("--port", type=int, default=8080); s.add_argument("--no-gpu-mode", action="store_true")
+        s.add_argument("--host", default="0.0.0.0", help="address to listen on; default 0.0.0.0 = reachable from the local network, 127.0.0.1 = this PC only")
         s.add_argument("--no-unified", action="store_true", help="on an APU: plan as for a dGPU (-cmoe + expert cache) instead of all weights on the iGPU")
         s.add_argument("--mtp-depth", type=int, default=None, help="MTP draft tokens per step (profile default 2; 3 measured slower)")
         s.add_argument("--ubatch", type=int, default=0, help="prompt-processing batch (-ub); profile default 1024; 2048 = faster prompts, smaller expert cache")
@@ -69,7 +70,7 @@ def main():
         if not 0 <= o.moe_cache_cpu_share <= 1: print("--moe-cache-cpu-share must be 0..1", file=sys.stderr); return 1
         if "--moe-cache-mib" not in plan.flags: print("--moe-cache-cpu-share needs the expert cache, which this plan does not use (unified mode or --experts vram)", file=sys.stderr); return 1
         plan.flags += ["--moe-cache-cpu-share", str(o.moe_cache_cpu_share)]
-    cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
+    cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--host", o.host, "--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     if o.effort and o.effort != "off" and o.effort in prof.get("thinking", {}).get("reasoning_effort", []):
         cmd += ["--chat-template-kwargs", json.dumps({"reasoning_effort": o.effort})]   # server default; requests can still override it
     mode = "  [Unoptimized / Generic Mode]" if prof["identity"]["tier"] == "generic" else ""
@@ -89,6 +90,11 @@ def main():
     if o.users > 1: print(f"users: {o.users} concurrent conversations, {o.ctx} tokens of context each")
     for w in plan.warnings: print("WARNING:", w)
     print("cmd:", shlex.join(cmd))
+    if o.host in ("0.0.0.0", "::"):
+        try:
+            import socket; sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sk.connect(("10.255.255.255", 1)); lan = sk.getsockname()[0]; sk.close()
+            print(f"web UI: http://localhost:{o.port} on this PC, http://{lan}:{o.port} from the local network")
+        except OSError: pass
     if plan.pinned_gib: print(f"GPU mode: {plan.pinned_gib:.1f} GiB of cold experts pinned in RAM (GTT {hw.gtt_total_gib:.1f} GiB)")
     if o.cmd == "run":
         if "LLAMA_MOE_CACHE_DUMP" in plan.env: os.makedirs(os.path.dirname(plan.env["LLAMA_MOE_CACHE_DUMP"]), exist_ok=True)
