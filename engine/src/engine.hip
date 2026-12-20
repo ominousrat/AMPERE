@@ -5,6 +5,7 @@
 #include "kernels.hpp"
 #include "mega.hpp"
 #include "hostquant.hpp"
+#include "batch.hpp"
 
 #include <algorithm>
 #include <sys/mman.h>
@@ -282,6 +283,20 @@ struct ae_engine {
     }
     void set_inputs(int tok);
     int step(int tok, bool head);
+    int ple_row_ids(int tok, const int * hist, int n_hist, int64_t * rows) const;
+    void gather_inputs(const int * toks, int n, float * emb, float * ple);
+    // batched path (prefill / verification): up to nb tokens per call
+    int nb = 0, nb_out = 0, ldli = 0, ldb = 0, ldkv = 0;
+    float * b_emb = nullptr, * b_ple = nullptr, * hb_in = nullptr, * b_res[2] = {}, * b_xn = nullptr, * b_gate = nullptr, * b_lia = nullptr,
+          * b_lif = nullptr, * b_lis = nullptr, * b_xm = nullptr, * b_big = nullptr, * b_conv = nullptr, * b_go = nullptr, * b_q = nullptr,
+          * b_att = nullptr, * b_blk = nullptr, * b_rl = nullptr, * b_w = nullptr, * b_gu = nullptr, * b_act = nullptr, * b_dn = nullptr,
+          * b_shgu = nullptr, * b_shact = nullptr, * b_sh = nullptr, * b_ffn = nullptr, * b_plekv = nullptr, * b_pleg = nullptr, * b_logits = nullptr;
+    int * b_ids = nullptr, * m_cnt = nullptr, * m_off = nullptr, * m_list = nullptr, * b_amax = nullptr;
+    std::vector<int> b_amax_h;
+    int b_last_out = 0;
+    void alloc_batch(int n);
+    void apply_table_updates();
+    int batch(const int * toks, int n, int n_out);
     void save_counts();
     std::string counts_path() const;
 };
@@ -386,6 +401,10 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     tk_scratch = dalloc<uint8_t>((size_t) ((n_vocab + 1023) / 1024 + 2) * 64 * 8 * 2 + (size_t) ((n_vocab + 1023) / 1024) * 8);
 
     const double t1 = now();
+    {   // batched-path scratch before the expert bank takes the rest of the VRAM
+        const int ub = getenv("AE_UBATCH") ? atoi(getenv("AE_UBATCH")) : 1024;   // 1024: ~1000 t/s prefill, ~0.25 GiB of expert bank
+        if (ub > 0) alloc_batch(ub);
+    }
     place_experts(reserve_gib);
     validate_types();
     fprintf(stderr, "ae: dense %.2f GiB in %.1fs, experts %d in VRAM (%.2f GiB) + %d pinned (%.2f GiB) in %.1fs\n",
@@ -732,20 +751,18 @@ void ae_engine::build_mega() {
     fprintf(stderr, "ae: megakernel %d blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, pr.multiProcessorCount, per_cu);
 }
 
-void ae_engine::set_inputs(int tok) {
-    if (tok < 0 || tok >= n_vocab) throw std::runtime_error("token out of range");
-    hq::deq_row(t_embd->type, t_embd->data + (size_t) tok * gguf::row_bytes(t_embd->type, n_embd), in->emb, n_embd);
-    // PLE n-gram rows: ctx[0] = tok, ctx[s] = s-th predecessor; an EOS (or the sequence start) cuts the window
-    std::vector<int64_t> c(ple_ngram);
+// the PLE table rows of token tok after hist[0..n_hist) (ctx[0] = tok, ctx[s] = s-th predecessor; an EOS or the
+// sequence start cuts the window); n-gram hashing as in the model's ple.* keys
+int ae_engine::ple_row_ids(int tok, const int * hist, int n_hist, int64_t * rows) const {
+    int64_t c[8];
     c[0] = tok; bool cut = false;
     for (int s = 1; s < ple_ngram; ++s) {
-        const int i = (int) history.size() - s;
-        const int64_t t = cut || i < 0 ? -1 : history[i];
+        const int i = n_hist - s;
+        const int64_t t = cut || i < 0 ? -1 : hist[i];
         cut = cut || t < 0 || t == ple_eos;
         c[s] = cut ? ple_eos : t;
     }
-    const size_t rb = gguf::row_bytes(t_ple->type, ple_dim);
-    int64_t rows[64]; int nr = 0;
+    int nr = 0;
     for (int ng = 2; ng <= ple_ngram; ++ng) {
         uint64_t mixed = (uint64_t) c[0] * (uint64_t) ple_mult[0];
         for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) c[j] * (uint64_t) ple_mult[j];
@@ -754,12 +771,34 @@ void ae_engine::set_inputs(int tok) {
             rows[nr++] = (int64_t) (mixed % (uint64_t) ple_vocab[hi]) + ple_off[hi];
         }
     }
+    return nr;
+}
+
+// embedding and PLE rows of n tokens following the history, dequantized into emb[n][E] / ple[n][heads*dim]
+void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple) {
+    const size_t rb = gguf::row_bytes(t_ple->type, ple_dim), erb = gguf::row_bytes(t_embd->type, n_embd);
+    std::vector<int> h(history.begin() + std::max<long>(0, (long) history.size() - ple_ngram), history.end());
+    const int h0 = (int) h.size();
+    for (int i = 0; i < n; ++i) if (toks[i] < 0 || toks[i] >= n_vocab) throw std::runtime_error("token out of range");
+    h.insert(h.end(), toks, toks + n);
+    std::vector<int64_t> rows((size_t) n * 64);
+    std::vector<int> nr(n);
+    for (int i = 0; i < n; ++i) nr[i] = ple_row_ids(toks[i], h.data(), h0 + i, rows.data() + (size_t) i * 64);
     // the table (11+ GiB) is mostly not in the page cache: start all the reads at once instead of faulting them in one by one
-    for (int i = 0; i < nr; ++i) {
-        const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[i] * rb), pg = a & ~(uintptr_t) 4095;
-        madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < nr[i]; ++j) {
+            const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
+            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+        }
+    for (int i = 0; i < n; ++i) {
+        hq::deq_row(t_embd->type, t_embd->data + (size_t) toks[i] * erb, emb + (size_t) i * n_embd, n_embd);
+        for (int j = 0; j < nr[i]; ++j)
+            hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb, ple + (size_t) i * ple_heads * ple_dim + j * ple_dim, ple_dim);
     }
-    for (int i = 0; i < nr; ++i) hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[i] * rb, in->ple + i * ple_dim, ple_dim);
+}
+
+void ae_engine::set_inputs(int tok) {
+    gather_inputs(&tok, 1, in->emb, in->ple);
     in->pos = (int) history.size();
     history.push_back(tok);
 }
@@ -815,6 +854,154 @@ void ae_engine::save_counts() {
     const int32_t hdr[3] = {0x41454354, n_layer, n_expert};
     fwrite(hdr, 4, 3, fw); fwrite(c.data(), 4, c.size(), fw);
     if (fclose(fw) == 0) rename(tmp.c_str(), p.c_str());
+}
+
+// ------------------------------------------------------------------ batched path (prefill / verification)
+
+void ae_engine::alloc_batch(int n) {
+    nb = n; nb_out = std::min(n, 16);
+    const int HCE = hc * n_embd, nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk, nffe = n_ff_exp;
+    ldli = (hc_lo + hc + 3) / 4 * 4;
+    ldb = std::max(nch + ssm_nv * ssm_dk + 2 * ssm_nv, n_head * 2 * head_dim + 2 * n_kv * head_dim);
+    ldb = (ldb + 3) / 4 * 4;
+    ldkv = hc * n_embd + n_embd;
+    const size_t N = (size_t) n, NE = N * n_used;
+    b_emb = dalloc<float>(N * n_embd); b_ple = dalloc<float>(N * ple_heads * ple_dim);
+    HC(hipHostMalloc((void **) &hb_in, sizeof(float) * N * (n_embd + ple_heads * ple_dim), 0)); host_allocs.push_back(hb_in);
+    b_res[0] = dalloc<float>(N * HCE); b_res[1] = dalloc<float>(N * HCE); b_xn = dalloc<float>(N * HCE); b_gate = dalloc<float>(N * HCE);
+    b_lia = dalloc<float>(N * ldli); b_lif = dalloc<float>(N * ldli); b_lis = dalloc<float>(N * hc_lo); b_xm = dalloc<float>(N * n_embd);
+    b_big = dalloc<float>(N * ldb); b_conv = dalloc<float>(N * nch); b_go = dalloc<float>(N * ssm_nv * ssm_dk);
+    b_q = dalloc<float>(N * n_head * head_dim); b_att = dalloc<float>(N * n_head * head_dim); b_blk = dalloc<float>(N * n_embd);
+    b_rl = dalloc<float>(N * ldli); b_ids = dalloc<int>(NE); b_w = dalloc<float>(N * (n_used + 1));
+    m_cnt = dalloc<int>(n_expert); m_off = dalloc<int>(n_expert + 1); m_list = dalloc<int>(NE);
+    b_gu = dalloc<float>(NE * 2 * nffe); b_act = dalloc<float>(NE * nffe); b_dn = dalloc<float>(NE * n_embd);
+    b_shgu = dalloc<float>(N * 2 * n_ff_sh); b_shact = dalloc<float>(N * n_ff_sh); b_sh = dalloc<float>(N * n_embd); b_ffn = dalloc<float>(N * n_embd);
+    b_plekv = dalloc<float>(N * ldkv); b_pleg = dalloc<float>(N * 8);
+    b_logits = dalloc<float>((size_t) nb_out * n_vocab); b_amax = dalloc<int>(nb_out); b_amax_h.assign(nb_out, 0);
+    if (ldli < n_expert + 1) throw std::runtime_error("router rows exceed the li stride");
+}
+
+// expert-table moves staged for the next megakernel step: a batch must see them too (the old pinned slot may be reused)
+void ae_engine::apply_table_updates() {
+    for (int i = 0; i < in->n_upd; ++i) {
+        const mk::TabUpd u = in->upd[i];
+        const Layer & l = L[u.layer];
+        const size_t sg = f.need("blk." + std::to_string(u.layer) + ".ffn_gate_exps.weight").nbytes / n_expert;
+        const uint8_t * b = (const uint8_t *) u.base, * ub = b + sg, * db = b + 2 * sg;
+        HC(hipMemcpyAsync((void *) (l.gtab + u.expert), &b, sizeof(void *), hipMemcpyHostToDevice, st));
+        HC(hipMemcpyAsync((void *) (l.utab + u.expert), &ub, sizeof(void *), hipMemcpyHostToDevice, st));
+        HC(hipMemcpyAsync((void *) (l.dtab + u.expert), &db, sizeof(void *), hipMemcpyHostToDevice, st));
+        HC(hipStreamSynchronize(st));   // the sources are stack values
+    }
+    in->n_upd = 0;
+}
+
+// n tokens at positions history.size() ..; logits (and arg-max) for the last n_out tokens; returns the arg-max of the last
+int ae_engine::batch(const int * toks, int n, int n_out) {
+    if (n <= 0) return -1;
+    if (n > nb) throw std::runtime_error("batch larger than AE_UBATCH");
+    if (n_out < 0 || n_out > std::min(n, nb_out)) throw std::runtime_error("too many logit rows requested");
+    const int pos0 = (int) history.size();
+    if (pos0 + n > ctx) throw std::runtime_error("context full");
+    HC(hipStreamSynchronize(st));
+    apply_table_updates();
+    const int E = n_embd, HCE = hc * E, PD = ple_heads * ple_dim;
+    const int nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk;
+    float * hemb = hb_in, * hple = hb_in + (size_t) n * E;
+    gather_inputs(toks, n, hemb, hple);
+    HC(hipMemcpyAsync(b_emb, hemb, sizeof(float) * n * E, hipMemcpyHostToDevice, st));
+    HC(hipMemcpyAsync(b_ple, hple, sizeof(float) * n * PD, hipMemcpyHostToDevice, st));
+    // AE_BPROF=1: synchronise after each phase and print where a batch spends its time
+    static const bool prof = getenv("AE_BPROF") && atoi(getenv("AE_BPROF"));
+    double pt[8] = {0}; const char * pn[8] = {"dense gemm", "moe gemm", "gdn", "attn", "hc/norm", "router/group", "head", "upload"};
+    auto t_prev = std::chrono::steady_clock::now();
+    auto P = [&](int c) {
+        if (!prof) return;
+        HC(hipStreamSynchronize(st));
+        auto t = std::chrono::steady_clock::now(); pt[c] += std::chrono::duration<double, std::milli>(t - t_prev).count(); t_prev = t;
+    };
+    auto G = [&](const Mat & m, const float * x, int ldx, float * y, int ldy, int rows_n, float alpha = 1.f) {
+        P(4);
+        bk::gemm(st, m.type, m.d, m.rb, m.K, m.rows, x, ldx, y, ldy, rows_n, alpha);
+        P(0);
+    };
+    P(7);
+    bk::hc_init(st, b_res[0], b_emb, n, E, hc);
+    for (auto & l : L) if (l.ple) G(l.ple_kv, b_ple, PD, b_plekv, ldkv, n);
+    int cur = 0;
+    const float * add = nullptr, * inj = nullptr;
+    const int maxper = n * n_used / n_expert;   // the average: picks the token tile of the expert GEMMs
+    for (int il = 0; il < n_layer; ++il) {
+        Layer & l = L[il];
+        if (l.ple) {
+            bk::ple(st, b_res[cur], b_res[cur ^ 1], add, inj, ldli, b_plekv, ldkv, l.ple_nk, l.ple_nq, l.ple_nc, l.ple_cw, l.ple_hist, b_pleg, n, E, hc,
+                    ple_kern, ple_ngram, eps);
+            cur ^= 1; add = nullptr;
+        }
+        bk::hc_pre(st, b_res[cur], b_res[cur ^ 1], add, inj, ldli, l.hc_attn_norm, b_xn, n, E, hc, eps); cur ^= 1;
+        G(l.hc_attn_di, b_xn, HCE, b_lia, ldli, n, 1.0f / hc);
+        bk::silu_rows(st, b_lia, ldli, b_lis, hc_lo, hc_lo, n);
+        G(l.hc_attn_up, b_lis, hc_lo, b_gate, HCE, n);
+        bk::hc_mix(st, b_xn, b_gate, b_xm, n, E, hc);
+        if (l.recr) {
+            int off = 0;
+            for (int i = 0; i < l.qkvz_ba.n; ++i) { G(l.qkvz_ba.m[i], b_xm, E, b_big + off, ldb, n); off += l.qkvz_ba.m[i].rows; }
+            const float * cs = l.conv_state + (size_t) (pos0 & 1) * (conv_k - 1) * nch;
+            float * cn = l.conv_state + (size_t) ((pos0 + n) & 1) * (conv_k - 1) * nch;
+            P(4);
+            bk::gdn_conv(st, b_big, ldb, cs, cn, l.conv_w, b_conv, nch, n);
+            bk::gdn_rec(st, b_conv, nch, b_big, ldb, l.dt, l.ssm_a, l.state, l.ssm_norm, b_go, ssm_nk, ssm_nv, eps, n, nullptr, 0);
+            P(2);
+            G(l.ssm_out, b_go, ssm_nv * ssm_dk, b_blk, E, n);
+        } else {
+            int off = 0;
+            for (int i = 0; i < l.wqkv.n; ++i) { G(l.wqkv.m[i], b_xm, E, b_big + off, ldb, n); off += l.wqkv.m[i].rows; }
+            P(4);
+            bk::attn_prep(st, b_big, ldb, l.q_norm, l.k_norm, b_q, l.kc, l.vc, pos0, n, n_head, n_kv, head_dim, n_rot, rope_base, eps);
+            bk::attn(st, b_q, l.kc, l.vc, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim);
+            P(3);
+            G(l.wo, b_att, n_head * head_dim, b_blk, E, n);
+        }
+        bk::hc_pre(st, b_res[cur], b_res[cur ^ 1], b_blk, b_lia + hc_lo, ldli, l.hc_ffn_norm, b_xn, n, E, hc, eps); cur ^= 1;
+        G(l.hc_ffn_di, b_xn, HCE, b_lif, ldli, n, 1.0f / hc);
+        bk::silu_rows(st, b_lif, ldli, b_lis, hc_lo, hc_lo, n);
+        G(l.hc_ffn_up, b_lis, hc_lo, b_gate, HCE, n);
+        bk::hc_mix(st, b_xn, b_gate, b_xm, n, E, hc);
+        G(l.router, b_xm, E, b_rl, ldli, n);
+        P(4);
+        bk::topk(st, b_rl, ldli, n_expert, n_used, b_ids, b_w, counts + (size_t) il * n_expert, n);
+        bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
+        P(5);
+        bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper);
+        bk::swiglu(st, b_gu, b_act, n_ff_exp, n * n_used);
+        bk::gemm_moe(st, l.te_d, l.dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper);
+        P(1);
+        G(l.sh_gate, b_xm, E, b_shgu, 2 * n_ff_sh, n);
+        G(l.sh_up, b_xm, E, b_shgu + n_ff_sh, 2 * n_ff_sh, n);
+        bk::swiglu(st, b_shgu, b_shact, n_ff_sh, n);
+        G(l.sh_down, b_shact, n_ff_sh, b_sh, E, n);
+        bk::moe_combine(st, b_dn, b_sh, b_w, b_ffn, E, n_used, n);
+        add = b_ffn; inj = b_lif + hc_lo;
+    }
+    P(4);
+    if (prof) { fprintf(stderr, "ae batch %d:", n); for (int c = 0; c < 8; ++c) fprintf(stderr, " %s %.1f", pn[c], pt[c]); fprintf(stderr, " ms\n"); }
+    history.insert(history.end(), toks, toks + n);
+    b_last_out = n_out;
+    if (n_out == 0) { HC(hipStreamSynchronize(st)); return -1; }
+    const int t0 = n - n_out;
+    bk::hc_pre(st, b_res[cur] + (size_t) t0 * HCE, b_res[cur ^ 1] + (size_t) t0 * HCE, add + (size_t) t0 * E, inj + (size_t) t0 * ldli, ldli,
+               hc_head_norm, b_xn, n_out, E, hc, eps);
+    G(head_down, b_xn, HCE, b_lia, ldli, n_out, 1.0f / hc);
+    bk::silu_rows(st, b_lia, ldli, b_lis, hc_lo, hc_lo, n_out);
+    G(head_up, b_lis, hc_lo, b_gate, HCE, n_out);
+    bk::hc_mix(st, b_xn, b_gate, b_xm, n_out, E, hc);
+    G(output, b_xm, E, b_logits, n_vocab, n_out);
+    bk::argmax_rows(st, b_logits, n_vocab, n_vocab, b_amax, n_out);
+    // the last row is the one sampling reads by default (ae_logits / ae_topk)
+    HC(hipMemcpyAsync(logits, b_logits + (size_t) (n_out - 1) * n_vocab, sizeof(float) * n_vocab, hipMemcpyDeviceToDevice, st));
+    HC(hipMemcpyAsync(b_amax_h.data(), b_amax, sizeof(int) * n_out, hipMemcpyDeviceToHost, st));
+    HC(hipStreamSynchronize(st));
+    return b_amax_h[n_out - 1];
 }
 
 // ------------------------------------------------------------------ C API
@@ -893,6 +1080,20 @@ int ae_state_load(ae_engine * e, int slot) {
     return (int) e->history.size();
 }
 int ae_n_ctx(ae_engine * e) { return e->ctx; }
+int ae_batch(ae_engine * e, const int * toks, int n, int n_out) {
+    try { return e->batch(toks, n, n_out); }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_batch: %s\n", ex.what()); return -2; }
+}
+int ae_batch_max(ae_engine * e) { return e->nb; }
+int ae_batch_argmax(ae_engine * e, int * out) {
+    for (int i = 0; i < e->b_last_out; ++i) out[i] = e->b_amax_h[i];
+    return e->b_last_out;
+}
+int ae_batch_select(ae_engine * e, int i) {   // logits row i of the last batch becomes the one ae_logits / ae_topk read
+    if (i < 0 || i >= e->b_last_out) return -1;
+    HC(hipMemcpy(e->logits, e->b_logits + (size_t) i * e->n_vocab, sizeof(float) * e->n_vocab, hipMemcpyDeviceToDevice));
+    return 0;
+}
 void ae_stats(ae_engine * e, double * out) {
     out[0] = (double) e->x_hits; out[1] = (double) e->x_miss; out[2] = (double) e->x_prom; out[3] = e->x_steps; out[4] = e->n_hot; out[5] = e->n_cold;
 }

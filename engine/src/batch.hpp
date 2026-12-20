@@ -1,0 +1,56 @@
+// Batched (many-token) kernels: prompt prefill and speculative verification for Qwen4-35B-A3B.
+// Activations are row-major [token][dim] fp32. Weight GEMMs dequantize 64-row tiles once per 64 tokens.
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstdint>
+
+namespace bk {
+
+// Y[t][y0 + r] = alpha * W[r] . X[t]   (r < rows, t < n), W rows of rb bytes, K values
+void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n,
+          float alpha = 1.f);
+// grouped MoE GEMM over the experts' token lists:
+// for expert e, list entries i in [off[e], off[e+1]): ent = list[i] (token * nslot + slot);
+// x row = X + (ent / xdiv) * ldx, y row = Y + ent * ldy; rows [0, rows) of tab_a[e] (and rows [rows, 2 rows) of tab_b[e] if given,
+// written at Y + rows)
+void gemm_moe(hipStream_t st, int type, const uint8_t * const * tab_a, const uint8_t * const * tab_b, size_t rb, int K, int rows,
+              const int * off, const int * list, int n_expert, const float * X, int ldx, int xdiv, float * Y, int ldy, int max_per_expert);
+
+// hc mixer, part 1 (per token, per stream): rout = rin + add * 2 sigmoid(inj[t][s]) (add, inj optional), xn = rmsnorm(rout) * wn
+void hc_pre(hipStream_t st, const float * rin, float * rout, const float * add, const float * inj, int ld_inj, const float * wn, float * xn,
+            int n, int E, int HC, float eps);
+// li_s[t][i] = silu(li[t][i]) (i < lo) for hc_up
+void silu_rows(hipStream_t st, const float * x, int ldx, float * y, int ldy, int cols, int n);
+// xm[t][d] = 1/HC sum_s xn[t][s][d] * sigmoid(gate[t][s][d])
+void hc_mix(hipStream_t st, const float * xn, const float * gate, float * xm, int n, int E, int HC);
+void hc_init(hipStream_t st, float * res, const float * emb, int n, int E, int HC);
+
+// gated delta net: conv over the tokens (state window in cs, final window to cn), then the recurrence and the gated norm
+void gdn_conv(hipStream_t st, const float * x, int ldx, const float * cs, float * cn, const float * w, float * out, int nch, int n);
+void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int ldb, const float * dt, const float * a, float * state,
+             const float * nw, float * out, int nk, int nv, float eps, int n, float * snap, size_t snap_stride);
+
+// attention: q/k norm + rope, k/v into the cache at pos0 + t; causal attention over the cache; * sigmoid(gate)
+void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, __half * kc, __half * vc,
+               int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps);
+void attn(hipStream_t st, const float * q, const __half * kc, const __half * vc, const float * qkv, int ld, float * out, int pos0, int n,
+          int nh, int nkv, int hd);
+
+// MoE routing per token: ids[t][k], w[t][0..k) normalised softmax of the selected, w[t][k] = sigmoid(shared gate)
+void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n);
+// expert -> list of (token * k + slot) entries; cnt/off sized n_expert (+1)
+void group(hipStream_t st, const int * ids, int n_ent, int n_expert, int * cnt, int * off, int * list);
+// act[i][j] = silu(gu[i][j]) * gu[i][nff + j]
+void swiglu(hipStream_t st, const float * gu, float * act, int nff, int n);
+// out[t][d] = sum_{s<k} w[t][s] * dn[t*k+s][d] + w[t][k] * sh[t][d]
+void moe_combine(hipStream_t st, const float * dn, const float * sh, const float * w, float * out, int E, int k, int n);
+
+// PLE (n-gram embedding) layer: gate per token and stream, then the dilated conv over the tokens
+void ple(hipStream_t st, const float * rin, float * rout, const float * add, const float * inj, int ld_inj, const float * kv, int ldkv,
+         const float * wk, const float * wq, const float * wc, const __half * cw, float * hist, float * gates, int n, int E, int HC, int kern,
+         int dil, float eps);
+
+void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, int n);
+
+}  // namespace bk

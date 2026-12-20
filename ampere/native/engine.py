@@ -33,12 +33,17 @@ class Engine:
         L.ae_state_save.restype = c_int; L.ae_state_save.argtypes = [vp, c_int]
         L.ae_state_load.restype = c_int; L.ae_state_load.argtypes = [vp, c_int]
         L.ae_stats.argtypes = [vp, ctypes.POINTER(c_double)]
+        L.ae_batch.restype = c_int; L.ae_batch.argtypes = [vp, ctypes.POINTER(c_int), c_int, c_int]
+        L.ae_batch_max.restype = c_int; L.ae_batch_max.argtypes = [vp]
+        L.ae_batch_argmax.restype = c_int; L.ae_batch_argmax.argtypes = [vp, ctypes.POINTER(c_int)]
+        L.ae_batch_select.restype = c_int; L.ae_batch_select.argtypes = [vp, c_int]
         L.ae_info.argtypes = [vp, ctypes.POINTER(c_double)]
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
         self.n_vocab = L.ae_n_vocab(self.e)
         self.n_ctx = L.ae_n_ctx(self.e)
+        self.batch_max = L.ae_batch_max(self.e)
         self._ids = (c_int * 64)(); self._lg = (c_float * 64)(); self._lse = c_float()
 
     # one token; returns the greedy next token when want_logits, else -1
@@ -47,6 +52,28 @@ class Engine:
         if r < -1:
             raise EngineError("ae_step failed (see the log above)")
         return r
+
+    # several tokens in one pass (prefill, draft verification). Logits for the last n_out tokens; afterwards
+    # logits()/topk() read the last of them (select(i) switches). Returns the arg-max of each output row.
+    def batch(self, toks, n_out=1):
+        toks = list(toks)
+        out = []
+        for i in range(0, len(toks), self.batch_max):
+            part = toks[i:i + self.batch_max]
+            last = i + self.batch_max >= len(toks)
+            k = min(n_out, len(part), 16) if last else 0
+            arr = (ctypes.c_int * len(part))(*part)
+            if self.lib.ae_batch(self.e, arr, len(part), k) < -1:
+                raise EngineError("ae_batch failed (see the log above)")
+            if k:
+                am = (ctypes.c_int * 16)()
+                m = self.lib.ae_batch_argmax(self.e, am)
+                out = list(am[:m])
+        return out
+
+    def select(self, i):
+        if self.lib.ae_batch_select(self.e, int(i)) != 0:
+            raise EngineError("ae_batch_select: no such row")
 
     def logits(self):
         import numpy as np

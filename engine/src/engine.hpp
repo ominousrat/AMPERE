@@ -20,6 +20,12 @@ int           ae_topk(ae_engine * e, int K, float temp, int * ids, float * logit
 int           ae_state_save(ae_engine * e, int slot);
 int           ae_state_load(ae_engine * e, int slot);   // -1 if the slot is empty
 int           ae_n_ctx(ae_engine * e);
+// batched path: n tokens in one pass (prompt prefill, draft verification); logits for the last n_out (<= 16) tokens.
+// Returns the arg-max after the last token (-1 if n_out == 0, -2 on error). ae_batch_max: the largest n (AE_UBATCH).
+int           ae_batch(ae_engine * e, const int * toks, int n, int n_out);
+int           ae_batch_max(ae_engine * e);
+int           ae_batch_argmax(ae_engine * e, int * out);   // arg-max of each of the n_out rows; returns n_out
+int           ae_batch_select(ae_engine * e, int i);       // make row i the logits ae_logits / ae_topk read
 void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
 #ifdef __cplusplus
 }

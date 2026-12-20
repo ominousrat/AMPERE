@@ -62,8 +62,13 @@ class Generator:
         if reuse == 0 and self.hist:
             e.reset(); self.hist = []
         todo = ids[reuse:]
-        for t in todo[:-1]:
-            e.step(t, False); self.hist.append(t)
+        head = todo[:-1]
+        if len(head) >= 4 and hasattr(e, "batch"):
+            e.batch(head, n_out=0)   # batched prefill (several hundred t/s against ~70 token by token)
+            self.hist.extend(head)
+        else:
+            for t in head:
+                e.step(t, False); self.hist.append(t)
         # checkpoint just before the last prompt token: the next turn's prompt usually extends at least this far
         if cache and len(ids) > 1:
             e.save(self.CKPT); self.ckpt = list(self.hist)
