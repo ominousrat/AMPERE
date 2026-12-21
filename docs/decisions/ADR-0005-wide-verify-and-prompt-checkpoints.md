@@ -69,3 +69,24 @@ Setup: `tools/bench_wide.py`, RX 9060 XT, IQ4_XS + DFlash2 Q8_0, ctx 8192, ubatc
   - In the "edited last message" case the benchmark ran chat B on the same single slot first, which overwrote the KV after position 299, so only 299 was reusable. The validity check correctly refused the stale 364 checkpoint.
   - Bug found and fixed: boundary spacing was counted from the live history (which cannot rewind) instead of the last checkpoint.
 - **Measurement caveat.** `ae_draft_stats` launches include the injection-only catch-up launches (at most 4 positions each) after n-gram steps. On the megakernel-only path, a sync after 48 n-gram tokens costs about 12 such launches, which eats most of the skipped draft launches. Follow-up: inject more positions per catch-up launch.
+
+## Long context: split-KV batch attention `[verified 2026-12-21]`
+- **Owner report:** code edits ran at about 200 t/s with `--ctx 65536 --ubatch 4096 --vram-reserve 1.2 --temp 0 --effort off`.
+- **Reproduced with those settings** (`bench/wide_user_*`):
+  - short prompt: edit at 301 / 300 t/s;
+  - about 10.6k tokens of earlier conversation (`--pad-file`): edit at 185 / 214 t/s.
+- **Cause.** At 10.6k tokens a 15-token wide pass cost 103 ms, against 43 ms at short context, so the drafter mostly stopped going wide. The 4-token megakernel launch barely moves (15.2 → 17.5 ms).
+  - `bk::attn` gives each (head, token) pair one wave that walks every cache position serially.
+  - A 16-token pass therefore runs 32 blocks on the whole GPU.
+- **Fix: `attn_split_k` + `attn_combine_k`** (flash-decoding).
+  - Applies to at most 16 tokens over at least 1024 cache positions.
+  - Up to 32 splits of at least 256 positions each; scratch 8.4 MB, allocated once.
+  - Prefill and short contexts keep the old kernel.
+  - Checked with the standalone test `engine/test/attn_split_test.hip`: 36 cases (f16 / q8_0 / q4_0, pos0 0..2999, n 1..16), max |diff| 2e-6 against the serial kernel.
+- **Results at 10.6k context:**
+  - Edit: 185 / 214 → **219 / 236 t/s**.
+  - 15-token wide pass: 103 → 65 ms.
+  - Normal code and prose: 161 / 120 → 165 / 124.
+  - Output byte-identical in all 4 runs.
+  - 64 splits of at least 128 positions was no faster (209 / 216 t/s), so kept at 32.
+- **Remaining gap:** a wide pass at 10k is still about 15–20 ms slower than at short context. Split attention parallelism is not the limit any more; next suspects are the GEMM path at n=13–16 and expert-cache misses (98.7% against 99.1%).

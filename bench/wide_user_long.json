@@ -1,0 +1,181 @@
+{
+ "tag": "user_long",
+ "verify_max": 16,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 99,
+   "tps": 160.76795297980033,
+   "pp_n": 10200,
+   "cached": 0,
+   "prompt_ms": 11906.803518002562,
+   "draft": [
+    68,
+    90
+   ],
+   "launches": {
+    "2": [
+     1,
+     13.73
+    ],
+    "3": [
+     1,
+     19.62
+    ],
+    "4": [
+     29,
+     18.08
+    ]
+   },
+   "df_launches": 30,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Return True if the string reads the same forwards and backwards (case-insensitive, ignores spaces).\n\n    >>> is_palindrome(\"racecar\")\n    True\n    >>> is_palindrome(\"A man a plan a canal Panama\")\n    True\n    \"\"\"\n    cleaned = \"\".join(ch.lower() for ch in s if ch.isalnum())\n    return cleaned == cleaned[::-1]\n```",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.784
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 197,
+   "tps": 120.33997952591625,
+   "pp_n": 22,
+   "cached": 10168,
+   "prompt_ms": 138.33199800137663,
+   "draft": [
+    107,
+    202
+   ],
+   "launches": {
+    "1": [
+     3,
+     10.35
+    ],
+    "2": [
+     17,
+     14.21
+    ],
+    "3": [
+     25,
+     16.21
+    ],
+    "4": [
+     45,
+     17.76
+    ]
+   },
+   "df_launches": 90,
+   "text": "The sky is blue because of a phenomenon called **Rayleigh scattering**. When sunlight enters Earth's atmosphere, it collides with gas molecules (mostly nitrogen and oxygen) and scatters in every direction. Shorter wavelengths of light (blue and violet) scatter much more strongly than longer wavelengths (red and yellow) \u2014 roughly proportional to 1/\u03bb\u2074.\n\nBlue light at ~450 nm scatters about 10 times more than red light at ~700 nm. So when you look at any part of the sky away from the sun, your eyes receive this preferentially scattered blue light coming from all directions, making the sky appear blue.\n\nYou might wonder why it's not violet, since violet scatters even more. That's because the sun emits less violet light, violet is absorbed partly by the atmosphere, and our eyes are simply less sensitive to violet \u2014 our cone cells respond most strongly to a mix that our brains interpret as sky blue.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.784
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 184.9498949194412,
+   "pp_n": 452,
+   "cached": 10168,
+   "prompt_ms": 994.3106559949229,
+   "draft": [
+    315,
+    335
+   ],
+   "launches": {
+    "4": [
+     90,
+     18.0
+    ],
+    "12": [
+     1,
+     132.28
+    ],
+    "13": [
+     1,
+     97.07
+    ],
+    "14": [
+     1,
+     106.22
+    ],
+    "15": [
+     1,
+     102.52
+    ],
+    "16": [
+     1,
+     110.59
+    ]
+   },
+   "df_launches": 86,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 5,
+    "ms": 514.0043780193082,
+    "replays": 1,
+    "replay_ms": 31.761279999045655
+   },
+   "ngram_p": {
+    "4": 0.627,
+    "5": 0.88,
+    "6": 0.991
+   },
+   "probes": 2
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 213.8017979780895,
+   "pp_n": 1,
+   "cached": 10619,
+   "prompt_ms": 14.996236997831147,
+   "draft": [
+    303,
+    321
+   ],
+   "launches": {
+    "4": [
+     107,
+     17.47
+    ]
+   },
+   "df_launches": 101,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.627,
+    "5": 0.923,
+    "6": 0.991
+   },
+   "probes": 4
+  }
+ ],
+ "cost_ms": {
+  "1": 10.39,
+  "2": 14.16,
+  "3": 16.19,
+  "4": 17.32,
+  "12": 132.28,
+  "13": 97.07,
+  "14": 106.22,
+  "15": 102.52,
+  "16": 110.59
+ }
+}

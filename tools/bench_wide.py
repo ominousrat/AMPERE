@@ -75,19 +75,31 @@ ap.add_argument("--out", required=True)
 ap.add_argument("-n", type=int, default=700)
 ap.add_argument("--no-ngram", action="store_true")
 ap.add_argument("--cache-test", action="store_true")
+ap.add_argument("--ctx", type=int, default=8192)
+ap.add_argument("--ubatch", default="2048")
+ap.add_argument("--reserve", type=float, default=0.5)
+ap.add_argument("--pad-file", default=None, help="an earlier turn with this file's text (a long editing session)")
 a = ap.parse_args()
 
-env = {"AE_KV_K": "q8_0", "AE_KV_V": "q4_0", "AE_UBATCH": "2048"}
+env = {"AE_KV_K": "q8_0", "AE_KV_V": "q4_0", "AE_UBATCH": a.ubatch}
 if os.path.exists(HOT):
     env["AE_HOT_MAP"] = HOT
-M = Model(MODEL, 8192, 0.5, env=env, dflash2=DRAFT, dflash2_n_max=3, chat_kwargs={"reasoning_effort": "off"},
+M = Model(MODEL, a.ctx, a.reserve, env=env, dflash2=DRAFT, dflash2_n_max=3, chat_kwargs={"reasoning_effort": "off"},
           spec_ngram=not a.no_ngram)
 e = M.eng
 p = SamplingParams(temperature=0.0)
 res = {"tag": a.tag, "verify_max": e.verify_max, "runs": []}
 
 
+PAD = []
+if a.pad_file:
+    PAD = [{"role": "user", "content": "For reference, another file of the project:\n\n```\n" + open(a.pad_file).read() + "```"},
+           {"role": "assistant", "content": "Got it. What would you like me to change?"}]
+
+
 def run(cat, msgs, n):
+    if PAD and not cat.startswith("cache"):
+        msgs = PAD + msgs
     text, _, _ = M.chat_prompt({"messages": msgs})
     ids = M.tok.encode(text, special=True)
     w0 = e.wide_stats(); d0 = e.draft_stats()

@@ -440,10 +440,88 @@ __global__ __launch_bounds__(256) void attn_k(const float * __restrict__ q, cons
 #pragma unroll
     for (int i = 0; i < PL; ++i) out[((size_t) t * nh + h) * HD + lane * PL + i] = acc[i] / l * sigm(gr[lane * PL + i]);
 }
+// split-KV (flash-decoding) for few tokens over a long cache: attn_k gives each (head, token) one wave that walks every
+// cache position serially, so a 16-token verify at 10k context had 32 blocks on the GPU and cost ~60 ms over the 10
+// attention layers. Here block z covers cache positions [z * chunk, (z + 1) * chunk) of every token's causal range and
+// writes the unnormalised partial (acc[HD], running max m, sum l); attn_combine_k merges the splits.
+constexpr int ATT_SPLIT_MAX = 32, ATT_SPLIT_NMAX = 16, ATT_PART = 256 + 2;
+__global__ __launch_bounds__(256) void attn_split_k(const float * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                                                    int tk, int tv, float * __restrict__ part, int pos0, int n, int nh, int nkv, int chunk) {
+    constexpr int HD = 256, PL = HD / 32;
+    const int h = blockIdx.x, lane = threadIdx.x & 31, t = blockIdx.y * 8 + (threadIdx.x >> 5), z = blockIdx.z;
+    if (t >= n) return;
+    const int gq = h / (nh / nkv), np = pos0 + t + 1;
+    const int p0 = z * chunk, p1 = min(np, p0 + chunk);
+    float * pr = part + (((size_t) z * n + t) * nh + h) * ATT_PART;
+    float acc[PL];
+#pragma unroll
+    for (int i = 0; i < PL; ++i) acc[i] = 0.f;
+    float m = -FLT_MAX, l = 0.f;
+    if (p0 < p1) {
+        const float scale = rsqrtf((float) HD);
+        float qr[PL];
+#pragma unroll
+        for (int i = 0; i < PL; ++i) qr[i] = q[((size_t) t * nh + h) * HD + lane * PL + i] * scale;
+        const unsigned kb = kv_row_bytes(tk), vb = kv_row_bytes(tv);
+        for (int p = p0; p < p1; ++p) {
+            float kv[PL];
+            kv_load8(kc + ((size_t) p * nkv + gq) * kb, tk, lane, kv);
+            float sc = 0.f;
+#pragma unroll
+            for (int i = 0; i < PL; ++i) sc += qr[i] * kv[i];
+            sc = dsum<32>(sc);
+            const float mn = fmaxf(m, sc), c0 = __expf(m - mn), e = __expf(sc - mn);
+            l = l * c0 + e;
+            kv_load8(vc + ((size_t) p * nkv + gq) * vb, tv, lane, kv);
+#pragma unroll
+            for (int i = 0; i < PL; ++i) acc[i] = acc[i] * c0 + e * kv[i];
+            m = mn;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < PL; ++i) pr[lane * PL + i] = acc[i];
+    if (lane == 0) { pr[HD] = m; pr[HD + 1] = l; }
+}
+// one block per (token, head), one thread per dimension
+__global__ __launch_bounds__(256) void attn_combine_k(const float * __restrict__ part, int ns, const float * __restrict__ qkv, int ld,
+                                                      float * __restrict__ out, int n, int nh) {
+    constexpr int HD = 256;
+    const int t = blockIdx.x / nh, h = blockIdx.x % nh, d = threadIdx.x;
+    const size_t stride = (size_t) n * nh * ATT_PART;
+    const float * p = part + ((size_t) t * nh + h) * ATT_PART;
+    float M = -FLT_MAX;
+    for (int z = 0; z < ns; ++z) M = fmaxf(M, p[z * stride + HD]);
+    float L = 0.f, o = 0.f;
+    for (int z = 0; z < ns; ++z) {
+        const float * pz = p + z * stride;
+        if (pz[HD + 1] == 0.f) continue;   // empty split (beyond this token's causal range)
+        const float w = __expf(pz[HD] - M);
+        L += pz[HD + 1] * w; o += pz[d] * w;
+    }
+    const float g = qkv[(size_t) t * ld + h * 2 * HD + HD + d];
+    out[((size_t) t * nh + h) * HD + d] = o / L * sigm(g);
+}
+static float * g_att = nullptr;
+static int g_att_mode = -1;   // -1: auto, 0: never split, 1: always split (tests)
+void attn_split_mode(int m) { g_att_mode = m; }
+
 void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * vc, int tk, int tv, const float * qkv, int ld, float * out,
           int pos0, int n, int nh, int nkv, int hd) {
     if (hd != 256) abort();
-    attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, pos0, n, nh, nkv);
+    const int npmax = pos0 + n;
+    int ns = 1;
+    if (n <= ATT_SPLIT_NMAX && g_att_mode != 0 && (g_att_mode == 1 || npmax >= 1024))
+        ns = std::clamp((npmax + 255) / 256, 2, ATT_SPLIT_MAX);   // >= 256 positions per split (64 splits of >= 128: no faster at 10k)
+    if (ns > 1 && !g_att) {   // once, 8.4 MB: [ATT_SPLIT_MAX][ATT_SPLIT_NMAX][nh <= 16][HD + 2]
+        if (nh > 16 || hipMalloc(&g_att, sizeof(float) * ATT_SPLIT_MAX * ATT_SPLIT_NMAX * 16 * ATT_PART) != hipSuccess) { g_att = nullptr; ns = 1; }
+    }
+    if (ns <= 1) {
+        attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, pos0, n, nh, nkv);
+        return;
+    }
+    const int chunk = (npmax + ns - 1) / ns;
+    attn_split_k<<<dim3(nh, (n + 7) / 8, ns), 256, 0, st>>>(q, kc, vc, tk, tv, g_att, pos0, n, nh, nkv, chunk);
+    attn_combine_k<<<n * nh, 256, 0, st>>>(g_att, ns, qkv, ld, out, n, nh);
 }
 
 // ---------------------------------------------------------------- MoE

@@ -37,6 +37,8 @@ void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, con
                int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps);
 void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * vc, int tk, int tv, const float * qkv, int ld, float * out,
           int pos0, int n, int nh, int nkv, int hd);
+// attn's split-KV path (<= 16 tokens over >= 1024 cache positions): -1 auto (default), 0 never, 1 always (tests)
+void attn_split_mode(int m);
 
 // MoE routing per token: ids[t][k], w[t][0..k) normalised softmax of the selected, w[t][k] = sigmoid(shared gate)
 void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n);
