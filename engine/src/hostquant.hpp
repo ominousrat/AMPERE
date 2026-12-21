@@ -6,6 +6,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <algorithm>
 
 namespace hq {
 
@@ -124,6 +126,97 @@ inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
         default: throw std::runtime_error("host dequant: unsupported ggml type " + std::to_string(t));
     }
 }
+// ---------------------------------------------------------------- dense layouts of the engine's kernels (q8.hpp)
+// f32 -> f16 bits (round to nearest even; finite inputs)
+inline uint16_t f32_to_fp16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u; int e = (int) ((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffffu;
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u; const int sh = 14 - e; uint32_t hm = m >> sh; const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (hm & 1))) ++hm;
+        return (uint16_t) (sign | hm);
+    }
+    uint32_t hm = m >> 13; const uint32_t rem = m & 0x1fffu;
+    uint32_t out = sign | ((uint32_t) e << 10) | hm;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) ++out;
+    return (uint16_t) out;
+}
+constexpr int Q8_0R = 108, Q6_KR = 114;
+inline size_t q6kr_row_bytes(int K) { return ((size_t) K / 256 * 210 + 15) / 16 * 16; }
+
+// Q8_0 row -> Q8_0R row (per 256 values: 8 f16 scales, then the 256 int8 values)
+inline void repack_q8_0_row(const uint8_t * src, uint8_t * dst, int K) {
+    for (int sb = 0; sb < K / 256; ++sb) {
+        const uint8_t * b = src + (size_t) sb * 8 * 34; uint8_t * o = dst + (size_t) sb * 272;
+        for (int j = 0; j < 8; ++j) { memcpy(o + 2 * j, b + 34 * j, 2); memcpy(o + 16 + 32 * j, b + 34 * j + 2, 32); }
+    }
+}
+// float row -> Q8_0R (ggml q8_0 rounding: d = max|x| / 127, q = round(x / d))
+inline void quant_q8_0r_row(const float * x, uint8_t * dst, int K) {
+    for (int sb = 0; sb < K / 256; ++sb) {
+        uint8_t * o = dst + (size_t) sb * 272;
+        for (int j = 0; j < 8; ++j) {
+            const float * v = x + sb * 256 + 32 * j;
+            float am = 0.f; for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(v[i]));
+            const uint16_t dh = f32_to_fp16(am / 127.0f); const float d = fp16_to_f32(dh), id = d > 0.f ? 1.0f / d : 0.f;
+            memcpy(o + 2 * j, &dh, 2);
+            for (int i = 0; i < 32; ++i) o[16 + 32 * j + i] = (uint8_t) (int8_t) std::max(-127, std::min(127, (int) std::lrint(v[i] * id)));
+        }
+    }
+}
+// Q6_K row -> Q6_KR row (see q8.hpp: ql | qh | sc | d per row, chunks of 64 values)
+inline void repack_q6_k_row(const uint8_t * src, uint8_t * dst, int K) {
+    memset(dst, 0, q6kr_row_bytes(K));
+    uint8_t * ql = dst, * qh = dst + K / 2, * sc = dst + K / 2 + K / 4, * dd = dst + K / 2 + K / 4 + K / 16;
+    for (int b = 0; b < K / 256; ++b) {
+        const uint8_t * blk = src + (size_t) b * 210, * bql = blk, * bqh = blk + 128, * bsc = blk + 192;
+        uint8_t u[256];
+        for (int n = 0; n < 2; ++n)
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t h = bqh[32 * n + l];
+                u[128 * n + l] = (uint8_t) ((bql[64 * n + l] & 0xF) | (((h >> 0) & 3) << 4));
+                u[128 * n + l + 32] = (uint8_t) ((bql[64 * n + l + 32] & 0xF) | (((h >> 2) & 3) << 4));
+                u[128 * n + l + 64] = (uint8_t) ((bql[64 * n + l] >> 4) | (((h >> 4) & 3) << 4));
+                u[128 * n + l + 96] = (uint8_t) ((bql[64 * n + l + 32] >> 4) | (((h >> 6) & 3) << 4));
+            }
+        for (int cc = 0; cc < 4; ++cc) {
+            const int c = 4 * b + cc; const uint8_t * uc = u + 64 * cc;
+            for (int i = 0; i < 32; ++i) ql[32 * c + i] = (uint8_t) ((uc[i] & 15) | ((uc[32 + i] & 15) << 4));
+            for (int i = 0; i < 16; ++i) {
+                uint8_t v = 0;
+                for (int g = 0; g < 4; ++g) v |= (uint8_t) (((uc[16 * g + i] >> 4) & 3) << (2 * g));
+                qh[16 * c + i] = v;
+            }
+            for (int g = 0; g < 4; ++g) sc[4 * c + g] = bsc[4 * cc + g];
+        }
+        memcpy(dd + 2 * b, blk + 208, 2);
+    }
+}
+// the layout a dense GGUF matrix gets on the device: Q8_0 -> Q8_0R, Q6_K -> Q6_KR, F32 / BF16 / F16 -> Q8_0R (lossy:
+// int8 per 32 values; the kernels quantize the inputs to int8 anyway); other types unchanged. Returns the new type.
+inline int dense_layout(int type, int K, size_t rows, size_t rb_src, const uint8_t * src, std::vector<uint8_t> & out, size_t & rb) {
+    if (type == 8) {
+        rb = rb_src; out.resize(rows * rb);
+        for (size_t r = 0; r < rows; ++r) repack_q8_0_row(src + r * rb_src, out.data() + r * rb, K);
+        return Q8_0R;
+    }
+    if (type == 14) {
+        rb = q6kr_row_bytes(K); out.resize(rows * rb);
+        for (size_t r = 0; r < rows; ++r) repack_q6_k_row(src + r * rb_src, out.data() + r * rb, K);
+        return Q6_KR;
+    }
+    if ((type == 0 || type == 1 || type == 30) && K % 256 == 0) {
+        rb = (size_t) K / 256 * 272; out.resize(rows * rb);
+        std::vector<float> f(K);
+        for (size_t r = 0; r < rows; ++r) { deq_row((uint32_t) type, src + r * rb_src, f.data(), K); quant_q8_0r_row(f.data(), out.data() + r * rb, K); }
+        return Q8_0R;
+    }
+    rb = rb_src; out.assign(src, src + rows * rb_src);
+    return type;
+}
+
 inline bool deq_supported(uint32_t t) { return t == 0 || t == 1 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23; }
 
 }  // namespace hq

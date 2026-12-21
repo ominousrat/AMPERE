@@ -275,38 +275,38 @@ template <int C> __device__ __forceinline__ float group_sum(float v, float * red
 namespace k {
 template <int T> struct Deq;
 
-template <> struct Deq<F32> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<F32> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const float * p = (const float *) row + e0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = p[i]; } };
-template <> struct Deq<BF16> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<BF16> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint16_t * p = (const uint16_t *) row + e0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = __uint_as_float(((uint32_t) p[i]) << 16); } };
-template <> struct Deq<F16> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<F16> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const __half * p = (const __half *) row + e0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = __half2float(p[i]); } };
-template <> struct Deq<Q8_0> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<Q8_0> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 5) * 34; const int l0 = e0 & 31;
     const float d = __half2float(*(const __half *) b);
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = d * (float) (int8_t) b[2 + l0 + i]; } };
-template <> struct Deq<Q4_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<Q4_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 8) * 144; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
     float sc, mn; scale_min_k4(2 * j + half, b + 4, sc, mn);
     const float d = __half2float(*(const __half *) b) * sc, m = __half2float(*(const __half *) (b + 2)) * mn;
     const uint8_t * q = b + 16 + 32 * j + l0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = d * (float) (half ? q[i] >> 4 : q[i] & 15) - m; } };
-template <> struct Deq<Q5_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<Q5_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 8) * 176; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
     float sc, mn; scale_min_k4(2 * j + half, b + 4, sc, mn);
     const float d = __half2float(*(const __half *) b) * sc, m = __half2float(*(const __half *) (b + 2)) * mn;
     const uint8_t * qh = b + 16 + l0, * ql = b + 48 + 32 * j + l0; const int hb = 2 * j + half;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = d * (float) ((half ? ql[i] >> 4 : ql[i] & 15) | (((qh[i] >> hb) & 1) << 4)) - m; } };
-template <> struct Deq<Q6_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<Q6_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 8) * 210; const int r = e0 & 255, n = r >> 7, qq = (r >> 5) & 3, l0 = r & 31;
     const uint8_t * ql = b + 64 * n + (qq & 1) * 32 + l0, * qh = b + 128 + 32 * n + l0;
     const int8_t sc = (int8_t) b[192 + 8 * n + (l0 >> 4) + 2 * qq];
@@ -314,7 +314,7 @@ template <> struct Deq<Q6_K> { static __device__ __forceinline__ void f(const ui
     const int sh = 2 * qq, nib = qq >> 1;
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = d * (float) ((int) ((nib ? ql[i] >> 4 : ql[i] & 15) | (((qh[i] >> sh) & 3) << 4)) - 32); } };
-template <> struct Deq<IQ4_XS> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o) {
+template <> struct Deq<IQ4_XS> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 8) * 136; const int r = e0 & 255, ib = r >> 5, hi = (r >> 4) & 1;
     const uint16_t sh = (uint16_t) b[2] | ((uint16_t) b[3] << 8);
     const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);

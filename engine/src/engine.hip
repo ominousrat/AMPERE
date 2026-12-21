@@ -6,6 +6,7 @@
 #include "mega.hpp"
 #include "hostquant.hpp"
 #include "batch.hpp"
+#include "kv.hpp"
 
 #include <algorithm>
 #include <sys/mman.h>
@@ -46,7 +47,7 @@ struct Layer {
     // attention
     MatG wqkv; Mat wo;
     float * q_norm = nullptr, * k_norm = nullptr;
-    __half * kc = nullptr, * vc = nullptr;
+    uint8_t * kc = nullptr, * vc = nullptr;   // KV cache rows [pos][n_kv] (kv.hpp layouts)
     // ffn
     Mat router;   // F32 [n_expert + 1 rows]: router, shared-expert gate
     Mat sh_gate, sh_up, sh_down;
@@ -64,7 +65,8 @@ struct ae_engine {
     int n_embd = 2048, hc = 4, n_layer = 40, n_vocab = 0, n_expert = 256, n_used = 8, n_ff_exp = 512, n_ff_sh = 512;
     int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64, ssm_nk = 16, ssm_nv = 32, ssm_dk = 128, conv_k = 4, hc_lo = 256;
     float eps = 1e-6f, rope_base = 1e7f;
-    int ctx = 4096, attn_splits = 16;
+    int ctx = 4096, attn_splits = 32;
+    int kv_k = k::KV_F16, kv_v = k::KV_F16;   // KV cache types (AE_KV_K / AE_KV_V: f16, q8_0, q4_0)
     // ple
     int ple_layer = 1, ple_ngram = 3, ple_per_gram = 8, ple_heads = 16, ple_dim = 128, ple_kern = 4; int64_t ple_eos = 0;
     std::vector<int64_t> ple_mult, ple_off, ple_vocab;
@@ -153,30 +155,38 @@ struct ae_engine {
     }
     // stack tensors with the same type and row length into one device matrix
     Mat mat(std::initializer_list<std::string> names) {
-        Mat m; size_t tot = 0; std::vector<const gguf::Tensor *> ts;
+        Mat m; std::vector<const gguf::Tensor *> ts;
         for (auto & n : names) { ts.push_back(&f.need(n)); }
-        m.type = ts[0]->type; m.K = (int) ts[0]->ne[0]; m.rb = gguf::row_bytes(m.type, m.K);
+        m.type = ts[0]->type; m.K = (int) ts[0]->ne[0];
         for (auto * t : ts) {
             if ((int) t->type != m.type || t->ne[0] != m.K) throw std::runtime_error("cannot stack " + t->name);
-            tot += t->nbytes; m.rows += (int) t->nrows();
+            m.rows += (int) t->nrows();
         }
-        HC(hipMalloc(&m.d, tot)); dev_allocs.push_back(m.d); dev_bytes += tot;
-        size_t o = 0;
-        for (auto * t : ts) { HC(hipMemcpy(m.d + o, t->data, t->nbytes, hipMemcpyHostToDevice)); o += t->nbytes; }
+        upload(m, ts);
         return m;
+    }
+    // the tensors' rows, stacked, in the layout the kernels read (hq::dense_layout: Q8_0 / Q6_K repacked, F32 / BF16 as Q8_0R)
+    void upload(Mat & m, const std::vector<const gguf::Tensor *> & ts) {
+        const int src_type = m.type;
+        const size_t rb_src = gguf::row_bytes(src_type, m.K);
+        std::vector<uint8_t> all; all.reserve((size_t) m.rows * rb_src);
+        for (auto * t : ts) all.insert(all.end(), t->data, t->data + t->nbytes);
+        std::vector<uint8_t> out; size_t rb = 0;
+        m.type = hq::dense_layout(src_type, m.K, (size_t) m.rows, rb_src, all.data(), out, rb);
+        m.rb = rb;
+        HC(hipMalloc(&m.d, out.size())); dev_allocs.push_back(m.d); dev_bytes += out.size();
+        HC(hipMemcpy(m.d, out.data(), out.size(), hipMemcpyHostToDevice));
     }
     MatG matg(std::initializer_list<std::string> names) {
         MatG g; std::vector<std::string> run; int rt = -1;
         auto flush = [&]() {
             if (run.empty()) return;
             if (g.n == 4) throw std::runtime_error("too many type segments in a stacked matrix");
-            Mat m; size_t tot = 0; std::vector<const gguf::Tensor *> ts;
+            Mat m; std::vector<const gguf::Tensor *> ts;
             for (auto & n : run) ts.push_back(&f.need(n));
-            m.type = ts[0]->type; m.K = (int) ts[0]->ne[0]; m.rb = gguf::row_bytes(m.type, m.K);
-            for (auto * t : ts) { tot += t->nbytes; m.rows += (int) t->nrows(); }
-            HC(hipMalloc(&m.d, tot)); dev_allocs.push_back(m.d); dev_bytes += tot;
-            size_t o = 0;
-            for (auto * t : ts) { HC(hipMemcpy(m.d + o, t->data, t->nbytes, hipMemcpyHostToDevice)); o += t->nbytes; }
+            m.type = ts[0]->type; m.K = (int) ts[0]->ne[0];
+            for (auto * t : ts) m.rows += (int) t->nrows();
+            upload(m, ts);
             g.m[g.n++] = m; g.rows += m.rows; run.clear();
         };
         int K = -1;
@@ -189,13 +199,6 @@ struct ae_engine {
         }
         flush();
         return g;
-    }
-    void mvg(const MatG & m, const float * x, float * y) {
-        int off = 0;
-        for (int i = 0; i < m.n; ++i) { mv(m.m[i], x, y + off); off += m.m[i].rows; }
-    }
-    void mv(const Mat & m, const float * x, float * y, float alpha = 1.f, int accum = 0, int silu_x = 0, int rows = -1) {
-        k::launch_matvec(st, m.type, m.d, m.rb, m.K, x, y, rows < 0 ? m.rows : rows, alpha, accum, silu_x);
     }
 
     void load(const std::string & path, int ctx_, double reserve_gib);
@@ -223,8 +226,6 @@ struct ae_engine {
         if (st_n) fprintf(stderr, "ae: host us/step: inputs %.1f, launch %.1f, kernel wait %.1f, cache %.1f\n", 1e6 * st_t[0] / st_n,
                           1e6 * st_t[1] / st_n, 1e6 * st_t[2] / st_n, 1e6 * st_t[3] / st_n);
     }
-    void record(bool head);
-    void build_graphs();
     void build_mega();
     std::vector<double> tr_sum = std::vector<double>(32, 0.0); std::vector<long> tr_n = std::vector<long>(32, 0); int tr_steps = 0;
     unsigned long long * trace_h = nullptr;
@@ -347,6 +348,15 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     if (n_embd != 2048 || hc != 4 || ssm_dk != 128 || head_dim != 256 || n_ff_exp != 512 || ple_heads * ple_dim != n_embd)
         throw std::runtime_error("unexpected qwen4exp shape: the engine is specialised for Qwen4-35B-A3B");
     ctx = ctx_;
+    auto kvt = [](const char * env) {
+        const char * v = getenv(env);
+        if (!v || !*v || !strcmp(v, "f16")) return (int) k::KV_F16;
+        if (!strcmp(v, "q8_0")) return (int) k::KV_Q8;
+        if (!strcmp(v, "q4_0")) return (int) k::KV_Q4;
+        throw std::runtime_error(std::string(env) + "=" + v + ": KV cache types are f16, q8_0, q4_0");
+    };
+    kv_k = kvt("AE_KV_K"); kv_v = kvt("AE_KV_V");
+    if (head_dim != 256 || n_head / n_kv != 8) throw std::runtime_error("attention shape: the engine needs head_dim 256 and 8 q heads per kv head");
     t_embd = &f.need("token_embd.weight"); t_ple = &f.need("per_layer_token_embd.weight");
     n_vocab = (int) t_embd->ne[1];
     if (!hq::deq_supported(t_embd->type)) throw std::runtime_error("token_embd type " + std::to_string(t_embd->type) + " not supported");
@@ -378,7 +388,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
             l.wqkv = matg({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
             l.wo = mat({p + "attn_output.weight"});
             l.q_norm = f32(p + "attn_q_norm.weight"); l.k_norm = f32(p + "attn_k_norm.weight");
-            l.kc = dalloc<__half>((size_t) ctx * n_kv * head_dim); l.vc = dalloc<__half>((size_t) ctx * n_kv * head_dim);
+            l.kc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_k)); l.vc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_v));
         }
         l.router = mat({p + "ffn_gate_inp.weight", p + "ffn_gate_inp_shexp.weight"});
         l.sh_gate = mat({p + "ffn_gate_shexp.weight"}); l.sh_up = mat({p + "ffn_up_shexp.weight"}); l.sh_down = mat({p + "ffn_down_shexp.weight"});
@@ -430,7 +440,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
 // every matrix must have a quant type the megakernel phase it runs in can read (unsupported types used to be skipped silently)
 void ae_engine::validate_types() {
     auto in = [](int t, std::initializer_list<int> ok) { for (int o : ok) if (o == t) return true; return false; };
-    const auto dense = {(int) k::F32, (int) k::BF16, (int) k::Q8_0, (int) k::Q4_K, (int) k::Q5_K, (int) k::Q6_K, (int) k::IQ4_XS};
+    const auto dense = {(int) k::Q8_0R, (int) k::Q4_K, (int) k::Q5_K, (int) k::Q6_KR, (int) k::IQ4_XS};
     std::string bad;
     auto chk = [&](const char * what, int il, int t, std::initializer_list<int> ok) {
         if (!in(t, ok)) bad += std::string(" ") + what + "@" + std::to_string(il) + "=type" + std::to_string(t);
@@ -438,20 +448,20 @@ void ae_engine::validate_types() {
     for (int il = 0; il < n_layer; ++il) {
         const Layer & l = L[il];
         chk("hc_attn_down_inject", il, l.hc_attn_di.type, dense); chk("hc_ffn_down_inject", il, l.hc_ffn_di.type, dense);
-        chk("hc_attn_up", il, l.hc_attn_up.type, {k::Q4_K, k::Q5_K, k::Q6_K, k::IQ4_XS, k::Q8_0});
-        chk("hc_ffn_up", il, l.hc_ffn_up.type, {k::Q4_K, k::Q5_K, k::Q6_K, k::IQ4_XS, k::Q8_0});
+        chk("hc_attn_up", il, l.hc_attn_up.type, dense);
+        chk("hc_ffn_up", il, l.hc_ffn_up.type, dense);
         if (l.recr) { for (int i = 0; i < l.qkvz_ba.n; ++i) chk("qkvz_ba", il, l.qkvz_ba.m[i].type, dense); chk("ssm_out", il, l.ssm_out.type, dense); }
         else { for (int i = 0; i < l.wqkv.n; ++i) chk("wqkv", il, l.wqkv.m[i].type, dense); chk("attn_output", il, l.wo.type, dense); }
         chk("router", il, l.router.type, dense);
-        chk("ffn_gate_up_exps", il, l.te_gu, {k::Q4_K, k::Q5_K, k::Q6_K, k::IQ4_XS});
-        chk("ffn_down_exps", il, l.te_d, {k::Q4_K, k::Q5_K, k::Q6_K, k::IQ4_XS});
-        chk("ffn_gate_shexp", il, l.sh_gate.type, {k::Q8_0, k::Q4_K, k::Q5_K, k::Q6_K});
+        chk("ffn_gate_up_exps", il, l.te_gu, {k::Q4_K, k::Q5_K, k::IQ4_XS});
+        chk("ffn_down_exps", il, l.te_d, {k::Q4_K, k::Q5_K, k::IQ4_XS});
+        chk("ffn_gate_shexp", il, l.sh_gate.type, dense);
         if (l.sh_up.type != l.sh_gate.type) bad += " ffn_up_shexp/ffn_gate_shexp types differ@" + std::to_string(il);
-        chk("ffn_down_shexp", il, l.sh_down.type, {k::Q8_0, k::Q4_K, k::Q5_K, k::Q6_K});
+        chk("ffn_down_shexp", il, l.sh_down.type, {k::Q8_0R, k::Q5_K, k::Q6_KR});
         if (l.ple) chk("ple_kv", il, l.ple_kv.type, dense);
     }
     chk("output_hc_down", -1, head_down.type, dense);
-    chk("output_hc_up", -1, head_up.type, {k::Q4_K, k::Q5_K, k::Q6_K, k::IQ4_XS, k::Q8_0});
+    chk("output_hc_up", -1, head_up.type, dense);
     chk("output", -1, output.type, dense);
     if (!bad.empty()) throw std::runtime_error("quant types the engine cannot run yet:" + bad);
 }
@@ -656,67 +666,6 @@ void ae_engine::cache_step(int nt) {
     }
 }
 
-// one decode step; the head (final mixer, output matrix, argmax) only when the token's logits are needed
-void ae_engine::record(bool head) {
-    const int n = n_embd;
-    P("hc_init"); k::launch_hc_init(st, res, in_d->emb[0], n, hc);
-    for (int il = 0; il < n_layer; ++il) {
-        Layer & l = L[il];
-        const float * prev_out = il == 0 ? nullptr : ffn_out;
-        if (l.ple) {
-            P("ple"); k::launch_hc_post(st, res, prev_out, li_f + hc_lo, n, hc);
-            mv(l.ple_kv, in_d->ple[0], big);
-            k::launch_ple(st, res, big, l.ple_nk, l.ple_nq, l.ple_nc, l.ple_cw, l.ple_hist, n, hc, ple_kern, ple_ngram, eps);
-            prev_out = nullptr;
-        }
-        P("hc_pre"); k::launch_hc_pre(st, res, prev_out, li_f + hc_lo, l.hc_attn_norm, xn, n, hc, eps);
-        P("hc_down"); mv(l.hc_attn_di, xn, li_a, 1.0f / hc);
-        P("hc_up"); mv(l.hc_attn_up, li_a, gate, 1.f, 0, 1);
-        P("hc_mix"); k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
-        if (l.recr) {
-            const int nqk = ssm_nk * ssm_dk, nv = ssm_nv * ssm_dk, nch = 2 * nqk + nv;
-            P("gdn_qkvz"); mvg(l.qkvz_ba, xm, big);
-            P("gdn_core"); k::launch_ssm_conv(st, big, l.conv_state, l.conv_w, conv_out, nch);
-            k::launch_gdn(st, conv_out, big + nch + nv, l.dt, l.ssm_a, l.state, gdn_o, big + nch, l.ssm_norm, gdn_out, ssm_nk, ssm_nv, eps);
-            P("gdn_out"); mv(l.ssm_out, gdn_out, blk_out);
-        } else {
-            P("attn_qkv"); mvg(l.wqkv, xm, big);
-            P("attn_core"); k::launch_attn(st, big, l.q_norm, l.k_norm, qbuf, l.kc, l.vc, &in_d->pos, part, attn_out, n_head, n_kv, head_dim, n_rot,
-                           rope_base, eps, attn_splits);
-            P("attn_out"); mv(l.wo, attn_out, blk_out);
-        }
-        P("hc_pre"); k::launch_hc_pre(st, res, blk_out, li_a + hc_lo, l.hc_ffn_norm, xn, n, hc, eps);
-        P("hc_down"); mv(l.hc_ffn_di, xn, li_f, 1.0f / hc);
-        P("hc_up"); mv(l.hc_ffn_up, li_f, gate, 1.f, 0, 1);
-        P("hc_mix"); k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
-        P("router"); mv(l.router, xm, logits_r);
-        P("topk"); k::launch_moe_topk(st, logits_r, n_expert, n_used, ids, wts, counts + (size_t) il * n_expert);
-        P("moe_gate_up"); k::launch_moe_gate_up(st, l.te_gu, l.sh_gate.type, l.gtab, l.utab, l.sh_gate.d, l.sh_up.d, ids, xm, h, n_ff_exp, l.rbe_gu, l.sh_gate.rb, n_used);
-        P("moe_down"); k::launch_moe_down(st, l.te_d, l.sh_down.type, l.dtab, l.sh_down.d, ids, wts, h, ffn_out, n_ff_exp, n, l.rbe_d, l.sh_down.rb, n_used);
-        if (dump_layer) dump_layer(this, il);
-    }
-    if (!head) return;  // prompt tokens: the residual restarts from the embedding at the next token
-    P("head_mix"); k::launch_hc_pre(st, res, ffn_out, li_f + hc_lo, hc_head_norm, xn, n, hc, eps);
-    mv(head_down, xn, li_a, 1.0f / hc);
-    mv(head_up, li_a, gate, 1.f, 0, 1);
-    k::launch_hc_mix_out(st, xn, gate, xm, n, hc);
-    P("output"); mv(output, xm, logits);
-    P("argmax");
-    k::launch_argmax(st, logits, n_vocab, &in_d->tok[0]);
-}
-
-void ae_engine::build_graphs() {
-    for (int hd = 0; hd < 2; ++hd) {
-        hipGraph_t g;
-        HC(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
-        record(hd == 1);
-        HC(hipStreamEndCapture(st, &g));
-        HC(hipGraphInstantiate(hd ? &g_full : &g_nohead, g, nullptr, nullptr, 0));
-        HC(hipGraphDestroy(g));
-    }
-}
-
-
 static mk::MatD md(const Mat & m) { return mk::MatD{m.d, m.type, m.K, m.rows, (unsigned) m.rb}; }
 static mk::MatS mds(const MatG & g) { mk::MatS s{}; s.n = g.n; for (int i = 0; i < g.n; ++i) s.m[i] = md(g.m[i]); return s; }
 
@@ -744,7 +693,7 @@ void ae_engine::build_mega() {
     mk::Glob & g = mg;
     g.n_layer = n_layer; g.n_expert = n_expert; g.n_used = n_used; g.n_head = n_head; g.n_kv = n_kv; g.n_rot = n_rot;
     g.nk = ssm_nk; g.nv = ssm_nv; g.n_vocab = n_vocab; g.attn_splits = attn_splits; g.ple_kern = ple_kern; g.ple_dil = ple_ngram;
-    g.eps = eps; g.rope_base = rope_base; g.L = Ld;
+    g.eps = eps; g.rope_base = rope_base; g.L = Ld; g.kv_k = kv_k; g.kv_v = kv_v;
     g.head_down = md(head_down); g.head_up = md(head_up); g.output = md(output); g.head_norm = hc_head_norm;
     {   // per-token scratch arena: token t's buffers at + t * tsb
         size_t off = 0;
@@ -752,8 +701,8 @@ void ae_engine::build_mega() {
         auto F = [&](float *& p, size_t n) { lay.push_back({(void **) &p, n * 4}); };
         F(g.res0, hc * n_embd); F(g.res1, hc * n_embd); F(g.xn, hc * n_embd); F(g.li_a, hc_lo + hc); F(g.li_f, hc_lo + hc); F(g.li_s, 256);
         F(g.xm, n_embd); F(g.big, 16384); F(g.gdn_o, ssm_nv * ssm_dk); F(g.blk_out, n_embd); F(g.qbuf, n_head * head_dim);
-        F(g.part, (size_t) n_head * attn_splits * (head_dim + 2)); F(g.logits_r, n_expert + 1); F(g.h, (n_used + 1) * 2 * n_ff_exp);
-        F(g.ffn_out, n_embd); F(g.logits, n_vocab); F(g.ple_kv, hc * n_embd + n_embd); F(g.moe_w, n_used + 1);
+        F(g.part, (size_t) n_head * attn_splits * (head_dim + 4)); F(g.logits_r, n_expert + 1); F(g.h, (n_used + 1) * 2 * n_ff_exp);
+        F(g.ffn_out, n_embd); F(g.logits, n_vocab); F(g.ple_kv, hc * n_embd + n_embd); F(g.moe_w, n_used + 1); F(g.ple_in, n_embd);
         lay.push_back({(void **) &g.moe_ids, sizeof(int) * n_used}); lay.push_back({(void **) &g.attn_cnt, sizeof(int) * 64});
         lay.push_back({(void **) &g.amax, 8});
         std::vector<size_t> offs;
@@ -855,7 +804,10 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     const double ts4 = now();
     st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; st_t[3] += ts4 - ts3; ++st_n;
     nt_t[nt - 1] += ts3 - ts2; ++nt_n[nt - 1];
-    if (mg.trace) trace_collect();
+    if (mg.trace) {   // AE_TRACE_NT=n: only launches of n tokens are traced
+        static const int tnt = getenv("AE_TRACE_NT") ? atoi(getenv("AE_TRACE_NT")) : 0;
+        if (tnt == 0 || tnt == nt) trace_collect(); else HC(hipMemset(mg.trace, 0, TRN * 8));
+    }
     lsel = logits;
 }
 
@@ -1012,8 +964,8 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
             int off = 0;
             for (int i = 0; i < l.wqkv.n; ++i) { G(l.wqkv.m[i], b_xm, E, b_big + off, ldb, n); off += l.wqkv.m[i].rows; }
             P(4);
-            bk::attn_prep(st, b_big, ldb, l.q_norm, l.k_norm, b_q, l.kc, l.vc, pos0, n, n_head, n_kv, head_dim, n_rot, rope_base, eps);
-            bk::attn(st, b_q, l.kc, l.vc, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim);
+            bk::attn_prep(st, b_big, ldb, l.q_norm, l.k_norm, b_q, l.kc, l.vc, kv_k, kv_v, pos0, n, n_head, n_kv, head_dim, n_rot, rope_base, eps);
+            bk::attn(st, b_q, l.kc, l.vc, kv_k, kv_v, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim);
             P(3);
             G(l.wo, b_att, n_head * head_dim, b_blk, E, n);
         }

@@ -32,10 +32,11 @@ void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int
              float * sout, const float * nw, float * out, int nk, int nv, float eps, int n);
 
 // attention: q/k norm + rope, k/v into the cache at pos0 + t; causal attention over the cache; * sigmoid(gate)
-void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, __half * kc, __half * vc,
-               int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps);
-void attn(hipStream_t st, const float * q, const __half * kc, const __half * vc, const float * qkv, int ld, float * out, int pos0, int n,
-          int nh, int nkv, int hd);
+// (kc / vc: cache rows of k::kv_row_bytes(tk / tv) bytes, kv.hpp layouts)
+void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, uint8_t * kc, uint8_t * vc,
+               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps);
+void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * vc, int tk, int tv, const float * qkv, int ld, float * out,
+          int pos0, int n, int nh, int nkv, int hd);
 
 // MoE routing per token: ids[t][k], w[t][0..k) normalised softmax of the selected, w[t][k] = sigmoid(shared gate)
 void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n);

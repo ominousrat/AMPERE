@@ -2,6 +2,8 @@
 // Semantics follow the decode megakernel (mega.hip) op for op; batched prefill is checked against token-by-token decode.
 #include "batch.hpp"
 #include "quant.hpp"
+#include "q8.hpp"
+#include "kv.hpp"
 #include <algorithm>
 
 namespace bk {
@@ -21,7 +23,7 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 // TN 64: wave w owns row block w&3 and token blocks 2*(w>>2) + {0, 1}. TN 16: wave w owns row block w&3 and the
 // K half w>>2 of each step; the halves are summed through LDS at the end.
 template <int T, int TN, class WRow, class XRow, class YOut>
-__device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRow && wrow, XRow && xrow, YOut && yout) {
+__device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int ntok, WRow && wrow, XRow && xrow, YOut && yout) {
     constexpr int LD = TK + 8;                       // halves; 144-byte rows keep 16-byte alignment, spread banks
     constexpr int NB = TN == 64 ? 2 : 1;
     __shared__ __attribute__((aligned(16))) _Float16 As[TM * LD];
@@ -36,7 +38,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRo
     for (int k0 = kb; k0 < K; k0 += TK) {
         {
             float v[16];
-            if (arow) Deq<T>::f(arow, k0 + 16 * ap, v);
+            if (arow) Deq<T>::f(arow, k0 + 16 * ap, v, KR);
             else {
 #pragma unroll
                 for (int i = 0; i < 16; ++i) v[i] = 0.f;
@@ -102,7 +104,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRo
 #else
 // one 64-row x TN-token output tile; W rows dequantized into LDS once per K step, X rows staged transposed
 template <int T, int TN, class WRow, class XRow, class YOut>
-__device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRow && wrow, XRow && xrow, YOut && yout) {
+__device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int ntok, WRow && wrow, XRow && xrow, YOut && yout) {
     constexpr int TPT = TN / 16;
     __shared__ float As[TK][TM + 4];
     __shared__ float Bs[TK][TN + 4];
@@ -117,7 +119,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int nrow, int ntok, WRo
     for (int k0 = kb; k0 < K; k0 += TK) {
         {
             float v[16];
-            if (arow) Deq<T>::f(arow, k0 + 16 * ap, v);
+            if (arow) Deq<T>::f(arow, k0 + 16 * ap, v, KR);
             else {
 #pragma unroll
                 for (int i = 0; i < 16; ++i) v[i] = 0.f;
@@ -167,7 +169,7 @@ __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, si
     const int kc = K / gridDim.z, kb = blockIdx.z * kc;
     const bool split = gridDim.z > 1;
     float * pz = part + (size_t) blockIdx.z * n * rows;
-    tile_gemm<T, TN>(kb, kb + kc, nrow, ntok,
+    tile_gemm<T, TN>(kb, kb + kc, K, nrow, ntok,
         [&](int r) { return W + (size_t) (r0 + r) * rb; },
         [&](int t) { return X + (size_t) (t0 + t) * ldx; },
         [&](int t, int r, float v) {
@@ -189,7 +191,7 @@ __global__ __launch_bounds__(256) void gemm_moe_k(const uint8_t * const * __rest
     for (int tt = 0; tt < cnt; tt += TN) {
         const int ntok = min(TN, cnt - tt);
         const int * li = list + beg + tt;
-        tile_gemm<T, TN>(0, K, nrow, ntok,
+        tile_gemm<T, TN>(0, K, K, nrow, ntok,
             [&](int r) { return base + (size_t) (R0 + r) * rb; },
             [&](int t) { return X + (size_t) (li[t] / xdiv) * ldx; },
             [&](int t, int r, float v) { Y[(size_t) li[t] * ldy + yoff + R0 + r] = v; });
@@ -205,7 +207,7 @@ __global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int 
 }
 static float * g_part = nullptr; static size_t g_part_n = 0;
 
-#define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS)
+#define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(Q8_0R) X(Q6_KR)
 
 void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n, float alpha) {
     if (n <= 0 || rows <= 0) return;
@@ -370,15 +372,15 @@ void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int
 
 // ---------------------------------------------------------------- attention
 __global__ __launch_bounds__(256) void attn_prep_k(const float * __restrict__ qkv, int ld, const float * __restrict__ qnw,
-                                                   const float * __restrict__ knw, float * __restrict__ qo, __half * __restrict__ kc,
-                                                   __half * __restrict__ vc, int pos0, int nh, int nkv, int nrot, float base, float eps) {
+                                                   const float * __restrict__ knw, float * __restrict__ qo, uint8_t * __restrict__ kc,
+                                                   uint8_t * __restrict__ vc, int tk, int tv, int pos0, int nh, int nkv, int nrot, float base, float eps) {
     constexpr int HD = 256;
     __shared__ float red[32]; __shared__ float buf[HD];
     const int t = blockIdx.x, b = blockIdx.y, d = threadIdx.x, pos = pos0 + t;
     const float * r = qkv + (size_t) t * ld;
     if (b >= nh + nkv) {
         const int gg = b - nh - nkv;
-        vc[((size_t) pos * nkv + gg) * HD + d] = __float2half(r[nh * 2 * HD + nkv * HD + gg * HD + d]);
+        kv_store(vc + ((size_t) pos * nkv + gg) * kv_row_bytes(tv), tv, d, r[nh * 2 * HD + nkv * HD + gg * HD + d]);
         return;
     }
     const bool isq = b < nh;
@@ -395,17 +397,18 @@ __global__ __launch_bounds__(256) void attn_prep_k(const float * __restrict__ qk
         v = d < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
     }
     if (isq) qo[((size_t) t * nh + b) * HD + d] = v;
-    else kc[((size_t) pos * nkv + (b - nh)) * HD + d] = __float2half(v);
+    else kv_store(kc + ((size_t) pos * nkv + (b - nh)) * kv_row_bytes(tk), tk, d, v);
 }
-void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, __half * kc, __half * vc,
-               int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps) {
+void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, uint8_t * kc, uint8_t * vc,
+               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps) {
     if (hd != 256) abort();
-    attn_prep_k<<<dim3(n, nh + 2 * nkv), 256, 0, st>>>(qkv, ld, qnw, knw, q, kc, vc, pos0, nh, nkv, nrot, base, eps);
+    attn_prep_k<<<dim3(n, nh + 2 * nkv), 256, 0, st>>>(qkv, ld, qnw, knw, q, kc, vc, tk, tv, pos0, nh, nkv, nrot, base, eps);
 }
 
 // one wave per (head, token): online softmax over the cache positions [0, pos0 + t]
-__global__ __launch_bounds__(256) void attn_k(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
-                                              const float * __restrict__ qkv, int ld, float * __restrict__ out, int pos0, int n, int nh, int nkv) {
+__global__ __launch_bounds__(256) void attn_k(const float * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                                              int tk, int tv, const float * __restrict__ qkv, int ld, float * __restrict__ out, int pos0, int n,
+                                              int nh, int nkv) {
     constexpr int HD = 256, PL = HD / 32;
     const int h = blockIdx.x, lane = threadIdx.x & 31, t = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (t >= n) return;
@@ -415,29 +418,29 @@ __global__ __launch_bounds__(256) void attn_k(const float * __restrict__ q, cons
 #pragma unroll
     for (int i = 0; i < PL; ++i) { qr[i] = q[((size_t) t * nh + h) * HD + lane * PL + i] * scale; acc[i] = 0.f; }
     float m = -FLT_MAX, l = 0.f;
+    const unsigned kb = kv_row_bytes(tk), vb = kv_row_bytes(tv);
     for (int p = 0; p < np; ++p) {
-        const uint4 kr = *(const uint4 *) (kc + ((size_t) p * nkv + gq) * HD + lane * PL);
-        const __half * kh = (const __half *) &kr;
+        float kv[PL];
+        kv_load8(kc + ((size_t) p * nkv + gq) * kb, tk, lane, kv);
         float s = 0.f;
 #pragma unroll
-        for (int i = 0; i < PL; ++i) s += qr[i] * __half2float(kh[i]);
-        s = wsum<32>(s);
+        for (int i = 0; i < PL; ++i) s += qr[i] * kv[i];
+        s = dsum<32>(s);
         const float mn = fmaxf(m, s), c0 = __expf(m - mn), e = __expf(s - mn);
         l = l * c0 + e;
-        const uint4 vr = *(const uint4 *) (vc + ((size_t) p * nkv + gq) * HD + lane * PL);
-        const __half * vh = (const __half *) &vr;
+        kv_load8(vc + ((size_t) p * nkv + gq) * vb, tv, lane, kv);
 #pragma unroll
-        for (int i = 0; i < PL; ++i) acc[i] = acc[i] * c0 + e * __half2float(vh[i]);
+        for (int i = 0; i < PL; ++i) acc[i] = acc[i] * c0 + e * kv[i];
         m = mn;
     }
     const float * gr = qkv + (size_t) t * ld + h * 2 * HD + HD;
 #pragma unroll
     for (int i = 0; i < PL; ++i) out[((size_t) t * nh + h) * HD + lane * PL + i] = acc[i] / l * sigm(gr[lane * PL + i]);
 }
-void attn(hipStream_t st, const float * q, const __half * kc, const __half * vc, const float * qkv, int ld, float * out, int pos0, int n,
-          int nh, int nkv, int hd) {
+void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * vc, int tk, int tv, const float * qkv, int ld, float * out,
+          int pos0, int n, int nh, int nkv, int hd) {
     if (hd != 256) abort();
-    attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, qkv, ld, out, pos0, n, nh, nkv);
+    attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, pos0, n, nh, nkv);
 }
 
 // ---------------------------------------------------------------- MoE
