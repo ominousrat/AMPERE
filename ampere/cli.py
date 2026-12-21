@@ -40,7 +40,8 @@ def run_native(o, prof, kv):
     print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
     print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", {users} users" if users > 1 else "") + (f", effort {o.effort}" if o.effort else "")
           + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "")
-          + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else ""))
+          + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else "")
+          + (f", wide verify {o.wide_verify}" if o.wide_verify is not None else "") + (f", {o.prompt_ckpts} prompt checkpoints" if o.prompt_ckpts is not None else ""))
     if ignored:
         print("WARNING: not implemented in the native engine yet, ignored: " + ", ".join(ignored))
     if o.host in ("0.0.0.0", "::"):
@@ -62,6 +63,9 @@ def run_native(o, prof, kv):
     if o.requant != "auto": argv += ["--requant", o.requant]
     for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
         if v is not None: argv += [flag, str(v)]
+    if o.learn: argv += ["--learn"]
+    if o.wide_verify is not None: argv += ["--wide-verify", str(o.wide_verify)]
+    if o.prompt_ckpts is not None: argv += ["--prompt-ckpts", str(o.prompt_ckpts)]
     return native_main(argv)
 
 def main():
@@ -101,6 +105,12 @@ def main():
                        help="V cache type (-ctv, default q8_0); given alone, it sets K too. Mixed: K q8_0 + V q4_0")
         s.add_argument("--users", type=int, default=1, metavar="N",
                        help="concurrent conversations (llama-server slots, default 1); each gets its own --ctx of KV, so VRAM/RAM for KV grows N-fold")
+        s.add_argument("--wide-verify", type=int, default=None, metavar="N",
+                       help="native engine: verify n-gram drafts of up to N tokens in one batched pass (default 16; 0 = off). Speeds up code edits / text that copies the prompt")
+        s.add_argument("--prompt-ckpts", type=int, default=None, metavar="N",
+                       help="native engine: prompt-cache checkpoints per conversation (~63 MiB RAM each, default 4); reuse after edited messages / shared system prompts")
+        s.add_argument("--learn", action="store_true",
+                       help="native engine: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them")
         s.add_argument("--temp", type=float, default=None, metavar="T",
                        help="default sampling temperature (requests can override it; default: the model's recommendation). 0 = greedy, fastest with drafts")
         s.add_argument("--top-k", type=int, default=None, metavar="K", help="default top-k (requests can override it)")

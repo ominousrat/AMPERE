@@ -1013,32 +1013,35 @@ void ae_engine::place_experts(double reserve_gib) {
     auto esz = [&](int il) { return (tg[il]->nbytes + tu[il]->nbytes + td[il]->nbytes) / n_expert; };
     for (int il = 0; il < n_layer; ++il) per = std::max(per, esz(il));
 
-    // score: own usage counts if saved, else the llama.cpp GPU-mode hot map, else expert order
+    // score: own usage counts if saved (--learn), the llama.cpp GPU-mode hot map as their tie-break or alone, else expert order
     std::vector<double> score((size_t) n_layer * n_expert, 0.0);
     {
         const char * hot = getenv("AE_HOT_MAP");
-        FILE * fc = hot ? nullptr : fopen(counts_path().c_str(), "rb"); bool ok = false;
+        // AE_COUNTS=0: ignore the learned counts (the hot map or expert order decides)
+        const bool use_counts = !(getenv("AE_COUNTS") && atoi(getenv("AE_COUNTS")) == 0);
+        FILE * fc = use_counts ? fopen(counts_path().c_str(), "rb") : nullptr; bool ok = false, from_counts = false;
         if (fc) {
             int32_t hdr[3];
             if (fread(hdr, 4, 3, fc) == 3 && hdr[0] == 0x41454354 && hdr[1] == n_layer && hdr[2] == n_expert) {
                 std::vector<uint32_t> c((size_t) n_layer * n_expert);
-                if (fread(c.data(), 4, c.size(), fc) == c.size()) { for (size_t i = 0; i < c.size(); ++i) score[i] = c[i]; ok = true; }
+                if (fread(c.data(), 4, c.size(), fc) == c.size()) { for (size_t i = 0; i < c.size(); ++i) score[i] = c[i]; ok = from_counts = true; }
             }
             fclose(fc);
         }
-        if (!ok && hot) {
+        if (hot) {   // the hot map alone, or under learned counts as the tie-break (+0.5: below one routed token)
+            const double hw = from_counts ? 0.5 : 1.0;
             FILE * fh = fopen(hot, "rb");
             int32_t hdr[3];
             if (fh && fread(hdr, 4, 3, fh) == 3 && hdr[0] == 0x4d4f4543 && hdr[2] == n_expert) {
                 std::vector<int32_t> row(n_expert);
                 for (int il = 0; il < std::min<int>(hdr[1], n_layer); ++il)
                     if (fread(row.data(), 4, n_expert, fh) == (size_t) n_expert)
-                        for (int e = 0; e < n_expert; ++e) score[(size_t) il * n_expert + e] = row[e] >= 0 ? 1.0 : 0.0;
+                        for (int e = 0; e < n_expert; ++e) score[(size_t) il * n_expert + e] += row[e] >= 0 ? hw : 0.0;
                 ok = true;
             }
             if (fh) fclose(fh);
         }
-        fprintf(stderr, "ae: expert ranking from %s\n", !ok ? "nothing (no counts / hot map)" : hot ? hot : counts_path().c_str());
+        fprintf(stderr, "ae: expert ranking from %s\n", !ok ? "nothing (no counts / hot map)" : from_counts ? (counts_path() + (hot ? " (hot map as tie-break)" : "")).c_str() : hot);
     }
     size_t free_b, total_b; HC(hipMemGetInfo(&free_b, &total_b));
     const double scratch = 0.25 * 1073741824.0;  // graph, workspace, fragmentation
