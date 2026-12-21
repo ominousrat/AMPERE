@@ -216,6 +216,7 @@ struct ae_engine {
     void cache_step(int nt = 1);
     int prefetch_on = getenv("AE_PREFETCH") ? atoi(getenv("AE_PREFETCH")) : 1;
     double st_t[4] = {}; long st_n = 0;   // host time per step: inputs, launch, kernel wait, cache bookkeeping
+    double nt_t[mk::TMAX] = {}; long nt_n[mk::TMAX] = {};   // kernel wait and launches by token count (ae_timing)
     void cache_print() const {
         if (x_hits + x_miss) fprintf(stderr, "ae: expert cache %.1f%% hits (%.1f misses/token), %ld promotions\n",
                                      100.0 * x_hits / (x_hits + x_miss), (double) x_miss / std::max(1, x_steps), x_prom);
@@ -853,6 +854,7 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     cache_step(nt);
     const double ts4 = now();
     st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; st_t[3] += ts4 - ts3; ++st_n;
+    nt_t[nt - 1] += ts3 - ts2; ++nt_n[nt - 1];
     if (mg.trace) trace_collect();
     lsel = logits;
 }
@@ -1118,6 +1120,9 @@ int ae_verify_select(ae_engine * e, int i) {   // logits row i of the last verif
 }
 void ae_free(ae_engine * e) {
     if (!e) return;
+    // nothing may still run on the memory freed below: expert moves on the copy stream, and the caller must not
+    // launch from another thread (the server waits for its request first: freed buffers under a launch fault the GPU)
+    (void) hipDeviceSynchronize();
     e->P_print(e->prof_steps);
     e->trace_print();
     e->cache_print();
@@ -1182,6 +1187,22 @@ int ae_batch_select(ae_engine * e, int i) {   // logits row i of the last batch 
 }
 void ae_stats(ae_engine * e, double * out) {
     out[0] = (double) e->x_hits; out[1] = (double) e->x_miss; out[2] = (double) e->x_prom; out[3] = e->x_steps; out[4] = e->n_hot; out[5] = e->n_cold;
+}
+// cumulative launch timing (milliseconds): out[0] launches, out[1] kernel wait, out[2] input gathering, out[3] cache
+// bookkeeping, then per token count i = 1..TMAX: out[2 + 2i] launches, out[3 + 2i] kernel wait. Writes at most n values
+// and returns how many there are.
+int ae_timing(ae_engine * e, double * out, int n) {
+    double v[4 + 2 * mk::TMAX];
+    v[0] = (double) e->st_n; v[1] = 1e3 * e->st_t[2]; v[2] = 1e3 * e->st_t[0]; v[3] = 1e3 * e->st_t[3];
+    for (int i = 0; i < mk::TMAX; ++i) { v[4 + 2 * i] = (double) e->nt_n[i]; v[5 + 2 * i] = 1e3 * e->nt_t[i]; }
+    const int m = (int) (sizeof(v) / sizeof(v[0]));
+    for (int i = 0; i < std::min(n, m); ++i) out[i] = v[i];
+    return m;
+}
+// PCI address of the engine's GPU ("0000:03:00.0"), for clock readings from sysfs
+int ae_pci_bus_id(ae_engine *, char * buf, int n) {
+    if (hipDeviceGetPCIBusId(buf, n, 0) != hipSuccess) { if (n > 0) buf[0] = 0; return -1; }
+    return 0;
 }
 void ae_info(ae_engine * e, double * out) {  // dense GiB, bank GiB, cold GiB, hot experts, cold experts
     out[0] = e->dev_bytes / 1073741824.0; out[1] = e->bank_bytes / 1073741824.0; out[2] = e->cold_bytes / 1073741824.0;

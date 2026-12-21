@@ -11,6 +11,7 @@ from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, s
 from ampere.native.draft import AdaptiveDraft, NgramDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator
+from ampere.native.gpumon import GpuMonitor
 from ampere.native.gguf_meta import read_kv
 from ampere.native.sampling import SamplingParams
 from ampere.native.tokenizer import Tokenizer
@@ -63,6 +64,7 @@ class Model:
                 stop.add(t)
         stop.discard(None)
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
+        self.gpumon = GpuMonitor(self.eng.pci_bus_id())
         self.gen = Generator(self.eng, self.tok, stop, spec=AdaptiveDraft(NgramDraft()) if spec_ngram else None)
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
@@ -74,6 +76,7 @@ class Model:
         self.defaults = d
         self.chat_kwargs = dict(chat_kwargs or {})
         self.lock = threading.Lock()
+        self.stopping = threading.Event()   # shutdown: generation ends at its next token (see serve)
         self.started = time.time()
         self.requests = 0
         self.last = {}
@@ -135,6 +138,57 @@ def log_event(task, kind, r, n_ctx):
             print(f"draft acceptance rate = {t['draft_n_accepted'] / t['draft_n']:.5f} ({t['draft_n_accepted']:5d} accepted / {t['draft_n']:5d} generated)")
         _log(task, ("release", f"stop processing: n_past = {r.prompt_total + gn}, finish reason = {r.finish_reason}"))
         sys.stdout.flush()
+
+
+def perf_summary(r, t0, t1, s0, s1, clk):
+    """where the generation time of one request went: decode launches by token count (wall time with sampling, and
+    the kernel alone), host time per launch, expert reads from RAM, GPU clocks while generating"""
+    out = {"launches": {n: {"count": c, "ms": ms / c} for n, (c, ms) in sorted(r.launches.items()) if c}}
+    if t0 and t1:
+        nl = t1["launches"] - t0["launches"]
+        for n, v in out["launches"].items():
+            c0, m0 = t0["by_nt"].get(n, (0, 0.0)); c1, m1 = t1["by_nt"].get(n, (0, 0.0))
+            if c1 > c0:
+                v["kernel_ms"] = (m1 - m0) / (c1 - c0)
+        if nl > 0:
+            kern = t1["kernel_ms"] - t0["kernel_ms"]
+            out["kernel_ms"] = kern / nl
+            out["inputs_ms"] = (t1["inputs_ms"] - t0["inputs_ms"]) / nl
+            out["cache_ms"] = (t1["cache_ms"] - t0["cache_ms"]) / nl
+            out["host_ms"] = max(0.0, r.predicted_ms - kern) / nl   # sampling, Python, streaming, inputs, cache
+            out["n_launch"] = nl
+    if s0 and s1:
+        h = s1["expert_hits"] - s0["expert_hits"]; m = s1["expert_misses"] - s0["expert_misses"]
+        if h + m:
+            out["experts_vram_pct"] = 100.0 * h / (h + m)
+            out["experts_ram_per_launch"] = m / max(out.get("n_launch", 1), 1)
+            out["promotions"] = s1["promotions"] - s0["promotions"]
+    if clk:
+        out["gpu"] = clk
+    return out
+
+
+def log_perf(task, p):
+    parts = []
+    for n, v in p["launches"].items():
+        k = f", kernel {v['kernel_ms']:.1f}" if "kernel_ms" in v else ""
+        parts.append(f"{n} tok {v['count']} x {v['ms']:.1f} ms{k}")
+    if parts:
+        line = "launches " + " | ".join(parts)
+        if "host_ms" in p:
+            line += f"; per launch: kernel {p['kernel_ms']:.1f} ms, host {p['host_ms']:.2f} ms (inputs {p['inputs_ms']:.2f}, cache {p['cache_ms']:.2f})"
+        _log(task, ("perf", line))
+    x = []
+    if "experts_vram_pct" in p:
+        x.append(f"experts {p['experts_vram_pct']:.1f}% from VRAM, {p['experts_ram_per_launch']:.1f} from RAM per launch, {p['promotions']} promoted")
+    g = p.get("gpu")
+    if g:
+        m = f", memory {g['mclk_avg']:.0f} MHz (min {g['mclk_min']})" if g.get("mclk_avg") else ""
+        b = f", busy {g['busy_avg']:.0f}%" if g.get("busy_avg") is not None else ""
+        x.append(f"GPU clock {g['sclk_avg']:.0f} MHz (min {g['sclk_min']}, max {g['sclk_max']}){m}{b}")
+    if x:
+        _log(task, ("perf", "; ".join(x)))
+    sys.stdout.flush()
 
 
 def _sse(h, obj):
@@ -223,10 +277,23 @@ def make_handler(M: Model):
                 M.requests += 1
                 task = M.requests
                 _log(task, ("launch_slot_", "processing task"))
-                r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache,
-                                   on_event=lambda kind, res: log_event(task, kind, res, M.eng.n_ctx))
-                M.last = dict(r.timings(), finish_reason=r.finish_reason)
+                snap = {}
+
+                def on_event(kind, res):
+                    if kind == "prefill":   # decode accounting starts after the prompt
+                        snap["t"], snap["s"] = M.eng.timing(), M.eng.stats()
+                        M.gpumon.start()
+                    log_event(task, kind, res, M.eng.n_ctx)
+
+                try:
+                    r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache,
+                                       on_event=on_event, should_stop=M.stopping.is_set)
+                finally:
+                    clk = M.gpumon.stop()
+                perf = perf_summary(r, snap.get("t"), M.eng.timing(), snap.get("s"), M.eng.stats(), clk)
+                M.last = dict(r.timings(), finish_reason=r.finish_reason, perf=perf)
                 log_event(task, "end", r, M.eng.n_ctx)
+                log_perf(task, perf)
                 return r
 
         def _stream_head(self):
@@ -363,4 +430,27 @@ def serve(model: Model, host="0.0.0.0", port=8080):
         pass
     finally:
         httpd.server_close()
+        shutdown_engine(model)
+
+
+def shutdown_engine(model, timeout=60.0):
+    """Free the engine only once no request uses it. A request runs on its own thread: freeing the GPU memory while
+    its next launch runs makes the kernel read freed memory (GPU page faults, a hung launch, abort; 2026-12-21).
+    The lock is kept, so a queued request cannot start afterwards."""
+    import signal
+    model.stopping.set()
+    def again(*_):
+        print("ampere-native: still stopping (waiting for the running launch to end)", flush=True)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, again)
+        except ValueError:   # not the main thread
+            pass
+    if model.lock.acquire(timeout=timeout):
         model.eng.close()
+        return True
+    # a launch that does not end: leave the teardown to the kernel driver, which stops the GPU queues before it
+    # frees their memory (an ordinary interpreter exit would run the HIP runtime's destructors under the launch)
+    print("ampere-native: a request is still running on the GPU; exiting without freeing the engine", flush=True)
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(1)

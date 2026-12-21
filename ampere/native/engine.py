@@ -10,6 +10,8 @@ class EngineError(RuntimeError):
 
 
 class Engine:
+    _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "logits", "topk", "n_past",
+                        "reset", "save", "load", "stats", "info", "timing", "pci_bus_id"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
         os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
@@ -42,6 +44,12 @@ class Engine:
         L.ae_verify_max.restype = c_int; L.ae_verify_max.argtypes = [vp]
         L.ae_verify_select.restype = c_int; L.ae_verify_select.argtypes = [vp, c_int]
         L.ae_info.argtypes = [vp, ctypes.POINTER(c_double)]
+        try:   # newer entry points (an older library still loads without them)
+            L.ae_timing.restype = c_int; L.ae_timing.argtypes = [vp, ctypes.POINTER(c_double), c_int]
+            L.ae_pci_bus_id.restype = c_int; L.ae_pci_bus_id.argtypes = [vp, ctypes.c_char_p, c_int]
+            self._timing = True
+        except AttributeError:
+            self._timing = False
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
@@ -126,6 +134,22 @@ class Engine:
         return {"expert_hits": int(a[0]), "expert_misses": int(a[1]), "promotions": int(a[2]), "steps": int(a[3]),
                 "bank_experts": int(a[4]), "cold_experts": int(a[5])}
 
+    def timing(self):
+        """cumulative launch timing: launches, kernel/inputs/cache ms, and per token count n: by_nt[n] = (launches, ms)"""
+        if not self._timing:
+            return None
+        a = (ctypes.c_double * 32)()
+        m = self.lib.ae_timing(self.e, a, 32)
+        v = list(a[:min(m, 32)])
+        by_nt = {i + 1: (int(v[4 + 2 * i]), v[5 + 2 * i]) for i in range((len(v) - 4) // 2)}
+        return {"launches": int(v[0]), "kernel_ms": v[1], "inputs_ms": v[2], "cache_ms": v[3], "by_nt": by_nt}
+
+    def pci_bus_id(self):
+        if not self._timing:
+            return None
+        b = ctypes.create_string_buffer(64)
+        return b.value.decode() if self.lib.ae_pci_bus_id(self.e, b, 64) == 0 and b.value else None
+
     def info(self):
         a = (ctypes.c_double * 5)()
         self.lib.ae_info(self.e, a)
@@ -133,5 +157,11 @@ class Engine:
 
     def close(self):
         if getattr(self, "e", None):
-            self.lib.ae_free(self.e)
-            self.e = None
+            e, self.e = self.e, None   # later calls fail cleanly (EngineError) instead of passing NULL to the library
+            self.lib.ae_free(e)
+
+    def __getattribute__(self, name):
+        # every engine call goes through self.e; after close() it is None
+        if name in Engine._CALLS and object.__getattribute__(self, "e") is None:
+            raise EngineError(f"{name}: the engine is closed")
+        return object.__getattribute__(self, name)

@@ -55,6 +55,37 @@ class NgramDraft:
 VERIFY_COST = (1.0, 1.31, 1.69, 1.97)
 
 
+class LaunchCost:
+    """Measured cost of one decode launch over n tokens: kernel, sampling of the rows, host work (milliseconds,
+    exponential average). The table above is one machine on one day; this is the machine at hand, with its context
+    length, expert cache and desktop load. relative() is what the drafter weighs: cost of n tokens / cost of one, the
+    default table where a length has not been measured yet."""
+
+    def __init__(self, n_max=4, alpha=0.1, default=VERIFY_COST):
+        self.ms = [None] * n_max
+        self.n = [0] * n_max
+        self.alpha, self.default = alpha, default
+
+    def add(self, n, ms):
+        i = n - 1
+        if not 0 <= i < len(self.ms) or ms <= 0:
+            return
+        self.n[i] += 1
+        self.ms[i] = ms if self.ms[i] is None else self.ms[i] + self.alpha * (ms - self.ms[i])
+
+    def relative(self):
+        b = self.ms[0]
+        if not b:
+            return self.default
+        out = [1.0]
+        for i in range(1, len(self.ms)):
+            if self.ms[i] is not None:
+                out.append(self.ms[i] / b)
+            else:
+                out.append(self.default[min(i, len(self.default) - 1)])
+        return tuple(out)
+
+
 def best_draft_len(p, k_max, cost=VERIFY_COST):
     """draft length that maximises expected tokens per unit of time, a draft token standing with probability p
     (given the ones before it stood); 0 = do not draft"""
@@ -75,6 +106,7 @@ class AdaptiveDraft:
 
     def __init__(self, inner, k_max=3, alpha=0.15, prior=0.5, probe=8):
         self.inner, self.k_max, self.alpha, self.probe = inner, k_max, alpha, probe
+        self.cost = VERIFY_COST   # relative launch cost by token count (set_cost: measured, see LaunchCost)
         self.p = {}            # match length -> estimated per-token acceptance
         self.prior = prior
         self.skipped = 0
@@ -85,7 +117,7 @@ class AdaptiveDraft:
         n = getattr(self.inner, "last_n", 0)
         if not d:
             return []
-        k = best_draft_len(self.p.get(n, self.prior), min(self.k_max, len(d)))
+        k = best_draft_len(self.p.get(n, self.prior), min(self.k_max, len(d)), self.cost)
         if k == 0:
             self.skipped += 1
             if self.skipped < self.probe:
@@ -94,6 +126,9 @@ class AdaptiveDraft:
         self.skipped = 0
         self.pending = (n, k)
         return d[:k]
+
+    def set_cost(self, cost):
+        self.cost = cost
 
     def feedback(self, proposed, accepted):
         """called by the generator after verification: accepted of proposed draft tokens stood"""

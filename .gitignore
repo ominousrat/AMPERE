@@ -18,3 +18,6 @@ bench/snap-*.bin
 # model files never go in the repo
 *.gguf
 third_party/.llama.cpp.applied
+
+# GPU core dumps ROCm writes next to a process whose kernel faulted
+gpucore.*.gpu

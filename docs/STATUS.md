@@ -35,7 +35,7 @@ Owner request: "write a custom setup with a custom kernel from scratch … do NO
 - **N-gram (prompt lookup) speculative decoding in the generator** (`ampere/native/draft.py`). Output is identical with and without it.
   - Code-edit prompt: 63–68 → 125 t/s.
   - Chat: no change.
-  - It is not yet switched on by the server or CLI: `Generator.spec` is None by default.
+  - Switched on in the server and CLI on 2026-12-20 (adaptive draft length, see below).
 - **Prefill is deterministic** (split-K sums in a fixed order).
 - **Retired:** the per-op graph path (`AE_MODE=graph`, per-layer dumps).
 - **Incident:** an experimental multi-row output head (`mv_output_multi`, reverted) hung the desktop GPU and crashed the PC twice. Rules since then:
@@ -44,9 +44,24 @@ Owner request: "write a custom setup with a custom kernel from scratch … do NO
   - ask the owner before the first run of untested kernel code.
 - **Megakernel launch deadline** (`AE_DEADLINE_MS`, default 2000): long loops and the barrier spin give up, and the launch fails with an error instead of hanging the GPU. **Committed untested [unverified]**: auto mode blocked GPU runs after the crashes. The first run after this commit should be a plain decode, then a run with `AE_DEADLINE_MS=1`, which must fail cleanly.
 
+**2026-12-21 session** (owner runs the server; agent GPU runs still blocked by auto mode):
+- **Owner-reported speed:** 45–68 t/s generation in the server with n-gram drafts on by default (`AdaptiveDraft(NgramDraft())`, `--spec-ngram off` disables), latest "about 40" [owner logs]. Their first run's exit line said 46 ms kernel wait per launch against 15 ms in the agent benchmark; that average likely includes the slow first launch [unverified].
+- **Crash at 00:53 (`gpucore.7418.gpu`) diagnosed:** a shutdown race, not a decode kernel. Ctrl-C ran `ae_free` (hipFree of every buffer) on the main thread while the request thread was still launching. The kernel read freed VRAM, which gave GPU page faults on addresses outside every live allocation in the dump, a hung launch, then the 5 s watchdog abort [verified from the kernel log and the host core stacks: main thread in `ae_free → hipFree`, request thread in `ae_step → launch → abort`].
+  - Fix: shutdown stops generation at the next token, waits for the request lock, then frees and keeps the lock. A closed `Engine` raises. `ae_free` synchronizes the device first (expert copies). Unit-tested; not GPU-run.
+- **Per-request `perf` log lines:** launches by token count (wall time with sampling, and kernel alone); host ms per launch; expert reads from RAM; GPU core/memory clock and load (sysfs, 4 reads/s while generating). Purpose: find where the owner's runs lose time. Same numbers in `/stats` → `last.perf` and the web UI telemetry. [unverified on GPU]
+- **Draft length** now weighs measured launch costs (`LaunchCost`), not the fixed table.
+- **Web UI** repaints at most every ~120 ms (it laid out the whole reply on every token, on the GPU the engine runs on).
+- **Machine note** [verified 2026-12-21, read-only]: LACT runs the 9060 XT in manual mode with +100 MHz core offset, −20 mV and power profile BOOTUP_DEFAULT; mclk sits at 1258 MHz (three monitors). Not changed.
+- **Next kernel target, decode attention** [estimate, unverified]:
+  - The phase uses `NS = VG / n_head` splits: 2 for one token, 1 inside a 2–4 token verify.
+  - Each wave walks positions one at a time, waiting a full memory latency per position, and each of the 8 query heads of a KV group re-reads that group's K/V.
+  - Roughly 1.3 ms/token at 2k context and 5 ms at 8k, and worse in verify launches.
+  - Plan: one unit per KV group for a position range (K/V loaded once for 8 heads), several positions in flight per wave. Standalone test first.
+- **Unit tests:** 69 of 69 pass.
+
 **Missing compared with the llama.cpp path (the work list, in order):**
 1. **Speculation, rest of it.**
-   - Switch n-gram drafts on in the server and CLI.
+   - ~~Switch n-gram drafts on in the server and CLI.~~ Done 2026-12-20.
    - MTP drafts: plan is the nextn layer fused into the verify launch, with input (h_j, argmax_j) per row and a reduced draft vocabulary.
    - DFlash2.
    - A multi-row output head; the first attempt hung, see the incident above.

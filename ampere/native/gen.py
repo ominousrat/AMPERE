@@ -2,6 +2,7 @@
 import time
 from dataclasses import dataclass, field
 
+from ampere.native.draft import LaunchCost
 from ampere.native.sampling import Sampler, SamplingParams
 from ampere.native.tokenizer import StreamDecoder
 
@@ -26,6 +27,7 @@ class Result:
     draft_n: int = 0
     draft_n_accepted: int = 0
     cached: int = 0
+    launches: dict = field(default_factory=dict)   # decode launches by token count: n -> [count, wall ms incl. sampling]
 
     def timings(self):
         return {"prompt_n": self.prompt_n, "prompt_ms": self.prompt_ms,
@@ -50,6 +52,7 @@ class Generator:
         self.stop_ids = set(stop_ids)
         self.last = {}          # telemetry of the last request
         self.live = None        # the Result of the request in progress
+        self.cost = LaunchCost(max(1, getattr(eng, "verify_max", 1)))   # measured launch cost (drafter, perf log)
 
     # bring the engine to: all of ids[:-1] consumed; returns logits-ready greedy token after feeding ids[-1]
     def _prefill(self, ids, cache=True):
@@ -78,6 +81,11 @@ class Generator:
         g = e.step(todo[-1], True); self.hist.append(todo[-1])
         return g, reuse, len(todo)
 
+    def _launched(self, r, n, t_start):
+        ms = 1000 * (time.perf_counter() - t_start)
+        self.cost.add(n, ms)
+        c = r.launches.setdefault(n, [0, 0.0]); c[0] += 1; c[1] += ms
+
     def generate(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None,
                  on_event=None):
         """on_event(kind, result) for logs: 'prefill' after the prompt, 'progress' every few seconds while generating"""
@@ -101,6 +109,7 @@ class Generator:
         emitted = 0; hit = -1
         e = self.eng
         vmax = getattr(e, "verify_max", 1)
+        set_cost = getattr(self.spec, "set_cost", None)
         queue = [sampler.sample(e, greedy, self.hist)]   # sampled, not yet emitted; all but the last already consumed
         while True:
             tok = queue.pop(0)
@@ -140,10 +149,14 @@ class Generator:
             if self.spec is not None and vmax > 1:
                 room = min(vmax - 1, max_tokens - len(r.tokens) - 1, e.n_ctx - len(self.hist) - 2)
                 if room > 0:
+                    if set_cost:
+                        set_cost(self.cost.relative())
                     drafts = list(self.spec(self.hist + [tok]))[:room]
+            tl = time.perf_counter()
             if not drafts:
                 greedy = e.step(tok, True); self.hist.append(tok)
                 queue.append(sampler.sample(e, greedy, self.hist))
+                self._launched(r, 1, tl)
                 continue
             # one launch over tok + drafts; position i is sampled from the target model, a draft stands while it
             # equals that sample (exact for any sampler, the drafts being deterministic)
@@ -156,6 +169,7 @@ class Generator:
                     acc.append(y); continue
                 break
             e.accept(1 + len(acc))
+            self._launched(r, 1 + len(drafts), tl)
             self.hist += [tok] + acc
             r.draft_n += len(drafts); r.draft_n_accepted += len(acc)
             fb = getattr(self.spec, "feedback", None)

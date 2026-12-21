@@ -33,6 +33,8 @@ int           ae_accept(ae_engine * e, int m);
 int           ae_verify_max(ae_engine * e);
 int           ae_verify_select(ae_engine * e, int i);
 void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
+int           ae_timing(ae_engine * e, double * out, int n);   // launch timing in ms, see engine.hip
+int           ae_pci_bus_id(ae_engine * e, char * buf, int n);  // "0000:03:00.0"
 #ifdef __cplusplus
 }
 #endif

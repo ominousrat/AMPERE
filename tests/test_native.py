@@ -216,3 +216,130 @@ class TestLiveTimings(unittest.TestCase):
         g.generate([3, 4], p, max_tokens=5, on_token=lambda t, s: seen.append(g.live.timings()["predicted_n"]) or True)
         self.assertTrue(seen and seen[0] >= 1 and seen == sorted(seen))   # counts grow during the stream
         self.assertIn("predicted_per_second", g.live.timings())
+
+
+class TestLaunchCost(unittest.TestCase):
+    def test_relative_cost(self):
+        from ampere.native.draft import LaunchCost, VERIFY_COST
+        c = LaunchCost(4)
+        self.assertEqual(c.relative(), VERIFY_COST)       # nothing measured: the table
+        c.add(1, 10.0); c.add(2, 30.0)
+        r = c.relative()
+        self.assertEqual(r[0], 1.0); self.assertAlmostEqual(r[1], 3.0)
+        self.assertEqual(r[2], VERIFY_COST[2])            # not measured yet: the table
+        c.add(1, 20.0)                                    # exponential average
+        self.assertAlmostEqual(c.ms[0], 11.0)
+
+    def test_expensive_verify_stops_drafting(self):
+        from ampere.native.draft import AdaptiveDraft
+
+        class Always:
+            last_n = 3
+            def __call__(self, hist): return [1, 2, 3]
+        a = AdaptiveDraft(Always(), prior=0.6, probe=100)
+        self.assertGreater(len(a([0])), 0)                # the default table: drafting pays at 60 %
+        a.set_cost((1.0, 2.5, 3.5, 4.5))                  # a machine where 2 tokens cost 2.5 steps
+        self.assertEqual(a([0]), [])
+
+
+class FakeVerifyEngine(FakeEngine):
+    verify_max = 4
+
+    def verify(self, toks):
+        self.fed += toks; return [7] * len(toks)
+
+    def verify_select(self, i): pass
+    def accept(self, m): pass
+
+
+class TestGeneratorLaunches(unittest.TestCase):
+    def test_records_launches_and_feeds_cost(self):
+        class Spec:
+            def __init__(self): self.costs = []
+            def __call__(self, hist): return [7, 7]
+            def set_cost(self, c): self.costs.append(c)
+            def feedback(self, n, a): pass
+        spec = Spec()
+        g = Generator(FakeVerifyEngine(), FakeTok(), stop_ids={99}, spec=spec)
+        p = SamplingParams(); p.temperature = 0
+        r = g.generate([3, 4], p, max_tokens=9)
+        self.assertIn(3, r.launches)                      # token + 2 drafts per launch
+        self.assertEqual(r.draft_n_accepted, r.draft_n)   # the fake's greedy token is the draft
+        self.assertTrue(spec.costs)
+        self.assertGreater(g.cost.n[2], 0)
+
+
+class TestPerfSummary(unittest.TestCase):
+    def test_breakdown(self):
+        import contextlib, io
+        from ampere.native.gen import Result
+        from ampere.native.server import log_perf, perf_summary
+        r = Result(); r.predicted_ms = 1000.0; r.launches = {1: [40, 640.0], 2: [10, 240.0]}
+        t0 = {"launches": 5, "kernel_ms": 50.0, "inputs_ms": 1.0, "cache_ms": 1.0, "by_nt": {1: (5, 50.0), 2: (0, 0.0)}}
+        t1 = {"launches": 55, "kernel_ms": 850.0, "inputs_ms": 11.0, "cache_ms": 6.0, "by_nt": {1: (45, 600.0), 2: (10, 250.0)}}
+        s0 = {"expert_hits": 0, "expert_misses": 0, "promotions": 0}
+        s1 = {"expert_hits": 980, "expert_misses": 20, "promotions": 3}
+        clk = {"samples": 4, "sclk_avg": 2700.0, "sclk_min": 2500, "sclk_max": 2800, "mclk_avg": 1258.0, "mclk_min": 1258, "busy_avg": 99.0}
+        p = perf_summary(r, t0, t1, s0, s1, clk)
+        self.assertAlmostEqual(p["kernel_ms"], 16.0)       # 800 ms over 50 launches
+        self.assertAlmostEqual(p["host_ms"], 4.0)          # (1000 - 800) / 50
+        self.assertAlmostEqual(p["launches"][1]["kernel_ms"], 13.75)
+        self.assertAlmostEqual(p["launches"][2]["kernel_ms"], 25.0)
+        self.assertAlmostEqual(p["experts_vram_pct"], 98.0)
+        self.assertAlmostEqual(p["experts_ram_per_launch"], 0.4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            log_perf(7, p)
+        self.assertIn("kernel 16.0 ms", out.getvalue()); self.assertIn("GPU clock 2700 MHz", out.getvalue())
+        self.assertIsNone(perf_summary(Result(), None, None, None, None, None).get("kernel_ms"))   # an old library
+
+
+class TestGpuMonitor(unittest.TestCase):
+    def test_reads_current_clock(self):
+        import tempfile, time
+        from ampere.native.gpumon import GpuMonitor
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("pp_dpm_sclk", "0: 500Mhz \n1: 2650Mhz *\n2: 2780Mhz \n"),
+                               ("pp_dpm_mclk", "0: 96Mhz \n5: 1258Mhz *\n"), ("gpu_busy_percent", "97\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            m = GpuMonitor(None, period=0.01); m.dir, m.ok = d, True
+            m.start(); time.sleep(0.15); s = m.stop()
+            self.assertEqual((s["sclk_min"], s["sclk_max"], s["mclk_min"], s["busy_avg"]), (2650, 2650, 1258, 97))
+        self.assertIsNone(GpuMonitor(None).stop())        # no GPU found: nothing sampled
+
+
+class TestShutdown(unittest.TestCase):
+    def test_waits_for_running_request(self):
+        import signal, threading, time
+        from ampere.native.server import shutdown_engine
+        events = []
+
+        class Eng:
+            def close(self): events.append("close")
+
+        class M:
+            lock = threading.Lock(); stopping = threading.Event(); eng = Eng()
+
+        def request():
+            with M.lock:
+                while not M.stopping.is_set():       # generating
+                    time.sleep(0.01)
+                time.sleep(0.05); events.append("launch done")   # its last launch ends after the stop request
+        th = threading.Thread(target=request); th.start(); time.sleep(0.05)
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            self.assertTrue(shutdown_engine(M, timeout=5))
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+        th.join()
+        self.assertEqual(events, ["launch done", "close"])
+        self.assertFalse(M.lock.acquire(blocking=False))   # kept: no queued request starts on a closed engine
+
+    def test_closed_engine_raises(self):
+        from ampere.native.engine import Engine, EngineError
+        e = object.__new__(Engine); e.e = None
+        for call in (lambda: e.step(1), lambda: e.stats(), lambda: e.verify([1, 2]), lambda: e.timing()):
+            with self.assertRaises(EngineError):
+                call()

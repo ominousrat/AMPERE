@@ -66,7 +66,16 @@ async function send(text) {
   const all = ($('sys').value.trim() ? [{role: 'system', content: $('sys').value.trim()}] : []).concat(msgs);
   const req = {messages: all, stream: true, temperature: num('temp'), top_p: num('topp'), top_k: num('topk'), max_tokens: num('maxt')};
   if ($('effort').value) req.chat_template_kwargs = {reasoning_effort: $('effort').value};
-  let content = '', reasoning = '';
+  // the stream arrives token by token; painting every token makes the browser lay out and composite on the same GPU
+  // the engine runs on, so repaint at most every ~120 ms (one animation frame)
+  let content = '', reasoning = '', tools = '', metaText = '', timer = 0;
+  const paint = () => {
+    timer = 0;
+    if (reasoning) { pre.textContent = reasoning; det.style.display = ''; }
+    body.textContent = content + tools; meta.textContent = metaText;
+    $('log').scrollTop = $('log').scrollHeight;
+  };
+  const later = () => { if (!timer) timer = setTimeout(() => requestAnimationFrame(paint), 120); };
   ctrl = new AbortController();
   try {
     const r = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req), signal: ctrl.signal});
@@ -79,16 +88,17 @@ async function send(text) {
         const line = buf.slice(0, i); buf = buf.slice(i + 2);
         if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
         const o = JSON.parse(line.slice(6)); const d = o.choices[0].delta || {};
-        if (d.reasoning_content) { reasoning += d.reasoning_content; pre.textContent = reasoning; det.style.display = ''; }
-        if (d.content) { content += d.content; body.textContent = content; }
-        if (d.tool_calls) body.textContent += '\n[tool call] ' + JSON.stringify(d.tool_calls);
+        if (d.reasoning_content) reasoning += d.reasoning_content;
+        if (d.content) content += d.content;
+        if (d.tool_calls) tools += '\n[tool call] ' + JSON.stringify(d.tool_calls);
         if (o.timings) { const t = o.timings, live = !o.choices[0].finish_reason;
-          meta.textContent = (live ? '● ' : '') + `${t.predicted_n} tokens · ${t.predicted_per_second.toFixed(1)} t/s · prompt ${t.prompt_n} tok ${t.prompt_per_second.toFixed(0)} t/s` +
+          metaText = (live ? '● ' : '') + `${t.predicted_n} tokens · ${t.predicted_per_second.toFixed(1)} t/s · prompt ${t.prompt_n} tok ${t.prompt_per_second.toFixed(0)} t/s` +
             (t.draft_n ? ` · drafts ${t.draft_n_accepted}/${t.draft_n}` : ''); }
-        $('log').scrollTop = $('log').scrollHeight;
+        later();
       }
     }
-  } catch (e) { if (e && e.name === 'AbortError') meta.textContent = 'stopped'; }
+    paint();
+  } catch (e) { if (e && e.name === 'AbortError') { metaText = 'stopped'; paint(); } }
   msgs.push(Object.assign({role: 'assistant', content}, reasoning ? {reasoning_content: reasoning} : {}));
   busy = false; $('send').textContent = 'Send'; ctrl = null; tele();
 }
@@ -97,11 +107,14 @@ $('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefau
 $('clear').onclick = () => { if (!busy) { msgs = []; $('log').innerHTML = ''; } };
 async function tele() {
   try {
-    const s = await (await fetch('/stats')).json(); const m = s.memory || {}, l = s.last || {};
+    const s = await (await fetch('/stats')).json(); const m = s.memory || {}, l = s.last || {}, pf = l.perf || {}, g = pf.gpu || {};
     $('model').textContent = s.model + ' · ctx ' + s.n_ctx;
     const rows = [['Generation', l.predicted_per_second ? l.predicted_per_second.toFixed(1) + ' t/s' : '-'],
       ['Prompt', l.prompt_per_second ? l.prompt_per_second.toFixed(0) + ' t/s' : '-'],
       ['Draft acceptance', l.draft_n ? (100 * l.draft_n_accepted / l.draft_n).toFixed(0) + ' %' : '-'],
+      ['Kernel / launch', pf.kernel_ms != null ? pf.kernel_ms.toFixed(1) + ' ms' : '-'],
+      ['Host / launch', pf.host_ms != null ? pf.host_ms.toFixed(2) + ' ms' : '-'],
+      ['GPU clock', g.sclk_avg ? g.sclk_avg.toFixed(0) + ' MHz' + (g.busy_avg != null ? ' · ' + g.busy_avg.toFixed(0) + ' %' : '') : '-'],
       ['Expert cache hits', s.expert_cache_hit_rate != null ? (100 * s.expert_cache_hit_rate).toFixed(1) + ' %' : '-'],
       ['VRAM', m.vram_used_gib ? m.vram_used_gib.toFixed(1) + ' / ' + m.vram_total_gib.toFixed(1) + ' GiB' : '-'],
       ['GTT (pinned)', m.gtt_used_gib != null ? m.gtt_used_gib.toFixed(1) + ' / ' + m.gtt_total_gib.toFixed(1) + ' GiB' : '-'],
