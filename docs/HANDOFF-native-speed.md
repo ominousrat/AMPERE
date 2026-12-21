@@ -1,5 +1,13 @@
 # Handoff: native engine decode speed work (2026-12-21)
 
+> **Completed (2026-12-21, [ADR-0004](decisions/ADR-0004-native-decode-optimizations.md)) `[verified 2026-12-21]`:**
+> Target >= 130 t/s is **met** on both ubatch sizes (`ctx 8192`, DFlash2 `n_max 3`, `k=q8_0`, `v=q4_0`, `reserve=0.5`, RX 9060 XT):
+> - `df_conf.py` aggregate: **131.38 t/s** (`ubatch 2048`, up from 122.23) and **132.55 t/s** (`ubatch 4096`, up from 118.39).
+> - `df_long.py`: `ubatch 2048` 141.3 / 135.6 / 114.7 t/s and `ubatch 4096` 140.9 / 128.7 / 118.7 t/s at 1036 / 3536 / 7036 context.
+> - Live server smoke test (owner's exact command, `ubatch 4096`, palindrome prompt): **158.83 t/s** (`134/171` accepted), clean `SIGTERM` exit 0.
+> - Kept on top of `7f160d8`: idle batch-buffer expert overlay cache (`AE_OV_CACHE=1`), DFlash2 draft `Q5_K` requant (`AE_DF_REQUANT=q5_K`), deferred `cache_step` + anchor pre-gather overlapped with `draft_kernel`, `AE_DF_CONF=0.3`, 1-pointer `s.ug[u]` in `gate_up`, coalesced 8-thread `down_t` `stage8`, `AE_XEXP` removed. `decode` = 192 VGPRs / 8 waves/SIMD / 16 spills; `draft_kernel` = 160 VGPRs / 0 spills.
+> - Details and negative results (`mv8_t`/`down_t`/`q4k_mv` pipelining, TLB hypothesis disproven, `AllTok`, `AE_PREFETCH=0`) are recorded in [ADR-0004](decisions/ADR-0004-native-decode-optimizations.md).
+
 Written for the next agent continuing the native HIP engine speed work. Read CLAUDE.md, docs/STATUS.md and the
 memory notes first (GPU safety rules matter: this machine's desktop runs on the same GPU, and untested megakernel code
 crashed it twice).

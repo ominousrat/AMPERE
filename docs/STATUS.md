@@ -1,8 +1,32 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-20 (branch custom-engine: native engine with batched WMMA prefill, see the first section)
+**Last updated:** 2026-12-21 (native engine decode optimizations, ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Native engine decode optimizations (2026-12-21, [ADR-0004](decisions/ADR-0004-native-decode-optimizations.md))
+
+Target: >= 130 t/s decode at `ubatch` 2048 or 4096, `ctx` 8192, DFlash2 `n_max` 3, KV `k=q8_0`, `v=q4_0`, `--vram-reserve 0.5` on RX 9060 XT (`UD-IQ4_XS`).
+
+**Kept changes** (all opt-out via env/CLI):
+- Load-time `Q4_K` requant for `lm_head` + projections (`hc_,shexp` skipped; `--requant {auto,off,q5_K,q4_K}`, commit `7f160d8`).
+- Idle batch-buffer expert overlay cache (`AE_OV_CACHE=1` default): packs transient batch buffers into `b_arena`, reuses 0.91 GiB (574 experts) at `ubatch 2048` and 1.82 GiB (1148 experts) at `ubatch 4096` with zero D2H eviction (`x_cold_h` stays valid). Verified `max|diff| = 0.0` vs `AE_OV_CACHE=0`.
+- Load-time DFlash2 draft `Q5_K` requant (`AE_DF_REQUANT=q5_K` default): 47 tensors, 0.27 → 0.17 GiB (+91 VRAM experts), `draft_ms` 2.06 → 1.66 ms.
+- Host overlap with `draft_kernel`: deferred `cache_step` + 1-token anchor embedding/PLE pre-gather inside `draft_launch()`.
+- DFlash2 confidence cut tuned `0.4 → 0.3` (`AE_DF_CONF`).
+- Megakernel (`mega.hip`): 1-pointer `s.ug[u]` lookup in `gate_up`, coalesced 8-thread `down_t` activation staging (`stage8`, bit-exact `int8`/scales verified on `gfx1200`, −0.3 to −0.4 ms/launch). `decode` = 192 VGPRs / 8 waves/SIMD / 16 VGPR spills; `draft_kernel` = 160 VGPRs / 0 spills.
+
+**Verified numbers** `[verified 2026-12-21, RX 9060 XT, ctx 8192, DFlash2 n_max 3, k=q8_0, v=q4_0, reserve=0.5]`:
+- 8-prompt greedy bench (`df_conf.py`, aggregate = `tok / (ver_ms + dr_ms)`):
+  - `ubatch 2048`: **131.38 t/s** (up from 122.23 on `7f160d8`; `draft_ms` 1.68, hits 98.1%, `launch_ms[4]` 16.45 ms).
+  - `ubatch 4096`: **132.55 t/s** (up from 118.39 on `7f160d8`; `draft_ms` 1.66, hits 97.8%, `launch_ms[4]` 16.18 ms).
+- Long-context decode (`df_long.py`, 200 tok):
+  - `ubatch 2048`: ctx 1036 **141.3 t/s** (pp 982), ctx 3536 **135.6 t/s** (pp 1169), ctx 7036 **114.7 t/s** (pp 990), 98.7% hits.
+  - `ubatch 4096`: ctx 1036 **140.9 t/s** (pp 767), ctx 3536 **128.7 t/s** (pp 1151), ctx 7036 **118.7 t/s** (pp 985), 98.8% hits.
+- Live server smoke test (owner's exact command, `ubatch 4096`, 200 tok palindrome prompt, `reasoning_effort=off`): **158.83 t/s** (`134/171` drafts accepted), clean `SIGTERM` exit 0.
+- Teacher-forced quality (`ppl_eval.py`, N=4 vs `ppl_off.npz`): `AE_REQUANT=off` matches exact-build noise floor (`KL 0.0256/0.0163/0.0274` vs `0.0244/0.0165/0.0328`); default `Q4_K` `KL 0.0728/0.0483/0.0891` (prose/code/German).
+- `AE_DEADLINE_MS=1`: fails cleanly (`megakernel launch passed its deadline`, exit 1).
+- Unit tests: 69 of 69 pass (8 skipped).
 
 ## Branch `custom-engine`: native engine, no llama.cpp at runtime (2026-12-20, ADR-0003)
 

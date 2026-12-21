@@ -213,16 +213,34 @@ struct ae_engine {
     void place_experts(double reserve_gib);
     // adaptive expert cache (megakernel path): VRAM slots + pinned slots, moves applied between steps
     struct Pend { int id, vs, victim, ps, stage; hipEvent_t ev; };
+    struct OvPend { int id, slot; hipEvent_t ev; };
     size_t x_per = 0, x_sg = 0, x_chunk = 1; std::vector<uint8_t *> x_bank; uint8_t * x_cold_h = nullptr, * x_cold_d = nullptr;
     std::vector<int> x_vslot, x_pslot; std::vector<char> x_busy; std::vector<float> x_score; std::vector<int> x_spare, x_spare_next; std::vector<Pend> x_pend;
+    std::vector<std::vector<const uint8_t *>> h_gtab, h_utab, h_dtab;   // host mirror of the device expert tables
+    std::vector<size_t> x_layer_sg;
+    // overlay cache tier: uses the idle batch-buffer arena (b_arena) during decode; pinned copies stay valid so
+    // eviction needs no D2H copy and batch() only restores the overwritten table entries
+    uint8_t * b_arena = nullptr; size_t b_arena_bytes = 0;
+    bool x_ov_on = true; int x_ov_n = 0;
+    std::vector<int> x_ovslot, x_ov_owner; std::vector<char> x_ov_busy;
+    std::vector<int> x_ov_free, x_ov_free_next; std::vector<OvPend> x_ov_pend;
     std::vector<hipEvent_t> x_events; hipStream_t x_cs = nullptr; bool x_on = false; int x_inflight = 64; float x_decay = 0.99f, x_hyst = 0.0f;
     long x_hits = 0, x_miss = 0, x_prom = 0; int x_steps = 0;
+    int pending_cache_nt = 0;   // deferred cache_step (overlapped with draft_kernel when DFlash2 runs)
+    int pre_tok = -1; std::vector<int> pre_tail; std::vector<float> pre_emb, pre_ple;   // anchor gathered during draft
     uint8_t * x_vptr(int s) const { return x_bank[s / x_chunk] + (s % x_chunk) * x_per; }
+    uint8_t * x_ov_ptr(int s) const { return b_arena + (size_t) s * x_per; }
     void x_upd(int id, const uint8_t * base) {
-        if (in->n_upd >= 64) throw std::runtime_error("expert table update overflow");
-        in->upd[in->n_upd++] = mk::TabUpd{id / n_expert, id % n_expert, (unsigned long long) base};
+        if (in->n_upd >= 256) throw std::runtime_error("expert table update overflow");
+        const int il = id / n_expert, ex = id % n_expert;
+        const size_t sg = x_layer_sg[il];
+        h_gtab[il][ex] = base; h_utab[il][ex] = base + sg; h_dtab[il][ex] = base + 2 * sg;
+        in->upd[in->n_upd++] = mk::TabUpd{il, ex, (unsigned long long) base};
     }
+    void ov_kick(int budget);
+    void ov_revert();
     void cache_step(int nt = 1);
+    void flush_cache_step();
     // AE_WSTAT=1 (debug): distribution of the renormalised routing weights in the batched path
     bool wstat_on = getenv("AE_WSTAT") != nullptr;
     double ws_rank[16] = {}, ws_lt[16][6] = {}, ws_keep[4] = {}; long ws_n = 0;
@@ -828,35 +846,144 @@ void ae_engine::place_experts(double reserve_gib) {
         cold_bytes = (size_t) n_cold * per;
     }
     std::vector<const uint8_t *> gt(n_expert), ut(n_expert), dt(n_expert);
-    long ih = 0, ic = 0;
+    h_gtab.assign(n_layer, std::vector<const uint8_t *>(n_expert, nullptr));
+    h_utab.assign(n_layer, std::vector<const uint8_t *>(n_expert, nullptr));
+    h_dtab.assign(n_layer, std::vector<const uint8_t *>(n_expert, nullptr));
+    x_layer_sg.assign(n_layer, 0);
+    // overlay tier over the idle batch buffers (b_arena): keeps pinned copies valid, zero D2H on eviction
+    x_ov_on = (getenv("AE_OV_CACHE") == nullptr || atoi(getenv("AE_OV_CACHE")) != 0) && b_arena != nullptr && per > 0 && n_cold > 0;
+    x_ov_n = x_ov_on ? std::min(n_cold, (int) (b_arena_bytes / per)) : 0;
+    x_ovslot.assign((size_t) n_layer * n_expert, -1);
+    x_ov_owner.assign(std::max(0, x_ov_n), -1);
+    x_ov_busy.assign((size_t) n_layer * n_expert, 0);
+    x_ov_free.clear(); x_ov_free_next.clear();
+    std::vector<char> in_ov_init((size_t) n_layer * n_expert, 0);
+    if (x_ov_n > 0) {
+        int placed = 0;
+        for (size_t k = 0; k < order.size() && placed < x_ov_n; ++k) {
+            const int id = order[k];
+            if (!hot[id]) { in_ov_init[id] = 1; ++placed; }
+        }
+    }
+    x_per = per; x_sg = tg[0]->nbytes / n_expert; x_chunk = chunk_n; x_bank = bank; x_cold_h = cold; x_cold_d = cold_d;
+    long ih = 0, ic = 0, iov = 0;
     std::vector<uint8_t> stage(per);
     for (int il = 0; il < n_layer; ++il) {
         const size_t sg = tg[il]->nbytes / n_expert, sd = td[il]->nbytes / n_expert;
+        x_layer_sg[il] = sg;
         for (int e = 0; e < n_expert; ++e) {
+            const int id = il * n_expert + e;
             uint8_t * dst_d;
-            const bool is_hot = hot[(size_t) il * n_expert + e];
-            if (is_hot) { x_vslot[(size_t) il * n_expert + e] = (int) ih; dst_d = bank[ih / chunk_n] + (ih % chunk_n) * per; ++ih; }
-            else { x_pslot[(size_t) il * n_expert + e] = (int) ic; dst_d = cold_d + ic * per; }
+            const bool is_hot = hot[id];
             if (is_hot) {
+                x_vslot[id] = (int) ih;
+                dst_d = bank[ih / chunk_n] + (ih % chunk_n) * per; ++ih;
                 memcpy(stage.data(), tg[il]->data + e * sg, sg); memcpy(stage.data() + sg, tu[il]->data + e * sg, sg);
                 memcpy(stage.data() + 2 * sg, td[il]->data + e * sd, sd);
                 HC(hipMemcpy(dst_d, stage.data(), 2 * sg + sd, hipMemcpyHostToDevice));
             } else {
-                uint8_t * dst_h = cold + ic * per; ++ic;
+                x_pslot[id] = (int) ic;
+                uint8_t * dst_h = cold + ic * per;
+                uint8_t * cold_ptr = cold_d + ic * per;
+                ++ic;
                 memcpy(dst_h, tg[il]->data + e * sg, sg); memcpy(dst_h + sg, tu[il]->data + e * sg, sg);
                 memcpy(dst_h + 2 * sg, td[il]->data + e * sd, sd);
+                if (in_ov_init[id] && iov < x_ov_n) {
+                    const int s = (int) iov++;
+                    dst_d = b_arena + (size_t) s * per;
+                    HC(hipMemcpy(dst_d, dst_h, 2 * sg + sd, hipMemcpyHostToDevice));
+                    x_ovslot[id] = s; x_ov_owner[s] = id;
+                } else {
+                    dst_d = cold_ptr;
+                }
             }
             gt[e] = dst_d; ut[e] = dst_d + sg; dt[e] = dst_d + 2 * sg;
         }
+        h_gtab[il] = gt; h_utab[il] = ut; h_dtab[il] = dt;
         L[il].gtab = (const uint8_t **) dupload(gt.data(), n_expert * sizeof(void *));
         L[il].utab = (const uint8_t **) dupload(ut.data(), n_expert * sizeof(void *));
         L[il].dtab = (const uint8_t **) dupload(dt.data(), n_expert * sizeof(void *));
     }
-    x_per = per; x_sg = tg[0]->nbytes / n_expert; x_chunk = chunk_n; x_bank = bank; x_cold_h = cold; x_cold_d = cold_d;
-    if (x_on) { HC(hipStreamCreateWithFlags(&x_cs, hipStreamNonBlocking)); }
+    for (int s = (int) iov; s < x_ov_n; ++s) x_ov_free.push_back(s);
+    if (x_ov_n > 0) fprintf(stderr, "ae: overlay cache %ld/%d experts in %.2f GiB idle batch buffers (AE_OV_CACHE=0 disables)\n",
+                            iov, x_ov_n, b_arena_bytes / 1073741824.0);
+    if (x_on || x_ov_n > 0) { HC(hipStreamCreateWithFlags(&x_cs, hipStreamNonBlocking)); }
 }
 
-// between steps: score the experts the step routed to, finish/start moves between the pinned and the VRAM slots
+// revert every overlay slot back to its pinned host copy so batch() can overwrite b_arena safely
+void ae_engine::ov_revert() {
+    if (!x_ov_on && in->n_upd == 0) return;
+    if (x_cs) HC(hipStreamSynchronize(x_cs));
+    for (auto & p : x_ov_pend) { x_ov_busy[p.id] = 0; x_events.push_back(p.ev); }
+    x_ov_pend.clear();
+    std::vector<char> dirty(n_layer, 0);
+    for (int i = 0; i < in->n_upd; ++i) dirty[in->upd[i].layer] = 1;
+    in->n_upd = 0;
+    if (x_ov_on && x_ov_n > 0) {
+        for (size_t id = 0; id < x_ovslot.size(); ++id) {
+            if (x_ovslot[id] < 0) continue;
+            const int il = (int) (id / n_expert), ex = (int) (id % n_expert);
+            const size_t sg = x_layer_sg[il];
+            const uint8_t * base = x_cold_d + (size_t) x_pslot[id] * x_per;
+            h_gtab[il][ex] = base; h_utab[il][ex] = base + sg; h_dtab[il][ex] = base + 2 * sg;
+            x_ovslot[id] = -1;
+            dirty[il] = 1;
+        }
+        std::fill(x_ov_owner.begin(), x_ov_owner.end(), -1);
+        x_ov_free.clear(); x_ov_free_next.clear();
+        for (int s = 0; s < x_ov_n; ++s) x_ov_free.push_back(s);
+    }
+    bool any = false;
+    for (int il = 0; il < n_layer; ++il) {
+        if (!dirty[il]) continue;
+        any = true;
+        HC(hipMemcpyAsync((void *) L[il].gtab, h_gtab[il].data(), n_expert * sizeof(void *), hipMemcpyHostToDevice, st));
+        HC(hipMemcpyAsync((void *) L[il].utab, h_utab[il].data(), n_expert * sizeof(void *), hipMemcpyHostToDevice, st));
+        HC(hipMemcpyAsync((void *) L[il].dtab, h_dtab[il].data(), n_expert * sizeof(void *), hipMemcpyHostToDevice, st));
+    }
+    if (any) HC(hipStreamSynchronize(st));
+}
+
+// start async H2D refill of free overlay slots with the highest-scoring cold experts
+void ae_engine::ov_kick(int budget) {
+    if (!x_ov_on || x_ov_n <= 0 || !x_cs || x_ov_free.empty() || budget <= 0) return;
+    const int lim = std::min({budget, (int) x_ov_free.size(), std::max(0, 64 - (int) x_ov_pend.size())});
+    if (lim <= 0) return;
+    std::vector<std::pair<float, int>> top; top.reserve(lim + 1);
+    for (size_t id = 0; id < x_vslot.size(); ++id) {
+        if (x_vslot[id] >= 0 || x_ovslot[id] >= 0 || x_pslot[id] < 0 || x_busy[id] || x_ov_busy[id]) continue;
+        const float sc = x_score[id];
+        if ((int) top.size() < lim) {
+            top.push_back({sc, (int) id});
+            if ((int) top.size() == lim) std::make_heap(top.begin(), top.end(), std::greater<>());
+        } else if (sc > top.front().first) {
+            std::pop_heap(top.begin(), top.end(), std::greater<>());
+            top.back() = {sc, (int) id};
+            std::push_heap(top.begin(), top.end(), std::greater<>());
+        }
+    }
+    std::sort(top.begin(), top.end(), std::greater<>());
+    for (auto & [sc, id] : top) {
+        if (x_ov_free.empty() || x_ov_pend.size() >= 64) break;
+        const int slot = x_ov_free.back(); x_ov_free.pop_back();
+        if (x_events.empty()) { hipEvent_t ev; HC(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); x_events.push_back(ev); }
+        hipEvent_t ev = x_events.back(); x_events.pop_back();
+        x_ov_busy[id] = 1;
+        HC(hipMemcpyAsync(x_ov_ptr(slot), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
+        HC(hipEventRecord(ev, x_cs));
+        x_ov_pend.push_back(OvPend{id, slot, ev});
+    }
+}
+
+void ae_engine::flush_cache_step() {
+    if (pending_cache_nt <= 0) return;
+    const int nt = pending_cache_nt; pending_cache_nt = 0;
+    const double t0 = now();
+    cache_step(nt);
+    st_t[3] += now() - t0;
+}
+
+// between steps: score the experts the step routed to, finish/start moves between the pinned, overlay and VRAM slots
 void ae_engine::cache_step(int nt) {
     ++x_steps;
     in->n_upd = 0;
@@ -880,30 +1007,70 @@ void ae_engine::cache_step(int nt) {
         for (int j = 0; j < n_used; ++j) {
             const int id = il * n_expert + in->ids[tt][il * 8 + j];
             x_score[id] += 1.0f;
-            if (x_vslot[id] >= 0) ++x_hits; else { ++x_miss; cold_used.push_back(id); }
-            if (j == 0) lay_miss[il] = 0;
-            if (x_vslot[id] < 0) ++lay_miss[il];
+            const bool hit = x_vslot[id] >= 0 || x_ovslot[id] >= 0;
+            if (hit) ++x_hits; else { ++x_miss; cold_used.push_back(id); }
+            if (tt == 0 && j == 0) lay_miss[il] = 0;
+            if (!hit) ++lay_miss[il];
         }
-    if (!x_on) return;
+    if (!x_on && x_ov_n <= 0) return;
     // slots freed by the moves applied in the last step can be reused now
     for (int s : x_spare_next) x_spare.push_back(s);
     x_spare_next.clear();
-    auto victim = [&](int except) {
-        int best = -1; float bs = 1e30f;
+    for (int s : x_ov_free_next) x_ov_free.push_back(s);
+    x_ov_free_next.clear();
+    // 1. Drain completed overlay H2D copies (zero D2H needed)
+    std::vector<int> just_ov;
+    for (size_t i = 0; i < x_ov_pend.size();) {
+        if (in->n_upd >= 240) break;
+        OvPend & p = x_ov_pend[i];
+        if (hipEventQuery(p.ev) != hipSuccess) { ++i; continue; }
+        x_upd(p.id, x_ov_ptr(p.slot));
+        x_ovslot[p.id] = p.slot; x_ov_owner[p.slot] = p.id; x_ov_busy[p.id] = 0;
+        just_ov.push_back(p.slot);
+        ++x_prom;
+        x_events.push_back(p.ev); x_ov_pend.erase(x_ov_pend.begin() + i);
+    }
+    // 2. Single scan to gather up to 64 lowest-scoring non-busy main-bank victims (avoids O(N^2) scans)
+    int need_v = 0;
+    for (auto & p : x_pend) if (p.stage == 0) ++need_v;
+    std::vector<int> victims;
+    float min_hot = 1e30f;
+    if (x_on) {
+        const int cap = std::max(1, need_v);
+        std::vector<std::pair<float, int>> vh; vh.reserve(cap + 1);
         for (size_t id = 0; id < x_vslot.size(); ++id) {
-            if (x_vslot[id] < 0 || (int) id == except) continue;
-            if (!x_busy[id] && x_score[id] < bs) { bs = x_score[id]; best = (int) id; }
+            if (x_vslot[id] < 0) continue;
+            const float sc = x_score[id];
+            if (sc < min_hot) min_hot = sc;
+            if (!x_busy[id]) {
+                if ((int) vh.size() < cap) {
+                    vh.push_back({sc, (int) id});
+                    if ((int) vh.size() == cap) std::make_heap(vh.begin(), vh.end());
+                } else if (sc < vh.front().first) {
+                    std::pop_heap(vh.begin(), vh.end());
+                    vh.back() = {sc, (int) id};
+                    std::push_heap(vh.begin(), vh.end());
+                }
+            }
         }
-        return best;
-    };
+        std::sort(vh.begin(), vh.end());
+        victims.reserve(vh.size());
+        for (auto & [sc, id] : vh) victims.push_back(id);
+    }
+    size_t vi = 0;
     for (size_t i = 0; i < x_pend.size();) {
         Pend & p = x_pend[i];
-        if (in->n_upd >= 60) break;   // the step applies at most 64 table moves
+        if (in->n_upd >= 240) break;   // leave room in the 256-entry update buffer
         if (hipEventQuery(p.ev) != hipSuccess) { ++i; continue; }
         if (p.stage == 0) {                       // copy into VRAM done: switch the expert, send a victim to its pinned slot
             x_upd(p.id, x_vptr(p.vs)); x_vslot[p.id] = p.vs;
             p.ps = x_pslot[p.id]; x_pslot[p.id] = -1;
-            p.victim = victim(p.id);
+            int vic = -1;
+            while (vi < victims.size()) {
+                const int cand = victims[vi++];
+                if (cand != p.id && !x_busy[cand] && x_vslot[cand] >= 0) { vic = cand; break; }
+            }
+            p.victim = vic;
             if (p.victim < 0) { x_busy[p.id] = 0; x_events.push_back(p.ev); x_pend.erase(x_pend.begin() + i); continue; }
             x_busy[p.victim] = 1;
             HC(hipMemcpyAsync(x_cold_h + (size_t) p.ps * x_per, x_vptr(x_vslot[p.victim]), x_per, hipMemcpyDeviceToHost, x_cs));
@@ -917,22 +1084,59 @@ void ae_engine::cache_step(int nt) {
             x_events.push_back(p.ev); x_pend.erase(x_pend.begin() + i);
         }
     }
-    if (cold_used.empty()) return;
-    std::sort(cold_used.begin(), cold_used.end(), [&](int a, int b) { return x_score[a] > x_score[b]; });
-    cold_used.erase(std::unique(cold_used.begin(), cold_used.end()), cold_used.end());
-    float min_hot = 1e30f;
-    for (size_t id = 0; id < x_vslot.size(); ++id) if (x_vslot[id] >= 0) min_hot = std::min(min_hot, x_score[id]);
-    for (int id : cold_used) {
-        if ((int) x_pend.size() >= x_inflight || x_spare.empty()) break;
-        if (x_score[id] <= min_hot * (1.0f + x_hyst)) break;
-        if (x_busy[id] || x_pslot[id] < 0) continue;
-        Pend p{}; p.id = id; x_busy[id] = 1; p.vs = x_spare.back(); x_spare.pop_back(); p.stage = 0;
-        if (x_events.empty()) { hipEvent_t ev; HC(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); x_events.push_back(ev); }
-        p.ev = x_events.back(); x_events.pop_back();
-        HC(hipMemcpyAsync(x_vptr(p.vs), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
-        HC(hipEventRecord(p.ev, x_cs));
-        x_pend.push_back(p);
+    if (!cold_used.empty()) {
+        std::sort(cold_used.begin(), cold_used.end(), [&](int a, int b) { return x_score[a] > x_score[b]; });
+        cold_used.erase(std::unique(cold_used.begin(), cold_used.end()), cold_used.end());
+        // 3. Evict cold overlay experts if a missed expert beats them (zero D2H!)
+        // Never evict a slot promoted in step 1 of this same call (avoids duplicate in->upd races in phase 0).
+        if (x_ov_on && x_ov_n > 0) {
+            std::vector<char> skip_slot(x_ov_n, 0);
+            for (int s : just_ov) skip_slot[s] = 1;
+            std::vector<std::pair<float, int>> ov_vic;
+            ov_vic.reserve(x_ov_n);
+            for (int s = 0; s < x_ov_n; ++s) {
+                if (skip_slot[s]) continue;
+                const int owner = x_ov_owner[s];
+                if (owner >= 0 && !x_ov_busy[owner] && !x_busy[owner]) ov_vic.push_back({x_score[owner], s});
+            }
+            std::sort(ov_vic.begin(), ov_vic.end());
+            size_t oi = 0;
+            for (int id : cold_used) {
+                if (x_busy[id] || x_ov_busy[id] || x_pslot[id] < 0 || x_ovslot[id] >= 0 || x_vslot[id] >= 0) continue;
+                if (!x_ov_free.empty() && x_ov_pend.size() < 64) {
+                    const int slot = x_ov_free.back(); x_ov_free.pop_back();
+                    if (x_events.empty()) { hipEvent_t ev; HC(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); x_events.push_back(ev); }
+                    hipEvent_t ev = x_events.back(); x_events.pop_back();
+                    x_ov_busy[id] = 1;
+                    HC(hipMemcpyAsync(x_ov_ptr(slot), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
+                    HC(hipEventRecord(ev, x_cs));
+                    x_ov_pend.push_back(OvPend{id, slot, ev});
+                } else if (oi < ov_vic.size() && in->n_upd < 240 && x_score[id] > ov_vic[oi].first * (1.0f + x_hyst)) {
+                    const int slot = ov_vic[oi++].second;
+                    const int vic = x_ov_owner[slot];
+                    x_upd(vic, x_cold_d + (size_t) x_pslot[vic] * x_per);
+                    x_ovslot[vic] = -1; x_ov_owner[slot] = -1;
+                    x_ov_free_next.push_back(slot);
+                }
+            }
+        }
+        // 4. Main-bank promotions for remaining cold misses
+        if (x_on) {
+            for (int id : cold_used) {
+                if ((int) x_pend.size() >= x_inflight || x_spare.empty()) break;
+                if (x_score[id] <= min_hot * (1.0f + x_hyst)) break;
+                if (x_busy[id] || x_ov_busy[id] || x_pslot[id] < 0 || x_ovslot[id] >= 0) continue;
+                Pend p{}; p.id = id; x_busy[id] = 1; p.vs = x_spare.back(); x_spare.pop_back(); p.stage = 0;
+                if (x_events.empty()) { hipEvent_t ev; HC(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); x_events.push_back(ev); }
+                p.ev = x_events.back(); x_events.pop_back();
+                HC(hipMemcpyAsync(x_vptr(p.vs), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
+                HC(hipEventRecord(p.ev, x_cs));
+                x_pend.push_back(p);
+            }
+        }
     }
+    // 5. Post-batch refill of any remaining free overlay slots
+    if (x_ov_on && !x_ov_free.empty()) ov_kick(64);
 }
 
 static mk::MatD md(const Mat & m) { return mk::MatD{m.d, m.type, m.K, m.rows, (unsigned) m.rb}; }
@@ -1004,7 +1208,6 @@ void ae_engine::build_mega() {
     int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::clamp(2 * per_cu - 3, 2, 5) / 2;
     mega_blocks = std::max(1, std::min(want, pr.multiProcessorCount * per_cu));
     // prefetch blocks (mk::prefetcher): beside the compute blocks, within what fits next to the desktop (see above)
-    g.xexp = getenv("AE_XEXP") ? atoi(getenv("AE_XEXP")) : 0;
     g.pfcap = getenv("AE_PFCAP") ? (unsigned) atoi(getenv("AE_PFCAP")) : 49152u;
     g.npf = std::clamp(getenv("AE_PFB") ? atoi(getenv("AE_PFB")) : 0, 0, std::max(0, std::min(16, pr.multiProcessorCount * per_cu - mega_blocks)));
     if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
@@ -1034,25 +1237,34 @@ int ae_engine::ple_row_ids(int tok, const int * hist, int n_hist, int64_t * rows
     return nr;
 }
 
-// embedding and PLE rows of n tokens following the history, dequantized into emb[n][E] / ple[n][heads*dim]
+    // embedding and PLE rows of n tokens following the history, dequantized into emb[n][E] / ple[n][heads*dim]
 void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple) {
     const size_t rb = gguf::row_bytes(t_ple->type, ple_dim), erb = gguf::row_bytes(t_embd->type, n_embd);
-    std::vector<int> h(history.begin() + std::max<long>(0, (long) history.size() - ple_ngram), history.end());
+    const size_t tlen = std::min<size_t>(history.size(), (size_t) ple_ngram);
+    std::vector<int> h(history.end() - tlen, history.end());
     const int h0 = (int) h.size();
     for (int i = 0; i < n; ++i) if (toks[i] < 0 || toks[i] >= n_vocab) throw std::runtime_error("token out of range");
+    int i0 = 0;
+    if (n >= 1 && pre_tok == toks[0] && pre_tail == h) {
+        memcpy(emb, pre_emb.data(), (size_t) n_embd * sizeof(float));
+        memcpy(ple, pre_ple.data(), (size_t) ple_heads * ple_dim * sizeof(float));
+        i0 = 1;
+    }
+    pre_tok = -1;
+    if (i0 >= n) return;
     h.insert(h.end(), toks, toks + n);
     std::vector<int64_t> rows((size_t) n * 64);
     std::vector<int> nr(n);
-    for (int i = 0; i < n; ++i) nr[i] = ple_row_ids(toks[i], h.data(), h0 + i, rows.data() + (size_t) i * 64);
+    for (int i = i0; i < n; ++i) nr[i] = ple_row_ids(toks[i], h.data(), h0 + i, rows.data() + (size_t) i * 64);
     // the table (11+ GiB) is mostly not in the page cache: start all the reads at once instead of faulting them in one by one
     const double g0 = now();
-    for (int i = 0; i < n; ++i)
+    for (int i = i0; i < n; ++i)
         for (int j = 0; j < nr[i]; ++j) {
             const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
             madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
         }
     const double g1 = now();
-    for (int i = 0; i < n; ++i) {
+    for (int i = i0; i < n; ++i) {
         hq::deq_row(t_embd->type, t_embd->data + (size_t) toks[i] * erb, emb + (size_t) i * n_embd, n_embd);
         for (int j = 0; j < nr[i]; ++j)
             hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb, ple + (size_t) i * ple_heads * ple_dim + j * ple_dim, ple_dim);
@@ -1064,6 +1276,7 @@ void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple)
 // the caller (step: 1 token; verify: provisional, see accept)
 void ae_engine::launch(const int * toks, int nt, bool head) {
     if ((int) history.size() + nt > ctx) throw std::runtime_error("context full");
+    flush_cache_step();
     const double ts0 = now();
     gather_inputs(toks, nt, &in->emb[0][0], &in->ple[0][0]);
     in->pos = (int) history.size(); in->nt = nt; in->slot = sslot;
@@ -1074,9 +1287,9 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     const double ts2 = now();
     wait_kernel("step");
     const double ts3 = now();
-    cache_step(nt);
-    const double ts4 = now();
-    st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; st_t[3] += ts4 - ts3; ++st_n;
+    // Defer cache_step so it runs in parallel with draft_kernel when DFlash2 drafts the next block.
+    pending_cache_nt = nt;
+    st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; ++st_n;
     nt_t[nt - 1] += ts3 - ts2; ++nt_n[nt - 1];
     if (mg.trace) {   // AE_TRACE_NT=n: only launches of n tokens are traced
         static const int tnt = getenv("AE_TRACE_NT") ? atoi(getenv("AE_TRACE_NT")) : 0;
@@ -1127,6 +1340,13 @@ void ae_engine::accept(int m) {
 
 // ------------------------------------------------------------------ DFlash2 drafter
 
+static size_t row_chunk_bytes(int type, int K) {
+    if (type == k::Q8_0R) return (size_t) (K / 256) * 272;
+    if (type == k::Q5_K) return (size_t) (K / 256) * 176;
+    if (type == k::Q4_K) return (size_t) (K / 256) * 144;
+    throw std::runtime_error("unsupported column-chunk layout type " + std::to_string(type));
+}
+
 void ae_engine::load_draft(const std::string & path) {
     namespace D = mk::df;
     const double t0 = now();
@@ -1157,13 +1377,114 @@ void ae_engine::load_draft(const std::string & path) {
     df_mask = (int) F.geti("tokenizer.ggml.mask_token_id", -1);
     if (df_mask < 0 || df_mask >= n_vocab) throw std::runtime_error("DFlash2 draft: no mask token");
     if (F.need("selector_successor.weight").ne[1] != n_vocab) throw std::runtime_error("DFlash2 draft: vocabulary differs from the target's");
-    // a draft matrix in the kernels' layout (K = 2048 everywhere; Q8_0R so column chunks are plain offsets)
+    // load-time requantization of DFlash2 draft weights (AE_DF_REQUANT: q5_K default, q4_K, or off).
+    // Lossless for the target model's output: every draft token is still verified by the target.
+    {
+        const char * ev = getenv("AE_DF_REQUANT");
+        const std::string mode = ev && *ev ? ev : "q5_K";
+        if (mode != "off" && mode != "0" && mode != "none") {
+            const bool q4 = !(mode == "q5_K" || mode == "q5_k" || mode == "q5");
+            const int tgt = q4 ? 12 : 13, tbb = q4 ? 144 : 176;
+            std::vector<gguf::Tensor *> todo;
+            size_t before = 0, after = 0;
+            for (auto & [name, t] : dff.tensors) {
+                if (name == "selector_predecessor.weight" || name == "selector_successor.weight") continue;
+                if (name.find("_norm") != std::string::npos || name.find("_base") != std::string::npos) continue;
+                if (t.ne[0] % 256 != 0 || t.nrows() < 2 || t.ne[2] != 1) continue;
+                if (!hq::deq_supported(t.type)) continue;
+                if (t.type != 8 && t.type != 14 && t.type != 30 && t.type != 0 && t.type != 1 && !(q4 && t.type == 13)) continue;
+                todo.push_back(&t);
+                before += t.nbytes; after += (size_t) t.nrows() * (t.ne[0] / 256) * tbb;
+            }
+            if (!todo.empty()) {
+                uint64_t key = 1469598103934665603ull;
+                file_id(path, key);
+                const std::string ver = "df-rq-v1|" + std::to_string(tgt) + "|" + std::to_string(todo.size());
+                for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
+                char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
+                const char * home = getenv("HOME");
+                const std::string dir = std::string(home ? home : ".") + "/.cache/ampere";
+                const std::string cpath = dir + "/" + model_stem(path) + (q4 ? "-df-q4k-" : "-df-q5k-") + kh + ".bin";
+                std::vector<uint64_t> off(todo.size()), len(todo.size());
+                uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
+                for (size_t i = 0; i < todo.size(); ++i) {
+                    len[i] = (uint64_t) todo[i]->nrows() * (todo[i]->ne[0] / 256) * tbb;
+                    off[i] = pos; pos = (pos + len[i] + 4095) / 4096 * 4096;
+                }
+                const uint64_t total = pos;
+                auto map_cache = [&]() -> const uint8_t * {
+                    const int fd = ::open(cpath.c_str(), O_RDONLY);
+                    if (fd < 0) return nullptr;
+                    struct stat st; fstat(fd, &st);
+                    if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
+                    void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+                    ::close(fd);
+                    if (p == MAP_FAILED) return nullptr;
+                    const uint8_t * b = (const uint8_t *) p;
+                    uint32_t ver_, n_; uint64_t key_;
+                    memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
+                    bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
+                    for (size_t i = 0; ok && i < todo.size(); ++i) {
+                        uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
+                        ok = o == off[i] && l == len[i];
+                    }
+                    if (!ok) { munmap(p, total); return nullptr; }
+                    dff.maps.push_back({p, total});
+                    return b;
+                };
+                const uint8_t * cb = map_cache();
+                const bool cached = cb != nullptr;
+                if (!cached) {
+                    mkdir(dir.c_str(), 0755);
+                    const std::string tmp = cpath + ".tmp";
+                    FILE * fo = fopen(tmp.c_str(), "wb");
+                    if (!fo) throw std::runtime_error("draft re-quantization: cannot write " + tmp);
+                    std::vector<uint8_t> hdr(off[0], 0);
+                    memcpy(hdr.data(), "AERQ", 4); const uint32_t v1 = 1, n = (uint32_t) todo.size();
+                    memcpy(hdr.data() + 4, &v1, 4); memcpy(hdr.data() + 8, &key, 8); memcpy(hdr.data() + 16, &n, 4);
+                    for (size_t i = 0; i < todo.size(); ++i) { memcpy(hdr.data() + 24 + 16 * i, &off[i], 8); memcpy(hdr.data() + 32 + 16 * i, &len[i], 8); }
+                    bool ok = fwrite(hdr.data(), 1, hdr.size(), fo) == hdr.size();
+                    const int nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                    for (size_t i = 0; ok && i < todo.size(); ++i) {
+                        const gguf::Tensor & t = *todo[i];
+                        const int K = (int) t.ne[0]; const int64_t R = t.nrows();
+                        const size_t rbs = gguf::row_bytes(t.type, K), rbd = (size_t) K / 256 * tbb;
+                        std::vector<uint8_t> out((size_t) R * rbd);
+                        std::atomic<int64_t> next{0};
+                        auto work = [&]() {
+                            std::vector<float> x(K);
+                            for (int64_t r0; (r0 = next.fetch_add(64)) < R;)
+                                for (int64_t r = r0; r < std::min(R, r0 + 64); ++r) {
+                                    hq::deq_row(t.type, t.data + r * rbs, x.data(), K);
+                                    (q4 ? hq::quant_q4_k_row : hq::quant_q5_k_row)(x.data(), nullptr, out.data() + r * rbd, K);
+                                }
+                        };
+                        std::vector<std::thread> th;
+                        for (int k = 0; k < nth; ++k) th.emplace_back(work);
+                        for (auto & x : th) x.join();
+                        const long pad = (long) (i + 1 < todo.size() ? off[i + 1] : total) - (long) (off[i] + len[i]);
+                        ok = fwrite(out.data(), 1, out.size(), fo) == out.size();
+                        if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
+                    }
+                    ok = (fclose(fo) == 0) && ok;
+                    if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("draft re-quantization: writing " + cpath + " failed"); }
+                    cb = map_cache();
+                    if (!cb) throw std::runtime_error("draft re-quantization: cannot map " + cpath);
+                }
+                for (size_t i = 0; i < todo.size(); ++i) { todo[i]->type = (uint32_t) tgt; todo[i]->data = cb + off[i]; todo[i]->nbytes = len[i]; }
+                fprintf(stderr, "ae: DFlash2 draft weights as %s: %zu tensors, %.2f -> %.2f GiB%s (AE_DF_REQUANT=off disables)\n",
+                        q4 ? "Q4_K" : "Q5_K", todo.size(), before / 1073741824.0, after / 1073741824.0, cached ? ", from the cache" : "");
+            }
+        }
+    }
+    // a draft matrix in the kernels' layout (K = 2048 everywhere; Q8_0R / Q5_K / Q4_K so column chunks are plain offsets)
     auto dm = [&](std::initializer_list<std::string> names) {
         Mat m = mat(names, &F);
-        if (m.type != k::Q8_0R) throw std::runtime_error("DFlash2 draft: matrix " + *names.begin() + " is not Q8_0/F32/BF16");
+        if (m.type != k::Q8_0R && m.type != k::Q4_K && m.type != k::Q5_K)
+            throw std::runtime_error("DFlash2 draft: matrix " + *names.begin() + " is not Q8_0R/Q5_K/Q4_K");
         return m;
     };
-    auto view = [](const Mat & m, int k) { Mat v = m; v.d = m.d + (size_t) k * 2048 / 256 * 272; v.K = 2048; return v; };
+    auto view = [](const Mat & m, int k) { Mat v = m; v.d = m.d + (size_t) k * row_chunk_bytes(m.type, 2048); v.K = 2048; return v; };
     mk::DGlob & d = dg;
     d = mk::DGlob{};
     for (int l = 0; l < D::NL; ++l) {
@@ -1220,7 +1541,7 @@ void ae_engine::load_draft(const std::string & path) {
     d.in = din_d; d.n_vocab = n_vocab; d.eps = df_eps; d.rope_base = df_base;
     {   // the draft head scores the first df_vocab token ids only (BPE ids run roughly by frequency): its lm_head pass is
         // most of a draft launch, and verification still covers the whole vocabulary (AE_DF_VOCAB, 0 = all)
-        df_conf = getenv("AE_DF_CONF") ? (float) atof(getenv("AE_DF_CONF")) : 0.4f;
+        df_conf = getenv("AE_DF_CONF") ? (float) atof(getenv("AE_DF_CONF")) : 0.3f;
         const int want = getenv("AE_DF_VOCAB") ? atoi(getenv("AE_DF_VOCAB")) : 65536;
         df_vocab = want <= 0 ? n_vocab : std::clamp(want, 4096, n_vocab);
         d.n_vocab = df_vocab; d.output.rows = df_vocab;
@@ -1243,6 +1564,24 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
     }
     const double t0 = now();
     mk::launch_draft(st, mg, dg, mega_blocks);
+    // Overlap deferred cache bookkeeping and anchor PLE gather with draft_kernel execution.
+    flush_cache_step();
+    if (nb > 0 && anchor >= 0 && anchor < n_vocab) {
+        const size_t tlen = std::min<size_t>(history.size(), (size_t) ple_ngram);
+        pre_tail.assign(history.end() - tlen, history.end());
+        pre_emb.resize(n_embd); pre_ple.resize(ple_heads * ple_dim);
+        memcpy(pre_emb.data(), din->emb[0], (size_t) n_embd * sizeof(float));
+        int64_t rows[64];
+        const int nr = ple_row_ids(anchor, pre_tail.data(), (int) pre_tail.size(), rows);
+        const size_t rb = gguf::row_bytes(t_ple->type, ple_dim);
+        for (int j = 0; j < nr; ++j) {
+            const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[j] * rb), pg = a & ~(uintptr_t) 4095;
+            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+        }
+        for (int j = 0; j < nr; ++j)
+            hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[j] * rb, pre_ple.data() + j * ple_dim, ple_dim);
+        pre_tok = anchor;
+    }
     wait_kernel("draft");
     df_ms += 1e3 * (now() - t0); ++df_launches;
     if (mg.trace) trace_collect(true);
@@ -1311,17 +1650,38 @@ void ae_engine::alloc_batch(int n) {
     ldb = (ldb + 3) / 4 * 4;
     ldkv = hc * n_embd + n_embd;
     const size_t N = (size_t) n, NE = N * n_used;
-    b_emb = dalloc<float>(N * n_embd); b_ple = dalloc<float>(N * ple_heads * ple_dim);
     HC(hipHostMalloc((void **) &hb_in, sizeof(float) * N * (n_embd + ple_heads * ple_dim), 0)); host_allocs.push_back(hb_in);
-    b_res[0] = dalloc<float>(N * HCE); b_res[1] = dalloc<float>(N * HCE); b_xn = dalloc<float>(N * HCE); b_gate = dalloc<float>(N * HCE);
-    b_lia = dalloc<float>(N * ldli); b_lif = dalloc<float>(N * ldli); b_lis = dalloc<float>(N * hc_lo); b_xm = dalloc<float>(N * n_embd);
-    b_big = dalloc<float>(N * ldb); b_conv = dalloc<float>(N * nch); b_go = dalloc<float>(N * ssm_nv * ssm_dk);
-    b_q = dalloc<float>(N * n_head * head_dim); b_att = dalloc<float>(N * n_head * head_dim); b_blk = dalloc<float>(N * n_embd);
-    b_rl = dalloc<float>(N * ldli); b_ids = dalloc<int>(NE); b_w = dalloc<float>(N * (n_used + 1));
-    m_cnt = dalloc<int>(n_expert); m_off = dalloc<int>(n_expert + 1); m_list = dalloc<int>(NE);
-    b_gu = dalloc<float>(NE * 2 * nffe); b_act = dalloc<float>(NE * nffe); b_dn = dalloc<float>(NE * n_embd);
-    b_shgu = dalloc<float>(N * 2 * n_ff_sh); b_shact = dalloc<float>(N * n_ff_sh); b_sh = dalloc<float>(N * n_embd); b_ffn = dalloc<float>(N * n_embd);
-    b_plekv = dalloc<float>(N * ldkv); b_pleg = dalloc<float>(N * 8);
+    // Pack all transient batch buffers into one arena (b_arena) so the overlay expert cache can reuse them during decode.
+    size_t off = 0;
+    auto A = [&](auto *& ptr, size_t cnt) {
+        const size_t b = cnt * sizeof(*ptr);
+        const size_t at = off;
+        off += (b + 255) / 256 * 256;
+        return at;
+    };
+    size_t o_emb = A(b_emb, N * n_embd), o_ple = A(b_ple, N * ple_heads * ple_dim);
+    size_t o_res0 = A(b_res[0], N * HCE), o_res1 = A(b_res[1], N * HCE), o_xn = A(b_xn, N * HCE), o_gate = A(b_gate, N * HCE);
+    size_t o_lia = A(b_lia, N * ldli), o_lif = A(b_lif, N * ldli), o_lis = A(b_lis, N * hc_lo), o_xm = A(b_xm, N * n_embd);
+    size_t o_big = A(b_big, N * ldb), o_conv = A(b_conv, N * nch), o_go = A(b_go, N * ssm_nv * ssm_dk);
+    size_t o_q = A(b_q, N * n_head * head_dim), o_att = A(b_att, N * n_head * head_dim), o_blk = A(b_blk, N * n_embd);
+    size_t o_rl = A(b_rl, N * ldli), o_ids = A(b_ids, NE), o_w = A(b_w, N * (n_used + 1));
+    size_t o_mcnt = A(m_cnt, n_expert), o_moff = A(m_off, n_expert + 1), o_mlist = A(m_list, NE);
+    size_t o_gu = A(b_gu, NE * 2 * nffe), o_act = A(b_act, NE * nffe), o_dn = A(b_dn, NE * n_embd);
+    size_t o_shgu = A(b_shgu, N * 2 * n_ff_sh), o_shact = A(b_shact, N * n_ff_sh), o_sh = A(b_sh, N * n_embd), o_ffn = A(b_ffn, N * n_embd);
+    size_t o_plekv = A(b_plekv, N * ldkv), o_pleg = A(b_pleg, N * 8);
+    b_arena_bytes = off;
+    b_arena = dalloc<uint8_t>(b_arena_bytes);
+    auto P = [&](auto *& ptr, size_t at) { ptr = (std::remove_reference_t<decltype(ptr)>) (b_arena + at); };
+    P(b_emb, o_emb); P(b_ple, o_ple);
+    P(b_res[0], o_res0); P(b_res[1], o_res1); P(b_xn, o_xn); P(b_gate, o_gate);
+    P(b_lia, o_lia); P(b_lif, o_lif); P(b_lis, o_lis); P(b_xm, o_xm);
+    P(b_big, o_big); P(b_conv, o_conv); P(b_go, o_go);
+    P(b_q, o_q); P(b_att, o_att); P(b_blk, o_blk);
+    P(b_rl, o_rl); P(b_ids, o_ids); P(b_w, o_w);
+    P(m_cnt, o_mcnt); P(m_off, o_moff); P(m_list, o_mlist);
+    P(b_gu, o_gu); P(b_act, o_act); P(b_dn, o_dn);
+    P(b_shgu, o_shgu); P(b_shact, o_shact); P(b_sh, o_sh); P(b_ffn, o_ffn);
+    P(b_plekv, o_plekv); P(b_pleg, o_pleg);
     b_logits = dalloc<float>((size_t) nb_out * n_vocab); b_amax = dalloc<int>(nb_out); b_amax_h.assign(nb_out, 0);
     if (ldli < n_expert + 1) throw std::runtime_error("router rows exceed the li stride");
 }
@@ -1349,6 +1709,9 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
     const int pos0 = (int) history.size();
     if (pos0 + n > ctx) throw std::runtime_error("context full");
     HC(hipStreamSynchronize(st));
+    flush_cache_step();
+    pre_tok = -1;
+    ov_revert();
     apply_table_updates();
     const int E = n_embd, HCE = hc * E, PD = ple_heads * ple_dim;
     const int nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk;
@@ -1404,7 +1767,7 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
             const auto t = std::find(df_taps.begin(), df_taps.end(), il);
             if (t != df_taps.end()) {
                 const int k = (int) (t - df_taps.begin());
-                bk::gemm(st, df_fc.type, df_fc.d + (size_t) k * 2048 / 256 * 272, df_fc.rb, 2048, n_embd, b_xm + (size_t) c0 * E, E, b_ple, E, ncap,
+                bk::gemm(st, df_fc.type, df_fc.d + (size_t) k * row_chunk_bytes(df_fc.type, 2048), df_fc.rb, 2048, n_embd, b_xm + (size_t) c0 * E, E, b_ple, E, ncap,
                          1.f, k ? 1.f : 0.f);
             }
         }
@@ -1480,7 +1843,7 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
     history.insert(history.end(), toks, toks + n);
     sslot = (sslot + 1) % mk::NSL; last_nt = 0; lsel = logits;
     b_last_out = n_out;
-    if (n_out == 0) { HC(hipStreamSynchronize(st)); return -1; }
+    if (n_out == 0) { HC(hipStreamSynchronize(st)); if (x_ov_on && x_ov_n > 0) ov_kick(64); return -1; }
     const int t0 = n - n_out;
     bk::hc_pre(st, b_res[cur] + (size_t) t0 * HCE, b_res[cur ^ 1] + (size_t) t0 * HCE, add + (size_t) t0 * E, inj + (size_t) t0 * ldli, ldli,
                hc_head_norm, b_xn, n_out, E, hc, eps);
@@ -1494,6 +1857,7 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
     HC(hipMemcpyAsync(logits, b_logits + (size_t) (n_out - 1) * n_vocab, sizeof(float) * n_vocab, hipMemcpyDeviceToDevice, st));
     HC(hipMemcpyAsync(b_amax_h.data(), b_amax, sizeof(int) * n_out, hipMemcpyDeviceToHost, st));
     HC(hipStreamSynchronize(st));
+    if (x_ov_on && x_ov_n > 0) ov_kick(64);
     return b_amax_h[n_out - 1];
 }
 
@@ -1516,6 +1880,7 @@ const float * ae_logits(ae_engine * e) {
 int ae_n_vocab(ae_engine * e) { return e->n_vocab; }
 int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
 void ae_reset(ae_engine * e) {
+    e->flush_cache_step(); e->pre_tok = -1;
     e->history.clear(); e->sslot = 0; e->last_nt = 0; e->df_done = 0;
     for (auto & l : e->L) {
         if (l.recr) {
@@ -1544,6 +1909,7 @@ void ae_free(ae_engine * e) {
     // nothing may still run on the memory freed below: expert moves on the copy stream, and the caller must not
     // launch from another thread (the server waits for its request first: freed buffers under a launch fault the GPU)
     (void) hipDeviceSynchronize();
+    e->flush_cache_step();
     e->P_print(e->prof_steps);
     e->trace_print();
     e->cache_print();
@@ -1621,6 +1987,7 @@ int ae_batch_select(ae_engine * e, int i) {   // logits row i of the last batch 
     return 0;
 }
 void ae_stats(ae_engine * e, double * out) {
+    e->flush_cache_step();
     out[0] = (double) e->x_hits; out[1] = (double) e->x_miss; out[2] = (double) e->x_prom; out[3] = e->x_steps; out[4] = e->n_hot; out[5] = e->n_cold;
 }
 // cumulative launch timing (milliseconds): out[0] launches, out[1] kernel wait, out[2] input gathering, out[3] cache

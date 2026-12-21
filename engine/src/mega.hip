@@ -52,7 +52,7 @@ struct Smem {
     float sc[HC], gate[HC], ig[HC];
     int ids[TMAX][8]; float wts[TMAX][9];
     int nu; int umask[MAXU], uslot[MAXU][TMAX];
-    const uint8_t * ug[MAXU], * uu[MAXU], * ud[MAXU];
+    const uint8_t * ug[MAXU], * ud[MAXU];
     int mark[256];
     unsigned long long tps[12]; int tp_ph, tp_n;
     int last;
@@ -945,7 +945,7 @@ __device__ AE_PH void route(int nt, int il, const LayerD & l) {
     const int u = off + below;
     if (has) {
         s.umask[u] = mk;
-        s.ug[u] = l.gtab[t]; s.uu[u] = l.utab[t] - (size_t) NFF * l.rbe_gu; s.ud[u] = l.dtab[t];
+        s.ug[u] = l.gtab[t]; s.ud[u] = l.dtab[t];
     }
     __syncthreads();
     if (t < 256) s.mark[t] = has ? u : -1;
@@ -970,7 +970,8 @@ __device__ AE_PH void gate_up(int nt, const LayerD & l) {
     XQ x[N];
     ldxn<N>(nt, E, tid() % 32, x);   // xm, staged at the start of the phase
     const unsigned rbe = uni(l.rbe_gu);
-    auto rp = [&](int r) { const int u = r >> 10, rr = r & 1023; return (rr < NFF ? s.ug[u] : s.uu[u]) + (size_t) rr * rbe; };
+    // utab[e] is always contiguous after gtab[e] (place_experts, x_upd, ov_revert, phase 0): one LDS pointer lookup
+    auto rp = [&](int r) { const int u = r >> 10; return s.ug[u] + (size_t) (r & 1023) * rbe; };
     auto out = [&](int n, int r, float v, int) {
         const int u = r >> 10;
         if (n < nt && ((s.umask[u] >> n) & 1)) TN(g.h, n)[s.uslot[u][n] * 2 * NFF + (r & 1023)] = v;
@@ -978,7 +979,6 @@ __device__ AE_PH void gate_up(int nt, const LayerD & l) {
     const int nr = s.nu * 2 * NFF;
     // an expert's rows are dotted only with the tokens routed to it (1.6 of 4 on average); a row is one wave's
     auto tm = [&](int r) { return (unsigned) __builtin_amdgcn_readfirstlane(s.umask[r >> 10]); };
-    for (int rep = 0; rep < ((uni(g.xexp) & 4) ? 2 : 1); ++rep)   // experiment: the same rows again, on warm data
     switch (uni(l.te_gu)) {
         case IQ4_XS: mv8_r<IQ4_XS, 32, N>(nr, E, x, rp, out, tm); break;
         case Q4_K: mv8_r<Q4_K, 32, N>(nr, E, x, rp, out, tm); break;
@@ -1002,20 +1002,19 @@ __device__ AE_PH void down_t(int nt, const LayerD & l) {
     AE_G;
     const int ns = g.n_used + 1;
     constexpr int NB = NFF / 32;
-    for (int i = tid(); i < nt * ns * NB; i += NT) {
-        const int pr = i / NB, b = i % NB, n = pr / ns, sl = pr % ns;
+    // 8 threads cooperate per 32-value block: one coalesced 128B float4 load per 8 threads instead of
+    // 128B-strided loads across lanes (cuts down_t activation staging from ~9 us/layer)
+    const int tot = nt * ns * NB * 8;
+    for (int i = tid(); i < tot; i += NT) {
+        const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / ns, sl = pr % ns;
         const float * hp = TN(g.h, n) + sl * 2 * NFF + 32 * b;
-        float v[32];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float4 gv = ((const float4 *) hp)[j], uv = ((const float4 *) (hp + NFF))[j];
-            v[4 * j] = silu(gv.x) * uv.x; v[4 * j + 1] = silu(gv.y) * uv.y; v[4 * j + 2] = silu(gv.z) * uv.z; v[4 * j + 3] = silu(gv.w) * uv.w;
-        }
-        int q[8]; float d, sm;
-        quant32(v, q, d, sm);
-        int4 * o = (int4 *) (s.xq + pr * NFF + 32 * b);
-        o[0] = make_int4(q[0], q[1], q[2], q[3]); o[1] = make_int4(q[4], q[5], q[6], q[7]);
-        s.xds[pr * NB + b] = make_float2(d, sm);
+        const float4 gv = ((const float4 *) hp)[sub], uv = ((const float4 *) (hp + NFF))[sub];
+        const float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
+        const float am = dmax<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+        const float sm = dsum<8>((v0 + v1) + (v2 + v3));
+        const float id = am > 0.f ? 127.0f / am : 0.f;
+        ((int *) (s.xq + pr * NFF + 32 * b))[sub] = pack4(v0 * id, v1 * id, v2 * id, v3 * id);
+        if (sub == 0) s.xds[pr * NB + b] = make_float2(am * (1.0f / 127.0f), sm);
     }
     __syncthreads();
     const int c = tid() & 7, rs = tid() >> 3, lane = tid() & 31;
@@ -1046,12 +1045,6 @@ __device__ AE_PH void down_t(int nt, const LayerD & l) {
         }
     };
     int dk = 0;
-    if (uni(g.xexp) & 8) {   // experiment: a first pass over the same experts, discarded (the second reads warm data)
-        for (int u = 0; u < nU; ++u) { if (dead_every(dk)) break; expert(std::integral_constant<int, TE>(), u, rbd); }
-        expert(std::integral_constant<int, TS>(), nU, rbs);
-#pragma unroll
-        for (int i = 0; i < V; ++i) acc[i] = 0.f;
-    }
     for (int u = 0; u < nU; ++u) {
         if (dead_every(dk)) break;
         expert(std::integral_constant<int, TE>(), u, rbd);
@@ -1226,7 +1219,6 @@ __device__ __forceinline__ void run(int nt, int want_head) {
         gsync(target, PH_HCU_A, g.npf ? nullptr : uni(l.recr) ? &l.qkvz_ba.m[0] : &l.wqkv.m[0]);
         if (uni(l.recr)) {
             mv_seg<N>(nt, l.qkvz_ba, g.xm, g.big);
-            if (g.xexp & 1) mv_seg<N>(nt, l.qkvz_ba, g.xm, g.big);   // experiment: the same matvec on warm data
             gsync(target, PH_QKVZ, nullptr, 32, 0,   // prefetch: this block's head state (one head per block)
                   !g.npf && (int) bid() < g.nv ? l.state + (size_t) uni(g.in->slot) * g.nv * DK * DK + (size_t) bid() * DK * DK : nullptr,
                   DK * DK * 4);
@@ -1234,8 +1226,6 @@ __device__ __forceinline__ void run(int nt, int want_head) {
             gsync(target, PH_GDN, g.npf ? nullptr : &l.ssm_out, 64);
             mv8_plain<64, N>(nt, l.ssm_out, [&](int n) { return TN(g.gdn_o, n); },
                              [&](int n, int r, float v, int) { if (n < nt) TN(g.blk_out, n)[r] = v; });
-            if (g.xexp & 2) mv8_plain<64, N>(nt, l.ssm_out, [&](int n) { return TN(g.gdn_o, n); },
-                                             [&](int n, int r, float v, int) { if (n < nt) TN(g.blk_out, n)[r] = v; });
         } else {
             mv_seg<N>(nt, l.wqkv, g.xm, g.big);
             gsync(target, PH_QKV);

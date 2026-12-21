@@ -34,7 +34,7 @@ struct Inputs {        // pinned, device-mapped: written by the host before each
     int tok[TMAX];       // out: arg-max after each token (when the head runs)
     int err;
     int n_upd;           // expert-table updates applied at the start of the step
-    TabUpd upd[64];
+    TabUpd upd[256];
     int ids[TMAX][64 * 8];   // out: the routed experts of every layer, per token
     int prog[256];       // debug: the last barrier each block reached
 };
@@ -132,7 +132,6 @@ struct Glob {
     int want_head;
     int prefetch;      // L2 prefetch of the next phase during barrier waits
     int ncb, npf;      // compute blocks (the phases, the grid barriers); prefetch blocks after them (decode only)
-    int xexp;          // AE_XEXP experiment flags (timing experiments only)
     unsigned pfcap;    // bytes of the next phase's matrix one block prefetches during a barrier (AE_PFCAP)
     unsigned long long deadline;   // wall-clock ticks (100 MHz) a launch may run before every loop gives up (in->err = 2)
     unsigned exp_sg;   // bytes of one expert's gate (= up) slice: base, base+sg, base+2sg
