@@ -1,8 +1,26 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-21 (ADR-0005 wide verify / checkpoint pool: code edit 248 → 309 t/s; before that ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
+**Last updated:** 2026-12-21 (ADR-0006 WMMA decode attention: long-context code 160 → 184 t/s, prose 124 → 132 t/s; ADR-0005 wide verify / checkpoint pool: code edit 248 → 309 t/s; before that ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Decode attention on the matrix cores, one-kernel expert-table updates (2026-12-21, [ADR-0006](decisions/ADR-0006-decode-attention-on-matrix-cores.md))
+
+Branch `mega-attn` (on top of `staged-gemm`), not merged yet. Verified on the GPU 2026-12-21; unit tests: 90 of 90 pass.
+- **Profile** ("what eats tokens/s"): the decode step at 10.4k ctx is 17 ms.
+  - MoE 5.7 ms, near bandwidth.
+  - hc mixer 3 ms and GDN 3.4 ms, both latency-bound.
+  - **Attention 2.75 ms**, growing with context; it was instruction-bound at ~31 GB/s.
+  - The wide pass lost ~6 ms per call to per-move syncs in `apply_table_updates`.
+- **WMMA decode attention** (`engine/src/mattn.hpp`, from 1024 cache positions):
+  - attention 274 → 122–163 µs a layer;
+  - long ctx: code 160 → 184 t/s, prose 124 → 132 t/s, edit ~259 → ~270 t/s;
+  - short ctx: output byte-identical, same speed;
+  - logits: top-1 100%, KL 1.7e-5 (within the existing megakernel/batched gap).
+  - Standalone test `engine/test/mattn_test.hip`: 792 cases.
+- **Expert-table moves in one kernel**: wide15 at 10.4k ctx 48.4 → 46.0 ms.
+- **Rejected**: staged GEMM tiles, a HIP graph for the wide pass, and an in-GEMM split-K reduction. The last one gave intermittent NaN in the engine and was backed out; see ADR-0006.
+- **Next**: wide-pass GEMMs (3× / 2× off the bandwidth floor at n ≤ 16), WMMA for batched prefill attention, and the kernel count per wide pass.
 
 ## Wide verify, HybridDraft recovery, prompt checkpoint pool (2026-12-21, [ADR-0005](decisions/ADR-0005-wide-verify-and-prompt-checkpoints.md))
 

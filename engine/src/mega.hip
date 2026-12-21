@@ -6,6 +6,7 @@
 // history) loop over the tokens inside the phase; the MoE runs over the union of the tokens' experts.
 #define MK_AS
 #include "mega.hpp"
+#include "mattn.hpp"
 #include <cstring>
 #include <type_traits>
 #include "quant.hpp"
@@ -45,6 +46,12 @@ constexpr int HKS = 8, HKW = HC * E / HKS, HMR = mk::HC_MAXR;   // hc_down: K-sl
 constexpr int XQB = TMAX * 9 * NFF;   // staged int8 inputs: TMAX x 4096 (dense) or TMAX x 9 slots x 512 (expert down)
 constexpr int XDB = XQB / 32;         // their (scale, sum) per 32 values
 constexpr int PCAP = 1024;            // deferred-reduction partials
+#ifndef AE_MATT_WMMA
+#define AE_MATT_WMMA 1                // attention on the matrix cores (mattn.hpp); 0: the per-head FMA loop below
+#endif
+#ifndef AE_MATT_MIN
+#define AE_MATT_MIN 1024              // ... from this many cache positions (below, both take ~30 us a layer: short contexts
+#endif                                // keep the FMA loop's exact results)
 constexpr int MAXU = TMAX * 8 + 1;    // distinct experts of a launch + the shared one
 
 struct Smem {
@@ -65,6 +72,7 @@ struct Smem {
         float sacc[8][HD];
         struct { float m[TMAX * 8 * 32], l[TMAX * 8 * 32]; } am;   // attention merge: per (token, head, split)
         struct { float k[4][8][32]; float v[4][8][32]; } akv;      // cooperative KV decode scratch (8 KiB, bank-conflict-free)
+        mattn::Scratch wa;                                         // attention on the matrix cores (26 KiB)
         struct { float mx[NT]; float v[1024]; int i[1024]; int n; float thr; } tk;   // draft: top-k selection
         float dsc[256];   // draft: gate * predecessor row
     };
@@ -764,6 +772,17 @@ __device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, in
     const unsigned kb = kv_row_bytes(TK), vb = kv_row_bytes(TV);
     const float scale = rsqrtf((float) HD);
     const int p0 = sp * per, p1 = min(npos, p0 + per);
+#if AE_MATT_WMMA
+    if (uni(gq) == mattn::G && npos >= AE_MATT_MIN) {
+        const uint8_t * kb0 = l.kc + (size_t) gg * kb, * vb0 = l.vc + (size_t) gg * vb;
+        const size_t ks = (size_t) nkv * kb, vs = (size_t) nkv * vb;
+        mattn::attn<N, TK, TV>(nt, pos0, p0, p1, [] () -> mattn::Scratch & { return s.wa; },
+            [&](int n, int hh) { return TN(g.qbuf, n) + (gg * gq + hh) * HD; },
+            [&](int p) { return kb0 + (size_t) p * ks; }, [&](int p) { return vb0 + (size_t) p * vs; },
+            [&](int n, int hh) { return TN(g.part, n) + ((size_t) (gg * gq + hh) * NS + sp) * PS; }, [] { return dead(); });
+        return;
+    }
+#endif
     float q[N][PL], acc[N][PL], m[N], ls[N];
 #pragma unroll
     for (int n = 0; n < N; ++n) {

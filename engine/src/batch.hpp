@@ -13,8 +13,6 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
 // scratch allocated up front (a graph capture must not allocate): split-K partials of >= floats values; split attention
 void gemm_reserve(size_t floats);
 void attn_reserve();
-// split-K GEMMs add their partials in the last split block (default) or in a separate split_sum kernel (tests)
-void gemm_fused_split(bool on);
 // grouped MoE GEMM over the experts' token lists:
 // for expert e, list entries i in [off[e], off[e+1]): ent = list[i] (token * nslot + slot);
 // x row = X + (ent / xdiv) * ldx, y row = Y + ent * ldy; rows [0, rows) of tab_a[e] (and rows [rows, 2 rows) of tab_b[e] if given,

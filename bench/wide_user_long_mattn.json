@@ -1,0 +1,170 @@
+{
+ "tag": "user_long_mattn",
+ "verify_max": 16,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 93,
+   "tps": 185.69094713151225,
+   "pp_n": 10200,
+   "cached": 0,
+   "prompt_ms": 7231.278951003333,
+   "draft": [
+    65,
+    80
+   ],
+   "launches": {
+    "2": [
+     1,
+     12.55
+    ],
+    "3": [
+     2,
+     15.88
+    ],
+    "4": [
+     25,
+     16.16
+    ]
+   },
+   "df_launches": 28,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Return True if the string reads the same forwards and backwards (case-insensitive, ignores spaces).\n\n    >>> is_palindrome(\"Racecar\")\n    True\n    >>> is_palindrome(\"hello\")\n    False\n    \"\"\"\n    cleaned = \"\".join(ch.lower() for ch in s if ch.isalnum())\n    return cleaned == cleaned[::-1]\n```",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.813
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 142,
+   "tps": 133.32046108628927,
+   "pp_n": 22,
+   "cached": 10168,
+   "prompt_ms": 155.4184639971936,
+   "draft": [
+    76,
+    135
+   ],
+   "launches": {
+    "1": [
+     1,
+     10.06
+    ],
+    "2": [
+     18,
+     12.98
+    ],
+    "3": [
+     24,
+     14.45
+    ],
+    "4": [
+     23,
+     15.7
+    ]
+   },
+   "df_launches": 66,
+   "text": "Sunlight reaching Earth's atmosphere is made up of all colors of the visible spectrum. When it collides with nitrogen and oxygen molecules, the shorter wavelengths (blue and violet) scatter much more strongly than longer ones (red and yellow) \u2014 a phenomenon called Rayleigh scattering, where scattering intensity is inversely proportional to the fourth power of wavelength.\n\nOur eyes are more sensitive to blue than violet and the solar spectrum has less energy in the violet range, so what we perceive is a blue sky rather than a violet one.\n\nAt sunset the path through the atmosphere is much longer, so nearly all blue light is scattered away before reaching you, leaving the reds and oranges that give us colorful horizons.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.813
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 278.9453052419176,
+   "pp_n": 452,
+   "cached": 10168,
+   "prompt_ms": 575.3014779984369,
+   "draft": [
+    367,
+    394
+   ],
+   "launches": {
+    "4": [
+     19,
+     17.02
+    ],
+    "15": [
+     23,
+     46.43
+    ],
+    "16": [
+     1,
+     54.59
+    ]
+   },
+   "df_launches": 26,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 24,
+    "ms": 1086.940510016575,
+    "replays": 2,
+    "replay_ms": 26.338224997743964
+   },
+   "ngram_p": {
+    "4": 0.651,
+    "5": 0.88,
+    "6": 0.899
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 265.3823065758363,
+   "pp_n": 1,
+   "cached": 10619,
+   "prompt_ms": 15.84425100008957,
+   "draft": [
+    356,
+    382
+   ],
+   "launches": {
+    "4": [
+     34,
+     15.98
+    ],
+    "15": [
+     20,
+     48.46
+    ]
+   },
+   "df_launches": 43,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 20,
+    "ms": 869.3408970138989,
+    "replays": 3,
+    "replay_ms": 91.97908600617666
+   },
+   "ngram_p": {
+    "4": 0.651,
+    "5": 0.923,
+    "6": 0.967
+   },
+   "probes": 1
+  }
+ ],
+ "cost_ms": {
+  "1": 10.06,
+  "2": 12.83,
+  "3": 14.36,
+  "4": 16.1,
+  "15": 50.03,
+  "16": 54.59
+ }
+}

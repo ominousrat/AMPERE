@@ -1,5 +1,5 @@
-// Standalone timing of bk::gemm / gemm_moe at verify widths on the model's shapes (no model needed), and a bit-identity
-// check of the in-GEMM split-K reduction against split_sum_k: gemm_bench check | gemm_bench [n [fused]] | gemm_bench moe
+// Standalone timing of bk::gemm / gemm_moe at verify widths on the model's shapes (no model needed):
+// gemm_bench [n] (dense shapes, default 15 tokens) | gemm_bench moe
 // hipcc -O2 -std=c++20 --offload-arch=gfx1200 -I engine/src engine/test/gemm_bench.hip engine/src/batch.hip -o engine/build/gemm_bench
 #include "batch.hpp"
 #include <cstdio>
@@ -18,37 +18,6 @@ static void fill(uint8_t * d, size_t bytes, int type) {   // random bytes, f16 s
     std::vector<uint8_t> h(bytes); for (auto & b : h) b = (uint8_t) (rand() & 0x3b);
     if (type == 0) { float * f = (float *) h.data(); for (size_t i = 0; i < bytes / 4; ++i) f[i] = (rand() % 2001 - 1000) * 1e-3f; }
     HC(hipMemcpy(d, h.data(), bytes, hipMemcpyHostToDevice));
-}
-// bit-identity of the in-GEMM split-K sums against split_sum_k, ragged shapes included
-static int check() {
-    struct C { int rows, K, type, n; } cs[] = {{260, 8192, 108, 15}, {12352, 2048, 12, 3}, {8192, 256, 114, 16}, {2048, 4096, 12, 1},
-                                               {100, 448, 0, 7}, {77, 320, 0, 16}, {130, 2048, 23, 5}, {257, 2048, 108, 15}};
-    float * X, * Y; HC(hipMalloc(&X, 16 * 8192 * 4)); HC(hipMalloc(&Y, 16 * 16384 * 4));
-    std::vector<float> hx(16 * 8192); for (auto & v : hx) v = (rand() % 2001 - 1000) * 1e-3f;
-    HC(hipMemcpy(X, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
-    int bad = 0;
-    for (const C & c : cs) {
-        const size_t rb = rbytes(c.type, c.K); uint8_t * W; HC(hipMalloc(&W, rb * c.rows)); fill(W, rb * c.rows, c.type);
-        std::vector<float> ref, out;
-        for (int sg : {0, 1}) {   // 0: the separate split_sum kernel (the reference), 1: partials added in the GEMM
-            bk::gemm_fused_split(sg != 0);
-            HC(hipMemset(Y, 0, 16 * 16384 * 4));
-            bk::gemm(0, c.type, W, rb, c.K, c.rows, X, c.K, Y, c.rows, c.n);
-            HC(hipDeviceSynchronize());
-            out.assign((size_t) c.n * c.rows, 0.f); HC(hipMemcpy(out.data(), Y, out.size() * 4, hipMemcpyDeviceToHost));
-            if (sg == 0) ref = out;
-            else if (memcmp(ref.data(), out.data(), out.size() * 4)) { ++bad; double md = 0; for (size_t i = 0; i < out.size(); ++i) md = std::max(md, (double) fabs(out[i] - ref[i]));
-                int nd = 0, first = -1; for (size_t i = 0; i < out.size(); ++i) if (out[i] != ref[i]) { if (first < 0) first = (int) i; ++nd; }
-                printf("  %d differ, first idx %d (tok %d row %d) %g vs %g\n", nd, first, first / c.rows, first % c.rows, out[first], ref[first]);
-                printf("MISMATCH rows %d K %d type %d n %d max diff %g\n", c.rows, c.K, c.type, c.n, md); }
-        }
-        double s = 0; for (float v : ref) s += fabs(v);
-        printf("check rows %5d K %5d type %3d n %2d: |y| %.4g ok\n", c.rows, c.K, c.type, c.n, s / ref.size());
-        HC(hipFree(W));
-    }
-    HC(hipFree(X)); HC(hipFree(Y)); bk::gemm_fused_split(true);
-    printf(bad ? "FAILED %d\n" : "all bit-identical\n", bad);
-    return bad;
 }
 // MoE: n tokens x 8 slots over 256 experts (random distinct per token), HQ3 experts: gate|up (1024 x 2048), down (2048 x 512)
 static void moe(int n) {
@@ -91,10 +60,8 @@ static void moe(int n) {
     HC(hipFree(Wg)); HC(hipFree(Wu)); HC(hipFree(Wd)); HC(hipFree(X)); HC(hipFree(GU)); HC(hipFree(A)); HC(hipFree(D));
 }
 int main(int argc, char ** argv) {
-    if (argc > 1 && !strcmp(argv[1], "check")) return check();
     if (argc > 1 && !strcmp(argv[1], "moe")) { for (int n : {4, 15}) moe(n); return 0; }
     const int n = argc > 1 ? atoi(argv[1]) : 15;
-    if (argc > 2) bk::gemm_fused_split(atoi(argv[2]) != 0);
     const Shape sh[] = {{"hc_down 260x8192 Q8R", 260, 8192, 108, 81}, {"gdn_qkvz 12352x2048 Q4K", 12352, 2048, 12, 30},
                         {"hc_up 8192x256 Q6KR", 8192, 256, 114, 81}, {"gdn_out 2048x4096 Q4K", 2048, 4096, 12, 30},
                         {"512x2048 Q8R", 512, 2048, 108, 80}, {"router 257x2048 Q8R", 257, 2048, 108, 40},

@@ -102,7 +102,6 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int n
     }
     if constexpr (TN == 16) __syncthreads();   // red aliases As: the next tile (MoE token loop) rewrites it
 }
-
 #else
 // one 64-row x TN-token output tile; W rows dequantized into LDS once per K step, X rows staged transposed
 template <int T, int TN, class WRow, class XRow, class YOut>
@@ -163,8 +162,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int n
 
 template <int T, int TN>
 __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, size_t rb, int K, int rows, const float * __restrict__ X, int ldx,
-                                              float * __restrict__ Y, int ldy, int n, float alpha, float beta, float * __restrict__ part,
-                                              int * __restrict__ cnt) {
+                                              float * __restrict__ Y, int ldy, int n, float alpha, float beta, float * __restrict__ part) {
     const int r0 = blockIdx.x * TM, t0 = blockIdx.y * TN;
     const int nrow = min(TM, rows - r0), ntok = min(TN, n - t0);
     // split-K (gridDim.z > 1): each split writes its partial sums to part[z][token][row]; split_sum adds them in order
@@ -172,57 +170,13 @@ __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, si
     const int kc = K / gridDim.z, kb = blockIdx.z * kc;
     const bool split = gridDim.z > 1;
     float * pz = part + (size_t) blockIdx.z * n * rows;
-    auto wr = [&](int r) { return W + (size_t) (r0 + r) * rb; };
-    auto xr = [&](int t) { return X + (size_t) (t0 + t) * ldx; };
-    auto yo = [&](int t, int r, float v) {
-        if (split) pz[(size_t) (t0 + t) * rows + r0 + r] = v;
-        else { float * y = Y + (size_t) (t0 + t) * ldy + r0 + r; *y = beta != 0.f ? alpha * v + beta * *y : alpha * v; }
-    };
-    tile_gemm<T, TN>(kb, kb + kc, K, nrow, ntok, wr, xr, yo);
-    if (!split || !cnt) return;   // cnt null: split_sum_k adds the partials (reference path, tests)
-    // the last split of this tile to finish adds the partials in split order (split_sum_k's arithmetic: bit-identical)
-    __shared__ int last;
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int * c = cnt + blockIdx.y * gridDim.x + blockIdx.x;
-        last = __hip_atomic_fetch_add(c, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (int) gridDim.z - 1;
-        if (last) __hip_atomic_store(c, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // ready for the next GEMM
-    }
-    __syncthreads();
-    if (!last) return;
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    // 4 outputs per thread, 8 splits' loads in flight per output before any add
-    const size_t tot = (size_t) n * rows;
-    const int ne = nrow * ntok, Z = (int) gridDim.z;
-    for (int i0 = threadIdx.x; i0 < ne; i0 += 4 * 256) {
-        float a[4] = {0.f, 0.f, 0.f, 0.f};
-        size_t o[4];
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int i = min(i0 + e * 256, ne - 1), t = i / nrow, r = i % nrow;
-            o[e] = (size_t) (t0 + t) * rows + r0 + r;
-        }
-        for (int z0 = 0; z0 < Z; z0 += 8) {
-            float v[4][8];
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-#pragma unroll
-                for (int j = 0; j < 8; ++j) v[e][j] = z0 + j < Z ? __builtin_nontemporal_load(part + (size_t) (z0 + j) * tot + o[e]) : 0.f;
-#pragma unroll
-            for (int e = 0; e < 4; ++e)
-#pragma unroll
-                for (int j = 0; j < 8; ++j) if (z0 + j < Z) a[e] += v[e][j];
-        }
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int i = i0 + e * 256;
-            if (i >= ne) break;
-            const int t = i / nrow, r = i % nrow;
-            float * y = Y + (size_t) (t0 + t) * ldy + r0 + r;
-            *y = beta != 0.f ? alpha * a[e] + beta * *y : alpha * a[e];
-        }
-    }
+    tile_gemm<T, TN>(kb, kb + kc, K, nrow, ntok,
+        [&](int r) { return W + (size_t) (r0 + r) * rb; },
+        [&](int t) { return X + (size_t) (t0 + t) * ldx; },
+        [&](int t, int r, float v) {
+            if (split) pz[(size_t) (t0 + t) * rows + r0 + r] = v;
+            else { float * y = Y + (size_t) (t0 + t) * ldy + r0 + r; *y = beta != 0.f ? alpha * v + beta * *y : alpha * v; }
+        });
 }
 
 template <int T, int TN>
@@ -239,10 +193,10 @@ __global__ __launch_bounds__(256) void gemm_moe_k(const uint8_t * const * __rest
     for (int tt = 0; tt < cnt; tt += TN) {
         const int ntok = min(TN, cnt - tt);
         const int * li = list + beg + tt;
-        auto wr = [&](int r) { return base + (size_t) (R0 + r) * rb; };
-        auto xr = [&](int t) { return X + (size_t) (li[t] / xdiv) * ldx; };
-        auto yo = [&](int t, int r, float v) { Y[(size_t) li[t] * ldy + yoff + R0 + r] = v; };
-        tile_gemm<T, TN>(0, K, K, nrow, ntok, wr, xr, yo);
+        tile_gemm<T, TN>(0, K, K, nrow, ntok,
+            [&](int r) { return base + (size_t) (R0 + r) * rb; },
+            [&](int t) { return X + (size_t) (li[t] / xdiv) * ldx; },
+            [&](int t, int r, float v) { Y[(size_t) li[t] * ldy + yoff + R0 + r] = v; });
     }
 }
 
@@ -255,14 +209,6 @@ __global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int 
     *y = beta != 0.f ? alpha * a + beta * *y : alpha * a;
 }
 static float * g_part = nullptr; static size_t g_part_n = 0;
-static int * g_cnt = nullptr;   // split-K arrival counters per output tile (split GEMMs have < 128 tiles); zero between GEMMs
-constexpr int CNT_N = 1024;
-static int * split_counters() {
-    if (!g_cnt && (hipMalloc(&g_cnt, CNT_N * sizeof(int)) != hipSuccess || hipMemset(g_cnt, 0, CNT_N * sizeof(int)) != hipSuccess)) abort();
-    return g_cnt;
-}
-static bool g_fused = true;   // split-K partials added by the GEMM's last split block (false: split_sum_k, tests)
-void gemm_fused_split(bool on) { g_fused = on; }
 
 #define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(Q8_0R) X(Q6_KR) X(HQ3)
 
@@ -286,19 +232,17 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
         }
         if (sp > 1) grid.z = sp;
     }
-    int * cnt = grid.z > 1 && g_fused ? split_counters() : nullptr;
-#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part, cnt); \
-                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part, cnt); break;
+#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part); \
+                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part); break;
     switch (type) { BK_TYPES(C) default: abort(); }
 #undef C
-    if (grid.z > 1 && !cnt) {
+    if (grid.z > 1) {
         const size_t tot = (size_t) n * rows;
         split_sum_k<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha, beta);
     }
 }
 
 void gemm_reserve(size_t floats) {
-    split_counters();
     if (floats <= g_part_n) return;
     (void) hipDeviceSynchronize();
     if (g_part) (void) hipFree(g_part);
