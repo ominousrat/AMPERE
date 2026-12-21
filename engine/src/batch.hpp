@@ -39,6 +39,8 @@ void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * v
           int pos0, int n, int nh, int nkv, int hd);
 // attn's split-KV path (<= 16 tokens over >= 1024 cache positions): -1 auto (default), 0 never, 1 always (tests)
 void attn_split_mode(int m);
+// GQA-grouped attention kernels (8 query heads per kv head): -1 from AE_ATTN_GROUP (default on), 0 off, 1 on (tests)
+void attn_group_mode(int m);
 
 // MoE routing per token: ids[t][k], w[t][0..k) normalised softmax of the selected, w[t][k] = sigmoid(shared gate)
 void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n);

@@ -90,3 +90,27 @@ Setup: `tools/bench_wide.py`, RX 9060 XT, IQ4_XS + DFlash2 Q8_0, ctx 8192, ubatc
   - Output byte-identical in all 4 runs.
   - 64 splits of at least 128 positions was no faster (209 / 216 t/s), so kept at 32.
 - **Remaining gap:** a wide pass at 10k is still about 15–20 ms slower than at short context. Split attention parallelism is not the limit any more; next suspects are the GEMM path at n=13–16 and expert-cache misses (98.7% against 99.1%).
+
+## GQA-grouped attention kernel `[verified 2026-12-21]` (branch `wide-longctx`)
+- **Profile** (`AE_BPROF`, ~10.3k context): the wide pass's remaining long-context cost was attention, 17.5 ms against 2.6 ms at short context.
+  - Prefill attention at 4–8k context took 2.5 s per 4096-token chunk, against 0.6–0.9 s for each other phase.
+- **Cause.** The per-head loop costs ~70 instructions per lane per (head, position): K and V dequantization, a 5-step reduction, 2 exponentials and the rescale. Only 16 of them are useful multiply-adds, which is about 6% of the fp32 peak.
+  - Processing 4 positions per step (overlapping the loads) did not help (2,428 ms against 2,515 ms), so the loop is throughput-bound, not latency-bound. Reverted.
+- **`attn_g_k<8>`.** One wave handles one token's 8 query heads, which share a kv head (Qwen4: 16 heads, 2 kv heads).
+  - K and V are dequantized once per position instead of 8 times.
+  - The 8 dot products are reduced by one butterfly (9 cross-lane steps instead of 40) and broadcast with `readlane`.
+  - The rescale runs only when a head's max rises (a uniform branch).
+  - 163 VGPRs, no spills, 9 waves per SIMD.
+  - Splits start at 256 positions (at least 128 each); without a split the kernel would launch only `nkv` blocks per 8 tokens.
+  - Opt-out: `AE_ATTN_GROUP=0`.
+- **Tests:** `engine/test/attn_split_test.hip` now compares every path against a verbatim copy of the original kernel: 300 cases (per-head and grouped, serial and split, f16 / q8_0 / q4_0, pos0 0..2999, n 1..40). Max |diff| 1e-6.
+- **Results:**
+
+| | Split only (`f32072d`) | Grouped |
+|---|---|---|
+| 15-token wide pass at 552 / 10.3k context | 46.6 / 60.2 ms | **44.5 / 47.8 ms** |
+| Prefill attention per 4096 chunk (first / at 4–8k) | 848 / 2,515 ms | 267 / 788 ms |
+| Prefill of a 10.2k-token prompt (owner settings) | 11.6 s | **8.05 s** |
+| Code edit at 10.6k context | 219 / 236 t/s | **248 / 255 t/s** |
+
+- **Output.** Code and edit text is byte-identical. One prose reply took a different near-tie ("about 10 times" against "about 5–10×") from the changed summation order (~1e-6 relative).

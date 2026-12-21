@@ -5,6 +5,7 @@
 #include "q8.hpp"
 #include "kv.hpp"
 #include <algorithm>
+#include <cstdlib>
 
 namespace bk {
 using namespace k;
@@ -501,6 +502,85 @@ __global__ __launch_bounds__(256) void attn_combine_k(const float * __restrict__
     const float g = qkv[(size_t) t * ld + h * 2 * HD + HD + d];
     out[((size_t) t * nh + h) * HD + d] = o / L * sigm(g);
 }
+// GQA-grouped attention: one wave = one token's G = nh / nkv query heads, which share kv head g. Per cache position
+// the K and V rows are dequantized once (not once per head), the G partial dot products are reduced together by one
+// butterfly (9 cross-lane steps for 8 heads, instead of 5 per head) and broadcast with readlane, and a head's running
+// max is rescaled only when it rises (uniform branch). About 3x fewer instructions per (head, position) than attn_k,
+// which ran at ~6% of the fp32 peak. part == nullptr: write the output; else the unnormalised partials of split z.
+__device__ __forceinline__ float rdl(float v, int l) { return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), l)); }
+template <int G>
+__global__ __launch_bounds__(256) void attn_g_k(const float * __restrict__ q, const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                                                int tk, int tv, const float * __restrict__ qkv, int ld, float * __restrict__ out,
+                                                float * __restrict__ part, int pos0, int n, int nh, int nkv, int chunk) {
+    static_assert(G == 8, "the butterfly below reduces 8 heads");
+    constexpr int HD = 256, PL = HD / 32;
+    const int g = blockIdx.x, lane = threadIdx.x & 31, t = blockIdx.y * 8 + (threadIdx.x >> 5), z = blockIdx.z;
+    if (t >= n) return;
+    const int np = pos0 + t + 1, p0 = z * chunk, p1 = min(np, p0 + chunk);
+    const float scale = rsqrtf((float) HD);
+    float qr[G][PL], acc[G][PL], m[G], l[G];
+#pragma unroll
+    for (int r = 0; r < G; ++r) {
+        m[r] = -FLT_MAX; l[r] = 0.f;
+#pragma unroll
+        for (int i = 0; i < PL; ++i) { qr[r][i] = q[((size_t) t * nh + g * G + r) * HD + lane * PL + i] * scale; acc[r][i] = 0.f; }
+    }
+    const unsigned kb = kv_row_bytes(tk), vb = kv_row_bytes(tv);
+    const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
+    for (int p = p0; p < p1; ++p) {
+        float kr[PL], vr[PL];
+        kv_load8(kc + ((size_t) p * nkv + g) * kb, tk, lane, kr);
+        kv_load8(vc + ((size_t) p * nkv + g) * vb, tv, lane, vr);
+        float s[G];
+#pragma unroll
+        for (int r = 0; r < G; ++r) {
+            float a = 0.f;
+#pragma unroll
+            for (int i = 0; i < PL; ++i) a += qr[r][i] * kr[i];
+            s[r] = a;
+        }
+        // butterfly: after it, lane L holds the full sum of head ((L >> 4) & 1) * 4 + ((L >> 3) & 1) * 2 + ((L >> 2) & 1)
+        float u4[4], u2[2];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) u4[j] = (b4 ? s[j + 4] : s[j]) + xsh<16>(b4 ? s[j] : s[j + 4]);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) u2[j] = (b3 ? u4[j + 2] : u4[j]) + xsh<8>(b3 ? u4[j] : u4[j + 2]);
+        float v = (b2 ? u2[1] : u2[0]) + xsh<4>(b2 ? u2[0] : u2[1]);
+        v += xsh<2>(v); v += xsh<1>(v);
+#pragma unroll
+        for (int r = 0; r < G; ++r) {
+            const float sc = rdl(v, (((r >> 2) & 1) << 4) | (((r >> 1) & 1) << 3) | ((r & 1) << 2));
+            if (sc > m[r]) {   // uniform: sc and m[r] are the same in every lane
+                const float c = __expf(m[r] - sc);
+                l[r] *= c;
+#pragma unroll
+                for (int i = 0; i < PL; ++i) acc[r][i] *= c;
+                m[r] = sc;
+            }
+            const float e = __expf(sc - m[r]);
+            l[r] += e;
+#pragma unroll
+            for (int i = 0; i < PL; ++i) acc[r][i] += e * vr[i];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < G; ++r) {
+        const int h = g * G + r;
+        if (part) {
+            float * pr = part + (((size_t) z * n + t) * nh + h) * ATT_PART;
+#pragma unroll
+            for (int i = 0; i < PL; ++i) pr[lane * PL + i] = acc[r][i];
+            if (lane == 0) { pr[HD] = m[r]; pr[HD + 1] = l[r]; }
+        } else {
+            const float * gr = qkv + (size_t) t * ld + h * 2 * HD + HD;
+#pragma unroll
+            for (int i = 0; i < PL; ++i) out[((size_t) t * nh + h) * HD + lane * PL + i] = acc[r][i] / l[r] * sigm(gr[lane * PL + i]);
+        }
+    }
+}
+static int g_att_group = -1;   // -1: from AE_ATTN_GROUP (default on), 0: per-head kernels, 1: grouped
+void attn_group_mode(int m) { g_att_group = m; }
+
 static float * g_att = nullptr;
 static int g_att_mode = -1;   // -1: auto, 0: never split, 1: always split (tests)
 void attn_split_mode(int m) { g_att_mode = m; }
@@ -509,18 +589,25 @@ void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * v
           int pos0, int n, int nh, int nkv, int hd) {
     if (hd != 256) abort();
     const int npmax = pos0 + n;
+    if (g_att_group < 0) g_att_group = !(getenv("AE_ATTN_GROUP") && atoi(getenv("AE_ATTN_GROUP")) == 0);
+    const bool grouped = g_att_group == 1 && nkv > 0 && nh == 8 * nkv;
+    // grouped: nkv blocks per 8 tokens without a split, so split from 256 positions (>= 128 each); per-head: from 1024
+    // (>= 256 each; 64 splits of >= 128 were no faster at 10k)
+    const int min_np = grouped ? 256 : 1024, per = grouped ? 128 : 256;
     int ns = 1;
-    if (n <= ATT_SPLIT_NMAX && g_att_mode != 0 && (g_att_mode == 1 || npmax >= 1024))
-        ns = std::clamp((npmax + 255) / 256, 2, ATT_SPLIT_MAX);   // >= 256 positions per split (64 splits of >= 128: no faster at 10k)
+    if (n <= ATT_SPLIT_NMAX && g_att_mode != 0 && (g_att_mode == 1 || npmax >= min_np))
+        ns = std::clamp((npmax + per - 1) / per, 2, ATT_SPLIT_MAX);
     if (ns > 1 && !g_att) {   // once, 8.4 MB: [ATT_SPLIT_MAX][ATT_SPLIT_NMAX][nh <= 16][HD + 2]
         if (nh > 16 || hipMalloc(&g_att, sizeof(float) * ATT_SPLIT_MAX * ATT_SPLIT_NMAX * 16 * ATT_PART) != hipSuccess) { g_att = nullptr; ns = 1; }
     }
     if (ns <= 1) {
-        attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, pos0, n, nh, nkv);
+        if (grouped) attn_g_k<8><<<dim3(nkv, (n + 7) / 8, 1), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, nullptr, pos0, n, nh, nkv, npmax);
+        else attn_k<<<dim3(nh, (n + 7) / 8), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, pos0, n, nh, nkv);
         return;
     }
     const int chunk = (npmax + ns - 1) / ns;
-    attn_split_k<<<dim3(nh, (n + 7) / 8, ns), 256, 0, st>>>(q, kc, vc, tk, tv, g_att, pos0, n, nh, nkv, chunk);
+    if (grouped) attn_g_k<8><<<dim3(nkv, (n + 7) / 8, ns), 256, 0, st>>>(q, kc, vc, tk, tv, qkv, ld, out, g_att, pos0, n, nh, nkv, chunk);
+    else attn_split_k<<<dim3(nh, (n + 7) / 8, ns), 256, 0, st>>>(q, kc, vc, tk, tv, g_att, pos0, n, nh, nkv, chunk);
     attn_combine_k<<<n * nh, 256, 0, st>>>(g_att, ns, qkv, ld, out, n, nh);
 }
 
