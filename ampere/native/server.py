@@ -8,7 +8,7 @@ import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import AdaptiveDraft, DFlash2Draft, LaunchCost, NgramDraft
+from ampere.native.draft import AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator, Result
 from ampere.native.gpumon import GpuMonitor
@@ -375,11 +375,13 @@ class Model:
             env["AE_USERS"] = str(int(users))
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
         self.gpumon = GpuMonitor(self.eng.pci_bus_id())
-        if dflash2:   # DFlash2 block drafts (n-gram lookup is not combined with them)
-            print(f"speculative decoding: DFlash2, {max(1, min(int(dflash2_n_max), self.eng.draft_max))} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
+        if dflash2:   # DFlash2 block drafts (optionally preceded by high-confidence n-gram lookup)
+            extra = " + n-gram" if spec_ngram else ""
+            print(f"speculative decoding: DFlash2{extra}, {max(1, min(int(dflash2_n_max), self.eng.draft_max))} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
         def make_spec():
             if dflash2:
-                return DFlash2Draft(self.eng, dflash2_n_max)
+                df = DFlash2Draft(self.eng, dflash2_n_max)
+                return HybridDraft(df) if spec_ngram else df
             return AdaptiveDraft(NgramDraft()) if spec_ngram else None
         self.n_slots = max(1, int(getattr(self.eng, "n_slots", 1)))
         shared_cost = LaunchCost(max(1, getattr(self.eng, "verify_max", 1)))

@@ -64,6 +64,7 @@ struct Smem {
         struct { float q[TMAX][DK], k[TMAX][DK], v[TMAX][DK], o[TMAX][DK]; float beta[TMAX], decay[TMAX]; } gd;
         float sacc[8][HD];
         struct { float m[TMAX * 8 * 32], l[TMAX * 8 * 32]; } am;   // attention merge: per (token, head, split)
+        struct { float k[4][8][32]; float v[4][8][32]; } akv;      // cooperative KV decode scratch (8 KiB, bank-conflict-free)
         struct { float mx[NT]; float v[1024]; int i[1024]; int n; float thr; } tk;   // draft: top-k selection
         float dsc[256];   // draft: gate * predecessor row
     };
@@ -211,19 +212,18 @@ __device__ __forceinline__ void ld64(AE_GL const float * p, float * xr) {
 
 // ---------------------------------------------------------------- int8 input staging
 // quantize nt vectors xp(n)[0..K) into s.xq (int8, token n at n*K) / s.xds ((scale, sum) per 32 values)
+// 8 threads cooperate per 32-value block (coalesced 128B float4 loads across lanes)
 template <class XPF> __device__ __forceinline__ void stage8(XPF && xp, int K, int nt) {
     const int nb = K >> 5;
-    for (int i = tid(); i < nt * nb; i += NT) {
-        const int n = i / nb, b = i - n * nb;
-        AE_GL const float4 * p = (AE_GL const float4 *) (xp(n) + 32 * b);
-        float v[32];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { const float4 f = p[j]; v[4 * j] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w; }
-        int q[8]; float d, sm;
-        quant32(v, q, d, sm);
-        int4 * o = (int4 *) (s.xq + n * K + 32 * b);
-        o[0] = make_int4(q[0], q[1], q[2], q[3]); o[1] = make_int4(q[4], q[5], q[6], q[7]);
-        s.xds[n * nb + b] = make_float2(d, sm);
+    const int tot = nt * nb * 8;
+    for (int i = tid(); i < tot; i += NT) {
+        const int sub = i & 7, blk = i >> 3, n = blk / nb, b = blk - n * nb;
+        const float4 f = ((AE_GL const float4 *) (xp(n) + 32 * b))[sub];
+        const float am = dmax<8>(fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+        const float sm = dsum<8>((f.x + f.y) + (f.z + f.w));
+        const float id = am > 0.f ? 127.0f / am : 0.f;
+        ((int *) (s.xq + n * K + 32 * b))[sub] = pack4(f.x * id, f.y * id, f.z * id, f.w * id);
+        if (sub == 0) s.xds[n * nb + b] = make_float2(am * (1.0f / 127.0f), sm);
     }
     __syncthreads();
 }
@@ -494,7 +494,7 @@ __device__ __forceinline__ void hcu_stage(int nt, AE_GL const float * hcp, AE_GL
 #pragma unroll
     for (int ks = 0; ks < HKS; ++ks) {
         p[ks] = ((AE_GL const float4 *) hcp)[ks * HMR + t];
-        q[ks] = ((AE_GL const float4 *) hcp)[ks * HMR + LO + (t & 7)];   // inside the buffer; used by block 0 only
+        if (ij) q[ks] = ((AE_GL const float4 *) hcp)[ks * HMR + LO + (t & 7)];
     }
     auto li_row = [&](const float4 * pp, float * v) {
 #pragma unroll
@@ -749,15 +749,15 @@ __device__ AE_PH void attn_prep(int nt, const LayerD & l, int pos0) {
 // [8 lane, 8 lane + 8) for every token; token n sees positions <= pos0 + n. The position loop loads the K and V rows
 // of U positions before using any (one memory latency per U positions). Partials [token][head][split][2 + HD]; the
 // last split of a kv head to finish merges its heads (no extra grid barrier).
-__device__ __forceinline__ int attn_ns(int npos, int nkv, int cap) {   // splits per kv head: >= ~48 positions each
-    return max(1, min(min(cap, (int) VG / nkv), (npos + 47) / 48));
+__device__ __forceinline__ int attn_ns(int npos, int nkv, int cap) {   // splits per kv head: >= ~16 positions each
+    return max(1, min(min(cap, (int) VG / nkv), (npos + 15) / 16));
 }
 constexpr int PS = HD + 4;   // partial of one (token, head, split): acc[HD] | max | sum | 2 pad (16-byte rows)
 
 template <int N, int TK, int TV>
 __device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, int gg, int sp, int NS) {
     AE_G;
-    constexpr int PL = 8, U = N == 1 ? 4 : 2;
+    constexpr int PL = 8, U = 4;
     const int nkv = g.n_kv, gq = g.n_head / nkv;
     const int npos = pos0 + nt, per = (npos + NS - 1) / NS;
     const int lane = tid() & 31, w = tid() >> 5, h = gg * gq + w;
@@ -773,24 +773,31 @@ __device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, in
     }
     const uint8_t * kbase = l.kc + (size_t) gg * kb, * vbase = l.vc + (size_t) gg * vb;
     const size_t kst = (size_t) nkv * kb, vst = (size_t) nkv * vb;
-    // K and V rows of U positions, loaded one group ahead (positions past p1 re-read row p1 - 1 and are masked)
-    KVR kr[U], vr[U];
-    auto fetch = [&](int p) {
-#pragma unroll
-        for (int j = 0; j < U; ++j) {
-            const int pj = max(0, min(p + j, p1 - 1));
-            kr[j] = kv_ld<TK>(kbase + (size_t) pj * kst, lane);
-            vr[j] = kv_ld<TV>(vbase + (size_t) pj * vst, lane);
-        }
-    };
-    fetch(p0);
+    // Waves 0..3 cooperatively load+decode K for U positions, waves 4..7 load+decode V into bank-conflict-free LDS
+    // (8x fewer global KV loads/dequants per block, keeping all 8 query heads sharing one decode pass).
     int dk = 0;
     for (int p = p0; p < p1; p += U) {
-        if (dead_every(dk)) break;
-        float kv[U][PL], vv[U][PL];
+        if ((++dk & 63) == 0) {
+            if (tid() == 0) s.last = dead() ? 1 : 0;
+            __syncthreads();
+            if (s.last) break;
+        }
+        if (w < U) {
+            const int j = w, pj = max(0, min(p + j, p1 - 1));
+            const KVR kr = kv_ld<TK>(kbase + (size_t) pj * kst, lane);
+            float tmp[PL];
+            kv_dec<TK>(kr, lane, tmp);
 #pragma unroll
-        for (int j = 0; j < U; ++j) { kv_dec<TK>(kr[j], lane, kv[j]); kv_dec<TV>(vr[j], lane, vv[j]); }
-        fetch(p + U);
+            for (int i = 0; i < PL; ++i) s.akv.k[j][i][lane] = tmp[i];
+        } else {
+            const int j = w - U, pj = max(0, min(p + j, p1 - 1));
+            const KVR vr = kv_ld<TV>(vbase + (size_t) pj * vst, lane);
+            float tmp[PL];
+            kv_dec<TV>(vr, lane, tmp);
+#pragma unroll
+            for (int i = 0; i < PL; ++i) s.akv.v[j][i][lane] = tmp[i];
+        }
+        __syncthreads();
         float sc[N][U];
 #pragma unroll
         for (int j = 0; j < U; ++j)
@@ -798,7 +805,7 @@ __device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, in
             for (int n = 0; n < N; ++n) {
                 float a = 0.f;
 #pragma unroll
-                for (int i = 0; i < PL; ++i) a += q[n][i] * kv[j][i];
+                for (int i = 0; i < PL; ++i) a += q[n][i] * s.akv.k[j][i][lane];
                 sc[n][j] = dsum<32>(a);
             }
 #pragma unroll
@@ -817,11 +824,12 @@ __device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, in
             for (int i = 0; i < PL; ++i) {
                 float a = acc[n][i] * c0;
 #pragma unroll
-                for (int j = 0; j < U; ++j) a += e[j] * vv[j][i];
+                for (int j = 0; j < U; ++j) a += e[j] * s.akv.v[j][i][lane];
                 acc[n][i] = a;
             }
             m[n] = mx;
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int n = 0; n < N; ++n) {
@@ -1393,19 +1401,19 @@ __device__ __forceinline__ void st_h4(AE_GL __half * dst, const float * v) {
     *(AE_GL uint2 *) dst = pk.u;
 }
 
-// staging from a value functor: val(n, b, v) gives values [32 b, 32 b + 32) of token n
-template <class VF> __device__ __forceinline__ void stage8v(VF && val, int K, int nt) {
+// staging from a coalesced float4 functor: val4(n, b, sub) returns values [32 b + 4 sub .. +3) of token n
+template <class VF4> __device__ __forceinline__ void stage8v4(VF4 && val4, int K, int nt) {
     __syncthreads();   // a previous matvec's threads may still read s.xq
     const int nb = K >> 5;
-    for (int i = tid(); i < nt * nb; i += NT) {
-        const int n = i / nb, b = i - n * nb;
-        float v[32];
-        val(n, b, v);
-        int q[8]; float d, sm;
-        quant32(v, q, d, sm);
-        int4 * o = (int4 *) (s.xq + n * K + 32 * b);
-        o[0] = make_int4(q[0], q[1], q[2], q[3]); o[1] = make_int4(q[4], q[5], q[6], q[7]);
-        s.xds[n * nb + b] = make_float2(d, sm);
+    const int tot = nt * nb * 8;
+    for (int i = tid(); i < tot; i += NT) {
+        const int sub = i & 7, blk = i >> 3, n = blk / nb, b = blk - n * nb;
+        const float4 f = val4(n, b, sub);
+        const float am = dmax<8>(fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+        const float sm = dsum<8>((f.x + f.y) + (f.z + f.w));
+        const float id = am > 0.f ? 127.0f / am : 0.f;
+        ((int *) (s.xq + n * K + 32 * b))[sub] = pack4(f.x * id, f.y * id, f.z * id, f.w * id);
+        if (sub == 0) s.xds[n * nb + b] = make_float2(am * (1.0f / 127.0f), sm);
     }
     __syncthreads();
 }
@@ -1415,14 +1423,18 @@ template <int N, class OUT> __device__ __forceinline__ void dmv(int nt, const Ma
     ldxn<N>(nt, E, tid() % 32, x);
     mv8<32, N>(m, x, out);
 }
-// 1 / rms of nt (<= 4) rows of E values (xv(n, d): value d of row n); every thread gets all of them
-template <class XV> __device__ __forceinline__ void rms4(XV && xv, int nt, float eps, float * inv) {
+__device__ __forceinline__ float4 f4add(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+// 1 / rms of nt (<= 4) rows of E values using coalesced float4 loads (xv4(n, d4): float4 d4 of row n)
+template <class XV4> __device__ __forceinline__ void rms4_f4(XV4 && xv4, int nt, float eps, float * inv) {
     float v[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
         if (n < nt) {
             float a = 0.f;
-            for (int d = tid(); d < E; d += NT) { const float u = xv(n, d); a += u * u; }
+            for (int d4 = tid(); d4 < E / 4; d4 += NT) {
+                const float4 u = xv4(n, d4);
+                a += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
+            }
             v[n] = a;
         }
     }
@@ -1430,14 +1442,20 @@ template <class XV> __device__ __forceinline__ void rms4(XV && xv, int nt, float
 #pragma unroll
     for (int n = 0; n < 4; ++n) inv[n] = rsqrtf(v[n] / E + eps);
 }
-// block conv (kernel 2, channel groups of 16), one side: sum over the taps of (dyn[t][d/16 + 128 tap + 256 side] +
-// base[d + 2048 tap + 4096 side]) * x[t - tap][d], x[-1] = 0 (llama.cpp build_dflash2_conv)
-__device__ __forceinline__ float dconv(AE_GL const float * x, AE_GL const float * dyn, AE_GL const float * base, int side, int t, int d) {
-    const int gi = d >> 4;
+// vectorized block conv over 4 consecutive channels [4 d4 .. 4 d4 + 3] (all share group d4 >> 2)
+__device__ __forceinline__ float4 dconv4(AE_GL const float * x, AE_GL const float * dyn, AE_GL const float * base, int side, int t, int d4) {
+    const int gi = d4 >> 2;
     AE_GL const float * dy = dyn + t * df::DYN + 256 * side;
-    AE_GL const float * bs = base + 4096 * side;
-    float r = (dy[gi] + bs[d]) * x[t * E + d];
-    if (t > 0) r += (dy[128 + gi] + bs[2048 + d]) * x[(t - 1) * E + d];
+    const float4 bs0 = ((AE_GL const float4 *) (base + 4096 * side))[d4];
+    const float4 x0 = ((AE_GL const float4 *) (x + t * E))[d4];
+    const float c0 = dy[gi];
+    float4 r = make_float4((c0 + bs0.x) * x0.x, (c0 + bs0.y) * x0.y, (c0 + bs0.z) * x0.z, (c0 + bs0.w) * x0.w);
+    if (t > 0) {
+        const float4 bs1 = ((AE_GL const float4 *) (base + 4096 * side + 2048))[d4];
+        const float4 x1 = ((AE_GL const float4 *) (x + (t - 1) * E))[d4];
+        const float c1 = dy[128 + gi];
+        r.x += (c1 + bs1.x) * x1.x; r.y += (c1 + bs1.y) * x1.y; r.z += (c1 + bs1.z) * x1.z; r.w += (c1 + bs1.w) * x1.w;
+    }
     return r;
 }
 // NEOX rope over a 128-value head held as 4 values per lane (lane l: values 4l .. 4l + 3; pairs (i, i + 64))
@@ -1452,10 +1470,10 @@ __device__ __forceinline__ void rope128(float * v, int lane, int pos, float base
         v[j] = hi ? o * sn + v[j] * cs : v[j] * cs - o * sn;
     }
 }
-// a layer's input: the block embeddings (layer 0) or the previous layer's ffn conv (side 1) plus its residual
-__device__ __forceinline__ float d_xin(const DGlob & D, int l, int n, int d) {
-    if (l == 0) return D.x0[n * E + d];
-    return dconv(D.fo, D.dyn2, D.L[l - 1].conv_f_base, 1, n, d) + D.finp[n * E + d];
+// a layer's input (float4): the block embeddings (layer 0) or the previous layer's ffn conv (side 1) plus its residual
+__device__ __forceinline__ float4 d_xin4(const DGlob & D, int l, int n, int d4) {
+    if (l == 0) return ((AE_GL const float4 *) (D.x0 + n * E))[d4];
+    return f4add(dconv4(D.fo, D.dyn2, D.L[l - 1].conv_f_base, 1, n, d4), ((AE_GL const float4 *) (D.finp + n * E))[d4]);
 }
 
 // ---- injection: g = rmsnorm(fc . features) * enc_norm; per layer k = rope(k_norm(wk g)), v = wv g into the ring
@@ -1468,7 +1486,9 @@ template <int N> __device__ AE_PH void d_inj_fc(int ni, int ip, int nb) {
     for (int k = 0; k < df::NTAP; ++k) {
         if (ni == 0) break;
         AE_GL const float * f0 = D.feat + k * E;
-        stage8v([&](int n, int b, float * v) { ld32(f0 + (size_t) ((ip + n) & (df::FR - 1)) * (df::NTAP * E) + 32 * b, v); }, E, ni);
+        stage8v4([&](int n, int b, int sub) {
+            return ((AE_GL const float4 *) (f0 + (size_t) ((ip + n) & (df::FR - 1)) * (df::NTAP * E) + 32 * b))[sub];
+        }, E, ni);
         dmv<N>(ni, D.fc[k], [&](int n, int r, float v, int) {
             if (n < ni) { AE_GL float * y = D.ginj + n * E + r; *y = k ? *y + v : v; } });
     }
@@ -1476,13 +1496,12 @@ template <int N> __device__ AE_PH void d_inj_fc(int ni, int ip, int nb) {
 template <int N> __device__ AE_PH void d_inj_kv(int ni) {
     AE_D;
     float inv[4];
-    rms4([&](int n, int d) { return D.ginj[n * E + d]; }, ni, D.eps, inv);
-    stage8v([&](int n, int b, float * v) {
+    rms4_f4([&](int n, int d4) { return ((AE_GL const float4 *) (D.ginj + n * E))[d4]; }, ni, D.eps, inv);
+    stage8v4([&](int n, int b, int sub) {
         const float iv = sel4(inv, n);
-        float w[32];
-        ld32(D.ginj + n * E + 32 * b, v); ld32(D.enc_norm + 32 * b, w);
-#pragma unroll
-        for (int j = 0; j < 32; ++j) v[j] *= iv * w[j];
+        const float4 f = ((AE_GL const float4 *) (D.ginj + n * E + 32 * b))[sub];
+        const float4 w = ((AE_GL const float4 *) (D.enc_norm + 32 * b))[sub];
+        return make_float4(f.x * iv * w.x, f.y * iv * w.y, f.z * iv * w.z, f.w * iv * w.w);
     }, E, ni);
     dmv<N>(ni, D.inj_kv, [&](int n, int r, float v, int) { if (n < ni) D.kvraw[n * (df::NL * 4 * df::HD) + r] = v; });
 }
@@ -1510,22 +1529,23 @@ __device__ AE_PH void d_inj_store(int ni, int ip) {
 template <int N> __device__ AE_PH void d_attn_in(int nb, int l) {   // attention norm, conv projection
     AE_D; const DLayer & L = D.L[l];
     float inv[4];
-    rms4([&](int n, int d) { return d_xin(D, l, n, d); }, nb, D.eps, inv);
+    rms4_f4([&](int n, int d4) { return d_xin4(D, l, n, d4); }, nb, D.eps, inv);
     const bool wr = bid() == 0;
-    stage8v([&](int n, int b, float * v) {
+    stage8v4([&](int n, int b, int sub) {
         const float iv = sel4(inv, n);
-        for (int j = 0; j < 32; ++j) {
-            const int d = 32 * b + j; const float x = d_xin(D, l, n, d);
-            v[j] = x * iv * L.attn_norm[d];
-            if (wr) { D.x[n * E + d] = x; D.xn[n * E + d] = v[j]; }
-        }
+        const int d4 = 8 * b + sub;
+        const float4 x = d_xin4(D, l, n, d4);
+        const float4 w = ((AE_GL const float4 *) L.attn_norm)[d4];
+        const float4 o = make_float4(x.x * iv * w.x, x.y * iv * w.y, x.z * iv * w.z, x.w * iv * w.w);
+        if (wr) { ((AE_GL float4 *) (D.x + n * E))[d4] = x; ((AE_GL float4 *) (D.xn + n * E))[d4] = o; }
+        return o;
     }, E, nb);
     dmv<N>(nb, L.conv_a, [&](int n, int r, float v, int) { if (n < nb) D.dyn[n * df::DYN + r] = v; });
 }
 template <int N> __device__ AE_PH void d_qkv(int nb, int l) {     // conv (side 0), q / k / v
     AE_D; const DLayer & L = D.L[l];
-    stage8v([&](int n, int b, float * v) {
-        for (int j = 0; j < 32; ++j) v[j] = dconv(D.xn, D.dyn, L.conv_a_base, 0, n, 32 * b + j);
+    stage8v4([&](int n, int b, int sub) {
+        return dconv4(D.xn, D.dyn, L.conv_a_base, 0, n, 8 * b + sub);
     }, E, nb);
     dmv<N>(nb, L.wqkv, [&](int n, int r, float v, int) { if (n < nb) D.qkv[n * df::QKV + r] = v; });
 }
@@ -1633,40 +1653,44 @@ __device__ AE_PH void d_amerge(int nb, int ns) {   // one wave per (token, head)
 }
 template <int N> __device__ AE_PH void d_wo(int nb, int l) {
     AE_D; const DLayer & L = D.L[l];
-    stage8v([&](int n, int b, float * v) { ld32(D.att + n * E + 32 * b, v); }, E, nb);
+    stage8v4([&](int n, int b, int sub) {
+        return ((AE_GL const float4 *) (D.att + n * E + 32 * b))[sub];
+    }, E, nb);
     dmv<N>(nb, L.wo, [&](int n, int r, float v, int) { if (n < nb) D.cur[n * E + r] = v; });
 }
 template <int N> __device__ AE_PH void d_ffn_in(int nb, int l) {   // conv (side 1) + residual, ffn norm, conv projection
     AE_D; const DLayer & L = D.L[l];
-    auto fin = [&](int n, int d) { return dconv(D.cur, D.dyn, L.conv_a_base, 1, n, d) + D.x[n * E + d]; };
+    auto fin4 = [&](int n, int d4) {
+        return f4add(dconv4(D.cur, D.dyn, L.conv_a_base, 1, n, d4), ((AE_GL const float4 *) (D.x + n * E))[d4]);
+    };
     float inv[4];
-    rms4(fin, nb, D.eps, inv);
+    rms4_f4(fin4, nb, D.eps, inv);
     const bool wr = bid() == 0;
-    stage8v([&](int n, int b, float * v) {
+    stage8v4([&](int n, int b, int sub) {
         const float iv = sel4(inv, n);
-        for (int j = 0; j < 32; ++j) {
-            const int d = 32 * b + j; const float x = fin(n, d);
-            v[j] = x * iv * L.ffn_norm[d];
-            if (wr) { D.finp[n * E + d] = x; D.xn[n * E + d] = v[j]; }
-        }
+        const int d4 = 8 * b + sub;
+        const float4 x = fin4(n, d4);
+        const float4 w = ((AE_GL const float4 *) L.ffn_norm)[d4];
+        const float4 o = make_float4(x.x * iv * w.x, x.y * iv * w.y, x.z * iv * w.z, x.w * iv * w.w);
+        if (wr) { ((AE_GL float4 *) (D.finp + n * E))[d4] = x; ((AE_GL float4 *) (D.xn + n * E))[d4] = o; }
+        return o;
     }, E, nb);
     dmv<N>(nb, L.conv_f, [&](int n, int r, float v, int) { if (n < nb) D.dyn2[n * df::DYN + r] = v; });
 }
 template <int N> __device__ AE_PH void d_gu(int nb, int l) {   // conv (side 0), gate | up
     AE_D; const DLayer & L = D.L[l];
-    stage8v([&](int n, int b, float * v) {
-        for (int j = 0; j < 32; ++j) v[j] = dconv(D.xn, D.dyn2, L.conv_f_base, 0, n, 32 * b + j);
+    stage8v4([&](int n, int b, int sub) {
+        return dconv4(D.xn, D.dyn2, L.conv_f_base, 0, n, 8 * b + sub);
     }, E, nb);
     dmv<N>(nb, L.wgu, [&](int n, int r, float v, int) { if (n < nb) D.gu[n * (2 * df::FF) + r] = v; });
 }
 template <int N> __device__ AE_PH void d_down(int nb, int l) {   // silu(gate) * up, down (three column chunks)
     AE_D; const DLayer & L = D.L[l];
     for (int k = 0; k < 3; ++k) {
-        stage8v([&](int n, int b, float * v) {
-            float u[32];
-            ld32(D.gu + n * (2 * df::FF) + 2048 * k + 32 * b, v); ld32(D.gu + n * (2 * df::FF) + df::FF + 2048 * k + 32 * b, u);
-#pragma unroll
-            for (int j = 0; j < 32; ++j) v[j] = silu(v[j]) * u[j];
+        stage8v4([&](int n, int b, int sub) {
+            const float4 gv = ((AE_GL const float4 *) (D.gu + n * (2 * df::FF) + 2048 * k + 32 * b))[sub];
+            const float4 uv = ((AE_GL const float4 *) (D.gu + n * (2 * df::FF) + df::FF + 2048 * k + 32 * b))[sub];
+            return make_float4(silu(gv.x) * uv.x, silu(gv.y) * uv.y, silu(gv.z) * uv.z, silu(gv.w) * uv.w);
         }, E, nb);
         dmv<N>(nb, L.down[k], [&](int n, int r, float v, int) {
             if (n < nb) { AE_GL float * y = D.fo + n * E + r; *y = k ? *y + v : v; } });
@@ -1677,10 +1701,13 @@ template <int N> __device__ AE_PH void d_down(int nb, int l) {   // silu(gate) *
 template <int N> __device__ AE_PH void d_head(int nt) {
     AE_D;
     float inv[4];
-    rms4([&](int n, int d) { return d_xin(D, df::NL, n + 1, d); }, nt, D.eps, inv);
-    stage8v([&](int n, int b, float * v) {
+    rms4_f4([&](int n, int d4) { return d_xin4(D, df::NL, n + 1, d4); }, nt, D.eps, inv);
+    stage8v4([&](int n, int b, int sub) {
         const float iv = sel4(inv, n);
-        for (int j = 0; j < 32; ++j) { const int d = 32 * b + j; v[j] = d_xin(D, df::NL, n + 1, d) * iv * D.out_norm[d]; }
+        const int d4 = 8 * b + sub;
+        const float4 x = d_xin4(D, df::NL, n + 1, d4);
+        const float4 w = ((AE_GL const float4 *) D.out_norm)[d4];
+        return make_float4(x.x * iv * w.x, x.y * iv * w.y, x.z * iv * w.z, x.w * iv * w.w);
     }, E, nt);
     XQ x[N];
     ldxn<N>(nt, E, tid() % 32, x);

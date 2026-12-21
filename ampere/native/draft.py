@@ -161,3 +161,41 @@ class DFlash2Draft:
 
     def feedback(self, proposed, accepted):
         self.proposed += proposed; self.accepted += accepted
+
+
+class HybridDraft:
+    """High-confidence prompt-lookup n-gram drafts first (skipping DFlash2's draft_kernel launch on repetitive text),
+    falling back to DFlash2 whenever there is no match, acceptance drops, or max_skip tokens pass without a draft sync."""
+
+    def __init__(self, dflash2, ngram=None, min_p=0.70, alpha=0.20, prior=0.85, max_skip=48):
+        self.dflash2 = dflash2
+        self.ngram = ngram if ngram is not None else NgramDraft(n_max=6, n_min=4, max_draft=dflash2.n_max)
+        self.min_p, self.alpha, self.prior, self.max_skip = min_p, alpha, prior, max_skip
+        self.p = {}
+        self.last_src = None
+        self.last_n = 0
+        self.since_sync = 0
+        self.n_max = dflash2.n_max
+
+    def __call__(self, hist):
+        # Always advance the incremental n-gram index so future repetitive turns are caught immediately.
+        d = self.ngram(hist)
+        n = getattr(self.ngram, "last_n", 0)
+        if d and self.since_sync < self.max_skip and self.p.get(n, self.prior) >= self.min_p:
+            self.last_src = "ngram"
+            self.last_n = n
+            return d[:self.n_max]
+        self.last_src = "dflash2"
+        self.since_sync = 0
+        return self.dflash2(hist)
+
+    def feedback(self, proposed, accepted):
+        if self.last_src == "ngram" and proposed > 0:
+            tries = min(proposed, accepted + 1)
+            obs = accepted / tries
+            p = self.p.get(self.last_n, self.prior)
+            self.p[self.last_n] = p + self.alpha * (obs - p)
+            self.since_sync += 1 + accepted
+        elif self.last_src == "dflash2":
+            self.dflash2.feedback(proposed, accepted)
+        self.last_src = None

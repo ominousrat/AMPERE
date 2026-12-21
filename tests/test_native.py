@@ -585,3 +585,57 @@ class TestMultiUserScheduler(unittest.TestCase):
         finally:
             sched2.stop(timeout=5.0)
         self.assertNotIn("slot        total:", buf2.getvalue())
+
+
+class TestHybridDraft(unittest.TestCase):
+    def _make(self, **kw):
+        from ampere.native.draft import HybridDraft
+        calls = []
+        class FakeDF:
+            n_max = 3
+            def __init__(self): self.fb = []
+            def __call__(self, hist):
+                calls.append(len(hist))
+                return [42, 43]
+            def feedback(self, prop, acc):
+                self.fb.append((prop, acc))
+        df = FakeDF()
+        return HybridDraft(df, **kw), df, calls
+
+    def test_uses_ngram_and_skips_dflash2_on_match(self):
+        h, df, calls = self._make()
+        seq = [1, 2, 3, 4, 10, 11, 12, 99, 1, 2, 3, 4]
+        d = h(seq)
+        self.assertEqual(d, [10, 11, 12])
+        self.assertEqual(calls, [])
+        h.feedback(3, 3)
+        self.assertEqual(df.fb, [])
+
+    def test_falls_back_to_dflash2_without_match(self):
+        h, df, calls = self._make()
+        d = h([1, 2, 3, 4, 5, 6])
+        self.assertEqual(d, [42, 43])
+        self.assertEqual(calls, [6])
+        h.feedback(2, 1)
+        self.assertEqual(df.fb, [(2, 1)])
+
+    def test_backs_off_after_rejections(self):
+        h, df, calls = self._make(min_p=0.70, alpha=0.25, prior=0.85)
+        seq = [1, 2, 3, 4, 10, 11, 12, 99, 1, 2, 3, 4]
+        for _ in range(5):
+            d = h(seq)
+            if h.last_src == "ngram":
+                h.feedback(len(d), 0)
+        self.assertGreater(len(calls), 0)
+        d = h(seq)
+        self.assertEqual(d, [42, 43])
+
+    def test_forces_dflash2_sync_at_max_skip(self):
+        h, df, calls = self._make(max_skip=4)
+        seq = [1, 2, 3, 4, 10, 11, 12, 99, 1, 2, 3, 4]
+        self.assertEqual(h(seq), [10, 11, 12])
+        h.feedback(3, 3)   # since_sync = 4
+        self.assertEqual(h(seq), [42, 43])
+        self.assertEqual(len(calls), 1)
+        h.feedback(2, 2)
+        self.assertEqual(h.since_sync, 0)
