@@ -12,12 +12,12 @@ using namespace k;
 #define HC(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, hipGetErrorString(e_)); exit(1); } } while (0)
 constexpr int HD = 256, G = 8, PS = HD + 4;
 
-__shared__ mattn::Scratch g_s;
+__shared__ mattn::Scratch8 g_s;
 
 template <int N, int TK, int TV>
 __global__ __launch_bounds__(256) void kern(int nt, int pos0, int p0, int p1, const float * q, const uint8_t * kc, const uint8_t * vc, float * out) {
     const unsigned kb = kv_row_bytes(TK), vb = kv_row_bytes(TV);
-    mattn::attn<N, TK, TV>(nt, pos0, p0, p1, [] () -> mattn::Scratch & { return g_s; },
+    mattn::attn<N, TK, TV>(nt, pos0, p0, p1, [] () -> mattn::Scratch8 & { return g_s; },
         [&](int n, int h) { return q + ((size_t) n * G + h) * HD; },
         [&](int p) { return kc + (size_t) p * kb; }, [&](int p) { return vc + (size_t) p * vb; },
         [&](int n, int h) { return out + ((size_t) n * G + h) * PS; }, [] { return false; });
@@ -121,7 +121,7 @@ template <int N>
 __global__ __launch_bounds__(256) void kern_grid(int nt, int pos0, int NS, const float * q, const uint8_t * kc, const uint8_t * vc, float * out) {
     const int gg = blockIdx.x / NS, sp = blockIdx.x % NS, npos = pos0 + nt, per = (npos + NS - 1) / NS;
     const int p0 = sp * per, p1 = min(npos, p0 + per);
-    mattn::attn<N, KV_Q8, KV_Q4>(nt, pos0, p0, p1, [] () -> mattn::Scratch & { return g_s; },
+    mattn::attn<N, KV_Q8, KV_Q4>(nt, pos0, p0, p1, [] () -> mattn::Scratch8 & { return g_s; },
         [&](int n, int h) { return q + (((size_t) n * 2 + gg) * G + h) * HD; },
         [&](int p) { return kc + ((size_t) p * 2 + gg) * 272; }, [&](int p) { return vc + ((size_t) p * 2 + gg) * 144; },
         [&](int n, int h) { return out + ((((size_t) n * 2 + gg) * G + h) * NS + sp) * PS; }, [] { return false; });
@@ -130,11 +130,15 @@ static void timing(int npos) {
     uint8_t * kc, * vc; float * q, * out;
     HC(hipMalloc(&kc, (size_t) npos * 2 * 272)); HC(hipMalloc(&vc, (size_t) npos * 2 * 144));
     HC(hipMemset(kc, 0x11, (size_t) npos * 2 * 272)); HC(hipMemset(vc, 0x11, (size_t) npos * 2 * 144));
-    HC(hipMalloc(&q, 4 * 2 * G * HD * 4)); HC(hipMemset(q, 0, 4 * 2 * G * HD * 4)); HC(hipMalloc(&out, 4 * 2 * G * 20 * PS * 4));
+    HC(hipMalloc(&q, 8 * 2 * G * HD * 4)); HC(hipMemset(q, 0, 8 * 2 * G * HD * 4)); HC(hipMalloc(&out, 8 * 2 * G * 20 * PS * 4));
     hipEvent_t a, b; HC(hipEventCreate(&a)); HC(hipEventCreate(&b));
-    for (int nt : {1, 4}) {
+    for (int nt : {1, 4, 8}) {
         const int NS = std::max(1, std::min(20, (npos + 15) / 16));
-        auto go = [&] { if (nt == 1) kern_grid<1><<<2 * NS, 256>>>(1, npos - 1, NS, q, kc, vc, out); else kern_grid<4><<<2 * NS, 256>>>(4, npos - 4, NS, q, kc, vc, out); };
+        auto go = [&] {
+            if (nt == 1) kern_grid<1><<<2 * NS, 256>>>(1, npos - 1, NS, q, kc, vc, out);
+            else if (nt == 4) kern_grid<4><<<2 * NS, 256>>>(4, npos - 4, NS, q, kc, vc, out);
+            else kern_grid<8><<<2 * NS, 256>>>(8, npos - 8, NS, q, kc, vc, out);
+        };
         for (int i = 0; i < 3; ++i) go();
         HC(hipEventRecord(a)); for (int i = 0; i < 50; ++i) go(); HC(hipEventRecord(b)); HC(hipEventSynchronize(b));
         float ms; HC(hipEventElapsedTime(&ms, a, b));
@@ -148,6 +152,7 @@ int main(int argc, char ** argv) {
     std::mt19937 rng(1234);
     int nc = 0, bad = 0; double worst = 0;
     bad += cases<1>(rng, nc, worst); bad += cases<2>(rng, nc, worst); bad += cases<3>(rng, nc, worst); bad += cases<4>(rng, nc, worst);
+    bad += cases<8>(rng, nc, worst);
     printf("%d cases, worst relative error %.3g: %s\n", nc, worst, bad ? "FAILED" : "all ok");
     return bad ? 1 : 0;
 }

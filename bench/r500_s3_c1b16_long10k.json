@@ -1,0 +1,233 @@
+{
+ "tag": "s3_c1b16_long",
+ "verify_max": 32,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 78,
+   "tps": 138.57959630529248,
+   "pp_n": 63090,
+   "cached": 0,
+   "prompt_ms": 102974.37434300082,
+   "draft": [
+    61,
+    98
+   ],
+   "launches": {
+    "3": [
+     2,
+     20.51
+    ],
+    "4": [
+     2,
+     22.4
+    ],
+    "6": [
+     1,
+     28.24
+    ],
+    "7": [
+     1,
+     36.91
+    ],
+    "8": [
+     11,
+     29.14
+    ]
+   },
+   "df_launches": 15,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Check whether a string is a palindrome (reads the same forwards and backwards).\n\n    >>> is_palindrome(\"racecar\")\n    True\n    >>> is_palindrome(\"hello\")\n    False\n    \"\"\"\n    s = s.lower()\n    return s == s[::-1]\n```",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 9,
+    "replay_ms": 5.258730030618608
+   },
+   "ngram_p": {
+    "6": 0.68,
+    "4": 0.813
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 179,
+   "tps": 95.19025700602937,
+   "pp_n": 22,
+   "cached": 63058,
+   "prompt_ms": 138.62208899809048,
+   "draft": [
+    111,
+    265
+   ],
+   "launches": {
+    "2": [
+     4,
+     18.95
+    ],
+    "3": [
+     14,
+     20.48
+    ],
+    "4": [
+     24,
+     22.89
+    ],
+    "5": [
+     3,
+     26.19
+    ],
+    "6": [
+     3,
+     26.44
+    ],
+    "7": [
+     6,
+     29.76
+    ],
+    "8": [
+     14,
+     28.41
+    ]
+   },
+   "df_launches": 68,
+   "text": "The sky appears blue because of a phenomenon called Rayleigh scattering. When sunlight enters Earth's atmosphere, it collides with gas molecules like nitrogen and oxygen. These molecules scatter light in all directions, but they scatter shorter wavelengths (blue and violet) much more strongly than longer wavelengths (red and yellow).\n\nOur eyes are the final factor. While violet light is actually scattered even more than blue light, human eyes contain photoreceptors that are far more sensitive to blue wavelengths. Our brains interpret this strong blue signal as the dominant color of the sky, while filtering out much of the violet.\n\nThe result is a bright blue dome overhead. This same scattering effect is why sunsets are red: when the sun is low on the horizon, sunlight travels through much more of the atmosphere, so the blue light is scattered away entirely before it reaches your eyes, leaving only the red and orange wavelengths.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 33,
+    "replay_ms": 19.51396193180699
+   },
+   "ngram_p": {
+    "6": 0.68,
+    "4": 0.813
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 209.7020923486735,
+   "pp_n": 452,
+   "cached": 63058,
+   "prompt_ms": 1547.8116950107506,
+   "draft": [
+    377,
+    407
+   ],
+   "launches": {
+    "8": [
+     24,
+     30.35
+    ],
+    "20": [
+     1,
+     102.9
+    ],
+    "25": [
+     1,
+     117.97
+    ],
+    "26": [
+     1,
+     119.96
+    ],
+    "27": [
+     1,
+     117.31
+    ],
+    "28": [
+     1,
+     123.34
+    ],
+    "29": [
+     1,
+     130.35
+    ],
+    "30": [
+     1,
+     132.3
+    ],
+    "31": [
+     1,
+     129.14
+    ],
+    "32": [
+     1,
+     137.24
+    ]
+   },
+   "df_launches": 8,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name)\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 9,
+    "ms": 1036.0083309933543,
+    "replays": 3,
+    "replay_ms": 1.8219869962194934
+   },
+   "ngram_p": {
+    "6": 0.68,
+    "4": 0.813,
+    "8": 0.891,
+    "5": 0.88
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 245.87965459552564,
+   "pp_n": 1,
+   "cached": 63509,
+   "prompt_ms": 27.70014099951368,
+   "draft": [
+    359,
+    373
+   ],
+   "launches": {
+    "8": [
+     50,
+     29.37
+    ],
+    "24": [
+     1,
+     104.07
+    ]
+   },
+   "df_launches": 9,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 1,
+    "ms": 96.29692899761721,
+    "replays": 3,
+    "replay_ms": 1.6878250025911257
+   },
+   "ngram_p": {
+    "6": 0.68,
+    "4": 0.813,
+    "8": 0.96,
+    "5": 0.904
+   },
+   "probes": 0
+  }
+ ],
+ "cost_ms": {
+  "2": 19.3,
+  "3": 20.65,
+  "4": 22.58,
+  "5": 26.59,
+  "6": 27.74,
+  "7": 33.33,
+  "8": 29.1,
+  "20": 102.9,
+  "24": 104.07,
+  "25": 117.97,
+  "26": 119.96,
+  "27": 117.31,
+  "28": 123.34,
+  "29": 130.35,
+  "30": 132.3,
+  "31": 129.14,
+  "32": 137.24
+ }
+}

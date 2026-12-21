@@ -8,7 +8,7 @@ import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft
+from ampere.native.draft import AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator, Result
 from ampere.native.gpumon import GpuMonitor
@@ -385,7 +385,7 @@ class Model:
             if dflash2:
                 df = DFlash2Draft(self.eng, dflash2_n_max)
                 return HybridDraft(df, max_draft=vmax - 1) if spec_ngram else df
-            return AdaptiveDraft(NgramDraft(max_draft=max(3, vmax - 1)), k_max=max(3, vmax - 1)) if spec_ngram else None
+            return AdaptiveDraft(SamDraft(n_min=2, max_draft=max(3, vmax - 1)), k_max=max(3, vmax - 1)) if spec_ngram else None
         self.n_slots = max(1, int(getattr(self.eng, "n_slots", 1)))
         shared_cost = LaunchCost(vmax)
         im_start = self.tok.id("<|im_start|>")

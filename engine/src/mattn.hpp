@@ -20,26 +20,33 @@ constexpr int HD = 256, G = 8, U = 16, LDK = HD + 8, LDP = U + 8;
 typedef _Float16 h8 __attribute__((ext_vector_type(8)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 
-struct Scratch {   // 26.4 KiB
+template <int MAX_N>
+struct ScratchT {   // 26.4 KiB (MAX_N=4) / 28.0 KiB (MAX_N=8)
     alignas(16) _Float16 k[U][LDK];   // K tile [position][dim]
     alignas(16) _Float16 v[U][LDK];   // V tile [position][dim]
     float sp[8][16 * 16];        // QK partial tiles, one per wave [row][position]
-    alignas(16) _Float16 p[32][LDP];  // probabilities [row][position]
-    float c[32];                 // per-row rescale of O for this tile
+    alignas(16) _Float16 p[8 * MAX_N][LDP];  // probabilities [row][position]
+    float c[8 * MAX_N];          // per-row rescale of O for this tile
     int stop;
 };
+using Scratch = ScratchT<4>;
+using Scratch8 = ScratchT<8>;
 
 __device__ __forceinline__ float xsh8(float v, int m) { return __shfl_xor(v, m, 32); }
 
 // SM: returns the Scratch in LDS (a file-scope __shared__ object, so the accesses stay LDS instructions)
 // QROW(n, h) -> const float *: token n's query of head h (HD values); KROW(pos) / VROW(pos) -> const uint8_t *: the cache
 // rows of this kv head; OUT(n, h) -> float *: the partial (HD values, max, sum); STOP() -> bool: block-uniform abort
-// (polled every 64 tiles)
+// (polled every 64 tiles). Optional anc_mask[N]: when non-null, cache positions p >= pos0 are visible to token sn iff
+// bit (p - pos0) is set in anc_mask[sn] (all prefix positions p < pos0 remain visible).
+// Optional sel_pos[n_sel]: when non-null, [p0, p1) indexes into sel_pos[] (QSA top-2048 sparse positions).
 template <int N, int TK, int TV, class SM, class QR, class KR, class VR, class OUT, class ST>
-__device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm, QR && qrow, KR && krow, VR && vrow, OUT && out, ST && stop) {
-    static_assert(N >= 1 && N <= 4, "up to 4 tokens");
+__device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm, QR && qrow, KR && krow, VR && vrow, OUT && out, ST && stop,
+                                     const unsigned * anc_mask = nullptr, const int * sel_pos = nullptr) {
+    static_assert(N == 1 || N == 2 || N == 3 || N == 4 || N == 8, "N must be 1..4 or 8");
     constexpr int R = 8 * N, RT = (R + 15) / 16, WPT = 8 / RT, KSW = 16 / WPT, CT = 16 / WPT;
-    Scratch & S = sm();
+    constexpr int SP = R > 32 ? 2 : 1;
+    auto & S = sm();
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int l16 = lane & 15, kh8 = (lane >> 4) * 8;
     const int rt = w % RT, kg = w / RT;   // QK / PV: this wave's row tile and its share (head-dim steps / column tiles)
@@ -63,10 +70,17 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
     f8 o[CT];
 #pragma unroll
     for (int c = 0; c < CT; ++c) o[c] = (f8) {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    // softmax thread: row sr, positions 2 sc .. +1 (8 threads per row; rows >= R idle)
-    const int sr = tid >> 3, sc2 = 2 * (tid & 7), sn = sr >> 3;
-    const bool srow = sr < R && sn < nt;
-    float m = -FLT_MAX, l = 0.f;
+    // softmax thread: row sr = (tid >> 3) + 32*sp, positions 2 sc .. +1 (8 threads per row; rows >= R idle)
+    const int sr0 = tid >> 3, sc2 = 2 * (tid & 7);
+    float m[SP], l[SP];
+    unsigned amask[SP];
+#pragma unroll
+    for (int sp = 0; sp < SP; ++sp) {
+        m[sp] = -FLT_MAX; l[sp] = 0.f;
+        const int sn = (sr0 + 32 * sp) >> 3;
+        amask[sp] = (anc_mask && sn < nt) ? anc_mask[sn] : 0u;
+    }
+    const bool tree = anc_mask != nullptr;
     // decode: waves 0..3 own K rows 4 w .. +3, waves 4..7 V rows 4 (w - 4) .. +3 of the tile
     const bool isk = w < 4;
     const int dr = 4 * (w & 3);
@@ -76,7 +90,8 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
     auto issue = [&](int p, KVR (&raw)[4]) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int pj = max(p0, min(p + dr + j, p1 - 1));
+            const int idx = max(p0, min(p + dr + j, p1 - 1));
+            const int pj = sel_pos ? sel_pos[idx] : idx;
             if (isk) raw[j] = kv_ld<TK>(krow(pj), lane);
             else raw[j] = kv_ld<TV>(vrow(pj), lane);
         }
@@ -106,7 +121,10 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
         }
         __syncthreads();
         // softmax: row sr of row tile sr / 16 (partials of waves rt' = sr / 16, kg = 0 .. WPT - 1, in that order)
-        {
+#pragma unroll
+        for (int sp = 0; sp < SP; ++sp) {
+            const int sr = sr0 + 32 * sp, sn = sr >> 3;
+            const bool srow = sr < R && sn < nt;
             const int srt = sr >> 4, rr = sr & 15;
             float s0 = 0.f, s1 = 0.f;
             if (sr < R) {
@@ -116,17 +134,28 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
                     s0 += v.x; s1 += v.y;
                 }
             }
-            const int pa = p + sc2, lim = min(p1 - 1, pos0 + sn);
-            const bool ok0 = srow && pa <= lim, ok1 = srow && pa + 1 <= lim;
+            const int i0 = p + sc2, i1 = i0 + 1;
+            const int pa0 = (sel_pos && i0 < p1) ? sel_pos[i0] : i0;
+            const int pa1 = (sel_pos && i1 < p1) ? sel_pos[i1] : i1;
+            bool ok0, ok1;
+            if (!tree) {
+                const int lim = pos0 + sn;
+                ok0 = srow && i0 < p1 && pa0 <= lim;
+                ok1 = srow && i1 < p1 && pa1 <= lim;
+            } else {
+                const unsigned am = amask[sp];
+                ok0 = srow && i0 < p1 && (pa0 < pos0 || ((am >> (pa0 - pos0)) & 1u) != 0u);
+                ok1 = srow && i1 < p1 && (pa1 < pos0 || ((am >> (pa1 - pos0)) & 1u) != 0u);
+            }
             float mx = fmaxf(ok0 ? s0 : -FLT_MAX, ok1 ? s1 : -FLT_MAX);
             mx = fmaxf(mx, xsh8(mx, 1)); mx = fmaxf(mx, xsh8(mx, 2)); mx = fmaxf(mx, xsh8(mx, 4));
-            const float mn = fmaxf(m, mx);
-            const float c = mn == -FLT_MAX ? 1.f : __expf(m - mn);
+            const float mn = fmaxf(m[sp], mx);
+            const float c = mn == -FLT_MAX ? 1.f : __expf(m[sp] - mn);
             const float e0 = ok0 ? __expf(s0 - mn) : 0.f, e1 = ok1 ? __expf(s1 - mn) : 0.f;
             float es = e0 + e1;
             es += xsh8(es, 1); es += xsh8(es, 2); es += xsh8(es, 4);
-            l = l * c + es; m = mn;
-            if (sr < 32) {
+            l[sp] = l[sp] * c + es; m[sp] = mn;
+            if (sr < 32 * SP) {
                 S.p[sr][sc2] = (_Float16) e0; S.p[sr][sc2 + 1] = (_Float16) e1;
                 if ((tid & 7) == 0) S.c[sr] = c;
             }
@@ -173,7 +202,11 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
             if (r < R && n < nt) out(n, r & 7)[d] = o[c][i];
         }
     }
-    if (srow && (tid & 7) == 0) { const auto po = out(sn, sr & 7); po[HD] = m; po[HD + 1] = l; }
+#pragma unroll
+    for (int sp = 0; sp < SP; ++sp) {
+        const int sr = sr0 + 32 * sp, sn = sr >> 3;
+        if (sr < R && sn < nt && (tid & 7) == 0) { const auto po = out(sn, sr & 7); po[HD] = m[sp]; po[HD + 1] = l[sp]; }
+    }
 }
 
 }  // namespace mattn

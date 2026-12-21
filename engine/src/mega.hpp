@@ -20,23 +20,33 @@ constexpr int HC_MAXR = 264;   // rows of an hc_down (W_di) matrix: low rank 256
 
 struct TabUpd { int layer, expert; unsigned long long base; };
 
-// One launch runs nt <= TMAX consecutive tokens (decode: 1; draft verification: up to TMAX). The recurrent state
-// (GDN conv window, GDN state, PLE history) lives in a ring of NSL slots: token t of a launch reads slot (slot+t) and
-// writes slot (slot+t+1), so after verification keeping m tokens is just slot += m (no copies, nothing to undo).
-constexpr int TMAX = 4, NSL = TMAX + 1;
+// One launch runs nt <= TMAX consecutive tokens in decode() (decode: 1; draft verification: up to TMAX) or
+// nt <= WMAX in decode8() (wide persistent megakernel for 5..8 tokens). The recurrent state (GDN conv window, GDN
+// state, PLE history) lives in a ring of NSL slots: decode() writes slot (slot+t+1) per token; decode8() writes the
+// final state to (slot+1)%NSL and saves compact rollback inputs so partial accept advances only GDN/PLE in ~0.5 ms.
+constexpr int TMAX = 4, NSL = TMAX + 1, WMAX = 8;
+// Qwen4 QSA Lightning Indexer (trained top-2048 block-sparse attention, kpool = 4 -> top-512 pools)
+constexpr int QSA_H = 4, QSA_D = 128, QSA_KPOOL = 4, QSA_TOPP = 512, QSA_RAW = 64;
 
 struct Inputs {        // pinned, device-mapped: written by the host before each step
-    float emb[TMAX][2048];
-    float ple[TMAX][2048];
+    float emb[WMAX][2048];
+    float ple[WMAX][2048];
     int pos;             // position of token 0
     int nt;              // tokens in this launch
     int slot;            // state slot token 0 reads
-    int tok[TMAX];       // out: arg-max after each token (when the head runs)
+    int tok[WMAX];       // out: arg-max after each token (when the head runs)
     int err;
     int n_upd;           // expert-table updates applied at the start of the step
     TabUpd upd[256];
-    int ids[TMAX][64 * 8];   // out: the routed experts of every layer, per token
+    int ids[WMAX][64 * 8];   // out: the routed experts of every layer, per token
     int prog[256];       // debug: the last barrier each block reached
+    // Tree verification topology (used by decode8 when is_tree != 0; topological order parent[n] < n, parent[0] = -1)
+    int is_tree;
+    int parent[WMAX];
+    int depth[WMAX];
+    unsigned anc_mask[WMAX];
+    int8_t conv_src[WMAX][4];   // GDN conv1d source indices in -3..7 (-3..-1 = conv_state[0..2], 0..7 = node x)
+    int8_t ple_src[WMAX][3];    // PLE dilated conv tap indices (< 0: hin[hl + src], >= 0: node xnb[src])
 };
 
 struct MatD { const uint8_t * d; int type, K, rows; unsigned rb; };
@@ -54,6 +64,10 @@ struct LayerD {
     MatS wqkv; MatD wo;
     AE_GL const float * q_norm, * k_norm;
     AE_GL uint8_t * kc, * vc;   // KV cache rows [pos][n_kv] in the g.kv_k / g.kv_v layouts (kv.hpp)
+    MatD idx_qk;                // QSA indexer: [512 q_proj ; 128 k_proj] x 2048 in Q8_0R (rows == 0 when absent)
+    AE_GL const float * idx_qn, * idx_kn;   // [QSA_D] F32 RMSNorm weights
+    AE_GL __half * idx_kp;      // [ctx / QSA_KPOOL][QSA_D] FP16 pooled + normed + rotated indexer keys
+    AE_GL __half * idx_kraw;    // [QSA_RAW][QSA_D] FP16 ring of recent raw indexer keys (pos & (QSA_RAW-1))
     MatD router, sh_gate, sh_up, sh_down;
     int te_gu, te_d; unsigned rbe_gu, rbe_d;
     unsigned e_sg;        // bytes of one expert's gate (= up) slice in this layer: the slot holds gate | up | down
@@ -62,12 +76,15 @@ struct LayerD {
     AE_GL const float * ple_nk, * ple_nq, * ple_nc;
     AE_GL const __half * ple_cw;
     AE_GL float * ple_hist;     // [NSL][(kern-1)*dil][hc*n_embd]
+    AE_GL float * rb_gdn_x;     // decode8 rollback save: [wide_max][nch] (GDN layers)
+    AE_GL float * rb_gdn_ba;    // decode8 rollback save: [wide_max][2*nv] (GDN layers)
     int cap;                    // DFlash2 tap index of this layer's attention-mix output (-1: none)
 };
 
 // DFlash2 block drafter (see launch_draft): shapes of the Qwen4-35B-A3B draft (checked at load)
 namespace df {
 constexpr int NL = 5, NTAP = 5;     // draft layers; target layers whose attention-mix output feeds it
+constexpr int BMAX = 8;             // max draft block tokens (anchor + up to 7 drafts)
 constexpr int FR = 64;              // feature ring: the target's captured features of the last FR positions
 constexpr int RING = 4096;          // draft KV ring in positions (>= window + block)
 constexpr int WIN = 2048;           // sliding window
@@ -80,13 +97,13 @@ constexpr int LAT = TOPK + TOPK * TOPK;   // lattice row: candidate ids | scores
 }
 
 struct DInputs {        // pinned, device-mapped: written by the host before each draft launch
-    float emb[TMAX][2048];   // block token embeddings: the anchor, then masks
-    int n_inj;               // feature-ring positions to inject first (<= TMAX)
-    int inj_pos;             // the first of them
-    int pos;                 // block: position of the anchor
-    int nb;                  // block tokens (anchor + drafts, <= TMAX); 0 = injection only
-    int anchor;              // anchor token (the selector's predecessor of block position 1)
-    float lat[TMAX][df::LAT];   // out: lattice row of block position 1 + t
+    float emb[df::BMAX][2048];   // block token embeddings: the anchor, then masks
+    int n_inj;                   // feature-ring positions to inject first (<= TMAX)
+    int inj_pos;                 // the first of them
+    int pos;                     // block: position of the anchor
+    int nb;                      // block tokens (anchor + drafts, <= df::BMAX); 0 = injection only
+    int anchor;                  // anchor token (the selector's predecessor of block position 1)
+    float lat[df::BMAX][df::LAT]; // out: lattice row of block position 1 + t
 };
 
 struct DLayer {
@@ -122,7 +139,7 @@ struct Glob {
     // per-token scratch: token t's copy of every buffer below (through moe_ids, attn_cnt, amax) is at + t * tsb bytes
     unsigned long long tsb;
     AE_GL float * res0, * res1, * xn, * li_a, * li_f, * li_s, * xm, * big, * gdn_o, * blk_out, * qbuf, * part, * logits_r, * h, * ffn_out,
-          * logits, * ple_kv, * moe_w, * ple_in;
+          * logits, * ple_kv, * moe_w, * ple_in, * idx_buf;
     AE_GL int * moe_ids;
     AE_GL int * attn_cnt;   // [n_kv] split arrivals of the launch so far (zeroed in phase 0; token 0 copy)
     AE_GL unsigned * counts;
@@ -137,13 +154,31 @@ struct Glob {
     unsigned exp_sg;   // bytes of one expert's gate (= up) slice: base, base+sg, base+2sg
     AE_GL unsigned long long * trace;   // AE_TRACE: [2*barrier] = phase, wall clock (block 0)
     AE_GL float * feat;   // DFlash2: the feature ring (DGlob::feat) the layers with cap >= 0 write; null when off
-    AE_GL float * hcp, * hcss;   // hc_down partials: [8 K-slices][HC_MAXR rows][TMAX], sums of r^2 [8][TMAX]
+    AE_GL float * tree_feat;       // decode8 tree verify: temp [WMAX][df::NTAP * 2048] features before accept_tree
+    AE_GL float * hcp, * hcss;     // hc_down partials: [8 K-slices][HC_MAXR rows][TMAX], sums of r^2 [8][TMAX]
+    AE_GL float * hcp8, * hcss8;   // decode8 hc_down partials: [8][HC_MAXR][WMAX], [8][WMAX]
+    AE_GL float * rb_ple_xn;       // decode8 PLE rollback save: [wide_max][hc*n_embd]
+    int save_rb;                   // decode8: save GDN/PLE rollback inputs for partial accept
+    // SERE / MoE-Spec (opt-in via AE_SERE_COLD / AE_MOE_BUDGET): functional top-8 neighbor table + VRAM residency mask
+    AE_GL const uint8_t * sere_sim;    // [n_layer][256][8] top-8 similar expert IDs per expert
+    AE_GL const uint8_t * sere_vram;   // [n_layer][256] 1 if expert is VRAM/overlay-resident, 0 if cold PCIe
+    int sere_cold;                     // 1: reroute cold PCIe experts to best VRAM neighbor in decode8
+    int moe_budget;                    // >0: cap unique routed experts/layer in decode8 (anchor token 0 always kept)
+    // QSA Lightning Indexer scratch (active when qsa_on != 0 and pos0 / QSA_KPOOL > QSA_TOPP)
+    int qsa_on;
+    AE_GL float * idx_scores;          // [ctx / QSA_KPOOL] F32 pool scores
+    AE_GL unsigned * idx_hist;         // [256] coarse exponent histogram
+    AE_GL int * idx_sel;               // [QSA_TOPP * QSA_KPOOL + 64] selected KV positions
+    AE_GL int * idx_nsel;              // [1] count of selected KV positions
 };
 
 void launch_decode(hipStream_t st, const Glob & g, int nblocks);
+void launch_decode8(hipStream_t st, const Glob & g, int nblocks);
 // one draft launch: inject in->n_inj feature-ring positions into the draft KV, then (in->nb > 0) the block forward,
 // the draft head's top-k and the selector lattice (in->lat). Uses g's barrier, deadline and error report.
-void launch_draft(hipStream_t st, const Glob & g, const DGlob & d, int nblocks);
+void launch_draft(hipStream_t st, const Glob & g, const DGlob & d, int nblocks, bool wide8 = false);
 int max_blocks_per_cu();
+int max_draft8_blocks_per_cu();
+int max_decode8_blocks_per_cu();
 
 }  // namespace mk

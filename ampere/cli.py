@@ -31,8 +31,8 @@ def run_native(o, prof, kv):
         if bad:
             print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
     n_max = o.dflash2_n_max or 3
-    if draft and not 1 <= n_max <= 3:
-        print(f"WARNING: the native engine drafts at most 3 tokens per step (--dflash2-n-max {n_max} -> 3)"); n_max = min(max(n_max, 1), 3)
+    if draft and not 1 <= n_max <= 7:
+        print(f"WARNING: the native engine drafts at most 7 tokens per step (--dflash2-n-max {n_max} -> 7)"); n_max = min(max(n_max, 1), 7)
     kv_k = o.kv_type_k or o.kv_type_v; kv_v = o.kv_type_v or o.kv_type_k
     ignored = [k for k, v in pending.items() if v]
     reserve = 2.5 if o.vram_reserve is None else o.vram_reserve

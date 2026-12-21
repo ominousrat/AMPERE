@@ -50,18 +50,136 @@ class NgramDraft:
         return []
 
 
+class SamDraft:
+    """SAM-Decoding (Suffix Automaton) prompt-lookup drafter: O(1) amortized per token, matches arbitrarily long
+    exact suffixes of the history (not capped at n=6) and returns the continuation following the latest occurrence.
+    Bucketed match length `last_n = min(match_len, 8)` integrates directly with HybridDraft / AdaptiveDraft."""
+
+    def __init__(self, n_min=3, max_draft=31, bucket_max=8):
+        self.n_min = n_min
+        self.max_draft = max_draft
+        self.bucket_max = bucket_max
+        self.last_n = 0
+        self.last_len = 0
+        self._reset()
+
+    def _reset(self):
+        self.seq = []
+        self.nxt = [{}]
+        self.link = [-1]
+        self.length = [0]
+        self.endpos = [-1]
+        self.last = 0
+        self.m_state = 0
+        self.m_len = 0
+
+    def _extends(self, hist):
+        s = self.seq
+        if len(hist) < len(s):
+            return False
+        k = min(len(s), 16)
+        return hist[len(s) - k:len(s)] == s[len(s) - k:]
+
+    def _extend(self, c, pos):
+        cur = len(self.nxt)
+        self.nxt.append({})
+        self.link.append(0)
+        self.length.append(self.length[self.last] + 1)
+        self.endpos.append(pos)
+        p = self.last
+        while p != -1 and c not in self.nxt[p]:
+            self.nxt[p][c] = cur
+            p = self.link[p]
+        if p == -1:
+            self.link[cur] = 0
+        else:
+            q = self.nxt[p][c]
+            if self.length[p] + 1 == self.length[q]:
+                self.link[cur] = q
+                self.endpos[q] = pos
+            else:
+                clone = len(self.nxt)
+                self.nxt.append(self.nxt[q].copy())
+                self.link.append(self.link[q])
+                self.length.append(self.length[p] + 1)
+                self.endpos.append(pos)
+                if self.m_state == q and self.m_len <= self.length[clone]:
+                    self.m_state = clone
+                while p != -1 and self.nxt[p].get(c) == q:
+                    self.nxt[p][c] = clone
+                    p = self.link[p]
+                self.link[q] = clone
+                self.link[cur] = clone
+        # Keep the top few suffix-link ancestors fresh with the latest endpos (O(1) bounded)
+        u = self.link[cur]
+        for _ in range(4):
+            if u <= 0:
+                break
+            self.endpos[u] = pos
+            u = self.link[u]
+        self.last = cur
+
+    def _advance_match(self, c):
+        st = self.m_state
+        ln = self.m_len
+        while st != -1 and c not in self.nxt[st]:
+            st = self.link[st]
+            ln = self.length[st] if st != -1 else 0
+        if st == -1:
+            self.m_state = 0
+            self.m_len = 0
+        else:
+            self.m_state = self.nxt[st][c]
+            self.m_len = ln + 1
+
+    def __call__(self, hist):
+        L = len(hist)
+        if L <= self.n_min:
+            self.last_n = 0
+            self.last_len = 0
+            return []
+        if not self._extends(hist):
+            self._reset()
+        old_L = len(self.seq)
+        if old_L < L:
+            # Invariant: SAM holds hist[0 .. old_L - 2], and (m_state, m_len) is the longest suffix of
+            # hist[0 .. old_L - 1] matching inside SAM(hist[0 .. old_L - 2]).
+            start = max(1, old_L)
+            for i in range(start, L):
+                self._extend(hist[i - 1], i - 1)
+                self._advance_match(hist[i])
+            self.seq = list(hist)
+        if self.m_len >= self.n_min:
+            end = self.endpos[self.m_state]
+            if 0 <= end < L - 1:
+                follow = hist[end + 1:end + 1 + self.max_draft]
+                if follow:
+                    self.last_len = self.m_len
+                    self.last_n = min(self.m_len, self.bucket_max)
+                    return follow
+        self.last_n = 0
+        self.last_len = 0
+        return []
+
+
 # cost of verifying 1 + k tokens in one launch, in single steps (RX 9060 XT, stock IQ4_XS, 2026-12-20:
 # 15.0 / 19.7 / 25.3 / 29.5 ms for 1 / 2 / 3 / 4 tokens)
 VERIFY_COST = (1.0, 1.31, 1.69, 1.97)
-# wide verification (5..16 tokens, the batched path on its own arena) before it has been measured; LaunchCost replaces
-# each length with its measured cost after the first launch of that length. RX 9060 XT, 2026-12-21: 37-47 ms for
-# 9..15 tokens against 9.1 ms for one (bench/wide_wide16.log)
-WIDE_COST_GUESS = 4.8
+# wide verification (5..32 tokens, the batched path on its own arena with fast MoE + zero-replay rollback) before it has
+# been measured; LaunchCost replaces each length with its measured cost after the first launch of that length.
+WIDE_COST_GUESS = 3.2
 
 
 def default_cost(n_max):
-    """relative launch cost table for 1..n_max tokens: the megakernel table, then the wide guess"""
-    return tuple(VERIFY_COST[i] if i < len(VERIFY_COST) else WIDE_COST_GUESS for i in range(max(1, n_max)))
+    """relative launch cost table for 1..n_max tokens: the megakernel table, then a smooth wide ramp"""
+    out = []
+    for i in range(max(1, n_max)):
+        if i < len(VERIFY_COST):
+            out.append(VERIFY_COST[i])
+        else:
+            # smooth prior from ~2.3 at n=5 to ~3.4 at n=16 to ~4.6 at n=32
+            out.append(round(2.2 + 0.08 * (i + 1 - len(VERIFY_COST)), 2))
+    return tuple(out)
 
 
 class LaunchCost:
@@ -156,21 +274,43 @@ class AdaptiveDraft:
         self.p[n] = p + self.alpha * (obs - p)
 
 
+class DraftTree:
+    """Topologically sorted speculative draft tree rooted at anchor (toks[0] == anchor, parents[0] == -1)."""
+    __slots__ = ("toks", "parents")
+
+    def __init__(self, toks, parents):
+        self.toks = toks
+        self.parents = parents
+
+    def is_linear(self):
+        return all(self.parents[i] == i - 1 for i in range(1, len(self.parents)))
+
+
 class DFlash2Draft:
     """DFlash2 block drafts computed by the engine (engine/src/mega.hip, draft kernel): each call injects the target
     features of the positions consumed since the last call into the draft's KV, runs the block [anchor, mask x n_max]
-    through the 5 draft layers and walks the selector lattice greedily. The drafts are verified like any other, so the
-    output is the target's; acceptance is only tracked for the logs."""
+    through the 5 draft layers and walks the selector lattice (or builds a best-first DDTree when n_max >= 4 and tree
+    verification is available). The drafts are verified by the target, so output is lossless."""
 
-    def __init__(self, eng, n_max=3):
+    def __init__(self, eng, n_max=3, tree=None):
         if not getattr(eng, "draft_max", 0):
             raise ValueError("the engine has no DFlash2 draft loaded (AE_DFLASH2)")
         self.eng = eng
         self.n_max = max(1, min(int(n_max), eng.draft_max))
+        # Enable DDTree automatically when n_max >= 4 and engine supports draft_tree / verify_tree (opt-out AE_DDTREE=0)
+        import os
+        env_off = os.environ.get("AE_DDTREE") == "0"
+        self.use_tree = (not env_off and self.n_max >= 4 and getattr(eng, "_tree", False)) if tree is None else bool(tree)
         self.proposed = self.accepted = 0
 
     def __call__(self, hist):
         # hist: the tokens the engine has consumed, then the sampled anchor
+        if self.use_tree:
+            toks, parents = self.eng.draft_tree(hist[-1], self.n_max + 1)
+            if len(toks) <= 1:
+                return []
+            dt = DraftTree(toks, parents)
+            return toks[1:] if dt.is_linear() else dt
         return self.eng.draft(hist[-1], self.n_max)
 
     def feedback(self, proposed, accepted):
@@ -191,10 +331,10 @@ class HybridDraft:
         self.dflash2 = dflash2
         self.n_max = dflash2.n_max                       # the DFlash2 block, and the n-gram length without wide verify
         self.max_draft = max(self.n_max, int(max_draft or self.n_max))
-        self.ngram = ngram if ngram is not None else NgramDraft(n_max=6, n_min=3, max_draft=self.max_draft)
+        self.ngram = ngram if ngram is not None else SamDraft(n_min=3, max_draft=self.max_draft)
         self.min_p, self.alpha, self.prior, self.max_skip, self.probe = min_p, alpha, prior, max_skip, probe
-        # short matches start below min_p: only probed until they have proven themselves
-        self.priors = {3: 0.6} if priors is None else dict(priors)
+        # short matches start below min_p: only probed until they have proven themselves; long 8+ SAM matches start high
+        self.priors = {3: 0.6, 8: 0.95} if priors is None else dict(priors)
         self.cost = None
         self.p = {}
         self.last_src = None
@@ -209,9 +349,13 @@ class HybridDraft:
     def _p(self, n):
         return self.p.get(n, self.priors.get(n, self.prior))
 
-    def _len(self, p, avail):
+    def _len(self, p, avail, n=0):
         base = min(avail, self.n_max)
         if self.max_draft <= self.n_max or self.cost is None or len(self.cost) <= self.n_max + 1:
+            return base
+        # Require at least one cheap confirmation at base length for <= 7-token matches (prevents accidental
+        # short code boilerplate collisions from firing wide passes); >= 8-token SAM matches can go wide at once.
+        if n <= 7 and n not in self.p:
             return base
         return max(base, best_draft_len(p, min(avail, self.max_draft), self.cost))
 
@@ -222,7 +366,7 @@ class HybridDraft:
         if d and self.since_sync < self.max_skip:
             p = self._p(n)
             if p >= self.min_p:
-                k = self._len(p, len(d))
+                k = self._len(p, len(d), n)
             else:
                 self.cold += 1
                 k = 0

@@ -1,0 +1,235 @@
+{
+ "tag": "r500_d3_short",
+ "verify_max": 32,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 256,
+   "tps": 170.10909735670288,
+   "pp_n": 45,
+   "cached": 0,
+   "prompt_ms": 122.68669500190299,
+   "draft": [
+    163,
+    254
+   ],
+   "launches": {
+    "1": [
+     3,
+     9.4
+    ],
+    "2": [
+     6,
+     12.33
+    ],
+    "3": [
+     9,
+     13.85
+    ],
+    "4": [
+     73,
+     15.26
+    ],
+    "12": [
+     1,
+     30.94
+    ]
+   },
+   "df_launches": 87,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Check if a string is a palindrome (reads the same forwards and backwards).\n\n    Examples:\n        >>> is_palindrome(\"racecar\")\n        True\n        >>> is_palindrome(\"hello\")\n        False\n    \"\"\"\n    s = s.lower().replace(\" \", \"\")\n    return s == s[::-1]\n```\n\n**How it works:**\n\n1. **Normalize** the string by converting to lowercase and removing spaces (so it handles cases like `\"Race Car\"`).\n2. **Compare** the string to its reverse (`s[::-1]`).\n3. Return `True` if they match, `False` otherwise.\n\n**Additional test cases:**\n\n```python\nprint(is_palindrome(\"racecar\"))       # True\nprint(is_palindrome(\"hello\"))         # False\nprint(is_palindrome(\"A man a plan a canal Panama\"))  # True (with normalization)\nprint(is_palindrome(\"12321\"))         # True\n```\n\n> **Note:** The normalization (lowercasing and removing spaces) makes it handle phrases like *\"A man a plan a canal Panama\"*. If you want a strict",
+   "wide": {
+    "verifies": 1,
+    "ms": 30.127904006803874,
+    "replays": 1,
+    "replay_ms": 0.5061470001237467
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "4": 0.67,
+    "7": 0.68
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 236,
+   "tps": 148.29230632931103,
+   "pp_n": 35,
+   "cached": 0,
+   "prompt_ms": 80.51922300364822,
+   "draft": [
+    131,
+    225
+   ],
+   "launches": {
+    "1": [
+     5,
+     9.32
+    ],
+    "2": [
+     23,
+     12.23
+    ],
+    "3": [
+     29,
+     13.52
+    ],
+    "4": [
+     48,
+     14.91
+    ]
+   },
+   "df_launches": 105,
+   "text": "The sky appears blue because of a phenomenon called Rayleigh scattering. When sunlight enters Earth's atmosphere, it collides with tiny molecules of nitrogen and oxygen. These molecules are much smaller than the wavelengths of visible light, and they scatter shorter wavelengths (blue and violet) more strongly than longer wavelengths (red and orange).\n\nBlue light, with a wavelength of roughly 450 nanometers, gets scattered in all directions far more than red light, which sits around 700 nanometers. This scattered blue light reaches your eyes from every part of the sky, making the sky look blue when you look away from the sun. Violet light is scattered even more than blue, but the sky doesn't look violet because the sun emits less violet light, our eyes are less sensitive to it, and our atmosphere absorbs some of it.\n\nSo the blue sky is essentially a side effect of how light interacts with the air around us. The same scattering effect explains why sunsets are red \u2014 when the sun is low on the horizon, light travels through more atmosphere, and most of the blue light gets scattered away before it reaches you, leaving the warm reds and oranges behind.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "4": 0.67,
+    "7": 0.68
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 493.0148964073471,
+   "pp_n": 465,
+   "cached": 0,
+   "prompt_ms": 430.8886600047117,
+   "draft": [
+    384,
+    409
+   ],
+   "launches": {
+    "4": [
+     12,
+     16.37
+    ],
+    "20": [
+     1,
+     42.2
+    ],
+    "22": [
+     1,
+     40.28
+    ],
+    "24": [
+     1,
+     39.89
+    ],
+    "25": [
+     1,
+     39.57
+    ],
+    "26": [
+     1,
+     44.19
+    ],
+    "27": [
+     1,
+     46.21
+    ],
+    "28": [
+     1,
+     41.97
+    ],
+    "29": [
+     1,
+     45.48
+    ],
+    "30": [
+     1,
+     47.91
+    ],
+    "31": [
+     4,
+     44.7
+    ],
+    "32": [
+     1,
+     49.08
+    ]
+   },
+   "df_launches": 19,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 14,
+    "ms": 609.8535450073541,
+    "replays": 2,
+    "replay_ms": 1.8783670020638965
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "4": 0.67,
+    "7": 0.68,
+    "8": 0.987
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 578.2780594495496,
+   "pp_n": 1,
+   "cached": 464,
+   "prompt_ms": 12.82497100328328,
+   "draft": [
+    386,
+    388
+   ],
+   "launches": {
+    "4": [
+     12,
+     15.43
+    ],
+    "23": [
+     1,
+     39.66
+    ],
+    "31": [
+     11,
+     42.32
+    ]
+   },
+   "df_launches": 19,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 12,
+    "ms": 500.11856198398164,
+    "replays": 1,
+    "replay_ms": 1.414199999999255
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "4": 0.67,
+    "7": 0.68,
+    "8": 0.992
+   },
+   "probes": 0
+  }
+ ],
+ "cost_ms": {
+  "1": 9.32,
+  "2": 12.2,
+  "3": 13.44,
+  "4": 15.53,
+  "12": 30.94,
+  "20": 42.2,
+  "22": 40.28,
+  "23": 39.66,
+  "24": 39.89,
+  "25": 39.57,
+  "26": 44.19,
+  "27": 46.21,
+  "28": 41.97,
+  "29": 45.48,
+  "30": 47.91,
+  "31": 42.81,
+  "32": 49.08
+ }
+}

@@ -53,6 +53,8 @@ struct Layer {
     MatG wqkv; Mat wo;
     float * q_norm = nullptr, * k_norm = nullptr;
     uint8_t * kc = nullptr, * vc = nullptr;   // KV cache rows [pos][n_kv] (kv.hpp layouts)
+    Mat idx_qk; float * idx_qn = nullptr, * idx_kn = nullptr;
+    __half * idx_kp = nullptr, * idx_kraw = nullptr;
     // ffn
     Mat router;   // F32 [n_expert + 1 rows]: router, shared-expert gate
     Mat sh_gate, sh_up, sh_down;
@@ -92,6 +94,7 @@ struct ae_engine {
     std::vector<Ckpt> ckpt = std::vector<Ckpt>(8);
     struct Slot {
         std::vector<uint8_t *> kc, vc;   // [n_layer], non-null on attention layers
+        std::vector<__half *> idx_kp, idx_kraw;   // QSA indexer pooled + raw tail caches
         uint8_t * rec_buf = nullptr;     // contiguous 1-slice recurrent backup (only when n_slots > 1)
         __half * df_kc[mk::df::NL] = {};
         __half * df_vc[mk::df::NL] = {};
@@ -118,6 +121,7 @@ struct ae_engine {
                 v.push_back({l.conv_state + sslot * cz, sizeof(float) * cz}); v.push_back({l.state + sslot * sz, sizeof(float) * sz});
             }
             if (l.ple) { const size_t pz = (size_t) (ple_kern - 1) * ple_ngram * hc * n_embd; v.push_back({l.ple_hist + sslot * pz, sizeof(float) * pz}); }
+            if (!l.recr && l.idx_kraw) v.push_back({l.idx_kraw, sizeof(__half) * mk::QSA_RAW * mk::QSA_D});
         }
         return v;
     }
@@ -239,6 +243,51 @@ struct ae_engine {
         flush();
         return g;
     }
+    // Convert BF16/F16/F32 tensor pair [q_proj ; k_proj] into one stacked Q8_0R matrix for the QSA Lightning Indexer
+    Mat mat_q8_bf16_pair(const std::string & qn, const std::string & kn) {
+        const auto & tq = f.need(qn), & tk = f.need(kn);
+        const int K = (int) tq.ne[0], rq = (int) tq.nrows(), rk = (int) tk.nrows(), rows = rq + rk;
+        if ((int) tk.ne[0] != K || K % 256 != 0) throw std::runtime_error("QSA indexer shape mismatch");
+        const size_t rb = (size_t) (K / 256) * 272;
+        std::vector<uint8_t> out((size_t) rows * rb);
+        auto conv_tensor = [&](const gguf::Tensor & t, int r_off) {
+            const int nr = (int) t.nrows();
+            std::vector<float> rowf(K);
+            for (int r = 0; r < nr; ++r) {
+                if (t.type == 30) {   // BF16
+                    const uint16_t * src = (const uint16_t *) t.data + (size_t) r * K;
+                    for (int i = 0; i < K; ++i) { uint32_t u = (uint32_t) src[i] << 16; memcpy(&rowf[i], &u, 4); }
+                } else if (t.type == gguf::F16) {
+                    const __half * src = (const __half *) t.data + (size_t) r * K;
+                    for (int i = 0; i < K; ++i) rowf[i] = __half2float(src[i]);
+                } else if (t.type == gguf::F32) {
+                    memcpy(rowf.data(), (const float *) t.data + (size_t) r * K, (size_t) K * 4);
+                } else {
+                    throw std::runtime_error("unsupported QSA indexer tensor type " + std::to_string(t.type));
+                }
+                uint8_t * dst = out.data() + (size_t) (r_off + r) * rb;
+                for (int sb = 0; sb < K / 256; ++sb) {
+                    uint8_t * blk = dst + (size_t) sb * 272;
+                    __half * sc = (__half *) blk;
+                    int8_t * qs = (int8_t *) (blk + 16);
+                    for (int g = 0; g < 8; ++g) {
+                        const float * p = rowf.data() + sb * 256 + g * 32;
+                        float am = 0.f;
+                        for (int i = 0; i < 32; ++i) am = std::max(am, fabsf(p[i]));
+                        const float d = am * (1.0f / 127.0f), id = am > 0.f ? (127.0f / am) : 0.f;
+                        sc[g] = __float2half(d);
+                        for (int i = 0; i < 32; ++i) qs[g * 32 + i] = (int8_t) std::clamp((int) lroundf(p[i] * id), -127, 127);
+                    }
+                }
+            }
+        };
+        conv_tensor(tq, 0);
+        conv_tensor(tk, rq);
+        Mat m; m.type = k::Q8_0R; m.K = K; m.rows = rows; m.rb = rb;
+        HC(hipMalloc(&m.d, out.size())); dev_allocs.push_back(m.d); dev_bytes += out.size();
+        HC(hipMemcpy(m.d, out.data(), out.size(), hipMemcpyHostToDevice));
+        return m;
+    }
 
     void load(const std::string & path, int ctx_, double reserve_gib);
     void validate_types();
@@ -256,6 +305,7 @@ struct ae_engine {
     // overlay cache tier: uses the idle batch-buffer arena (b_arena) during decode; pinned copies stay valid so
     // eviction needs no D2H copy and batch() only restores the overwritten table entries
     uint8_t * b_arena = nullptr; size_t b_arena_bytes = 0;
+    uint8_t * x_ov_base = nullptr;   // fixed base of the prefill arena (never swapped by swap_arena())
     bool x_ov_on = true; int x_ov_n = 0;
     std::vector<int> x_ovslot, x_ov_owner; std::vector<char> x_ov_busy;
     std::vector<int> x_ov_free, x_ov_free_next; std::vector<OvPend> x_ov_pend;
@@ -264,7 +314,7 @@ struct ae_engine {
     int pending_cache_nt = 0;   // deferred cache_step (overlapped with draft_kernel when DFlash2 runs)
     int pre_tok = -1; std::vector<int> pre_tail; std::vector<float> pre_emb, pre_ple;   // anchor gathered during draft
     uint8_t * x_vptr(int s) const { return x_bank[s / x_chunk] + (s % x_chunk) * x_per; }
-    uint8_t * x_ov_ptr(int s) const { return b_arena + (size_t) s * x_per; }
+    uint8_t * x_ov_ptr(int s) const { return x_ov_base + (size_t) s * x_per; }
     void x_upd(int id, const uint8_t * base) {
         if (in->n_upd >= 256) throw std::runtime_error("expert table update overflow");
         const int il = id / n_expert, ex = id % n_expert;
@@ -320,7 +370,7 @@ struct ae_engine {
     int prefetch_on = getenv("AE_PREFETCH") ? atoi(getenv("AE_PREFETCH")) : 1;
     double st_t[4] = {}; long st_n = 0;   // host time per step: inputs, launch, kernel wait, cache bookkeeping
     double gi_t[2] = {}; long gi_n = 0;   // gather_inputs: PLE readahead requests, row reads + dequantization
-    double nt_t[mk::TMAX] = {}; long nt_n[mk::TMAX] = {};   // kernel wait and launches by token count (ae_timing)
+    double nt_t[mk::WMAX] = {}; long nt_n[mk::WMAX] = {};   // kernel wait and launches by token count (ae_timing)
     void cache_print() const {
         if (x_hits + x_miss) fprintf(stderr, "ae: expert cache %.1f%% hits (%.1f misses/token), %ld promotions\n",
                                      100.0 * x_hits / (x_hits + x_miss), (double) x_miss / std::max(1, x_steps), x_prom);
@@ -407,7 +457,7 @@ struct ae_engine {
     // DFlash2 block drafter (AE_DFLASH2=draft.gguf): the target captures the attention-mix output of the tapped layers
     // into a feature ring; a draft launch injects the new positions into the draft's KV ring, runs the block
     // [anchor, mask x n_max] and leaves the selector lattice, which draft() walks greedily
-    bool df_on = false; int df_vocab = 0;
+    bool df_on = false; int df_vocab = 0, df_block_max = mk::TMAX;
     float df_conf = 0.4f;   // the draft stops where the walk's confidence (product of its steps' local probabilities) drops below
     gguf::File dff;
     mk::DGlob dg{};
@@ -422,14 +472,19 @@ struct ae_engine {
     void load_draft(const std::string & path);
     void draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor);
     int draft(int anchor, int n_max, int * out);
+    int draft_tree(int anchor, int max_nodes, int * toks, int * parents);
     void wait_kernel(const char * what);
     void set_inputs(int tok);
     int step(int tok, bool head);
     void launch(const int * toks, int nt, bool head);
+    void launch8(const int * toks, int nt, bool head);
     int verify(const int * toks, int n, int * out);
+    int verify_tree(const int * toks, const int * parents, int n, int * out);
     void accept(int m);
+    void accept_tree(const int * path, int m);
     int ple_row_ids(int tok, const int * hist, int n_hist, int64_t * rows) const;
     void gather_inputs(const int * toks, int n, float * emb, float * ple);
+    void gather_inputs_tree(const int * toks, const int * parents, int n, float * emb, float * ple);
     // batched path (prefill / verification): up to nb tokens per call
     int nb = 0, nb_out = 0, ldli = 0, ldb = 0, ldkv = 0;
     float * b_emb = nullptr, * b_ple = nullptr, * hb_in = nullptr, * b_res[2] = {}, * b_xn = nullptr, * b_gate = nullptr, * b_lia = nullptr,
@@ -441,12 +496,12 @@ struct ae_engine {
     int b_last_out = 0;
     void alloc_batch(int n);
     void apply_table_updates();
-    int batch(const int * toks, int n, int n_out, bool keep_overlay = false);
-    // wide verification (AE_WIDE_VERIFY, default 16 tokens): drafts longer than the megakernel's TMAX go through the
+    int batch(const int * toks, int n, int n_out, bool keep_overlay = false, bool save_rb = false);
+    // wide verification (AE_WIDE_VERIFY, default 16 tokens, up to 32): drafts longer than the megakernel's TMAX go through the
     // batched path on a small arena of its own, so the overlay expert cache in the big arena (b_arena) stays live.
-    // The ring slot the launch started from is left intact (batch() writes slot + 1), so a partial accept rewinds to
-    // it and replays the accepted prefix (AE_WIDE_REPLAY: mega = megakernel launches of <= TMAX tokens, batch = one
-    // batched pass).
+    // The ring slot the launch started from is left intact (batch() writes slot + 1). Default rollback (AE_WIDE_REPLAY=fast)
+    // saves per-token GDN/PLE inputs during verify_wide and advances only the recurrent states over m < n (~0.5 ms vs 14-92 ms
+    // full-model replay); AE_WIDE_REPLAY=mega|batch selects the older replay paths.
     struct BatchArena {
         int nb = 0, nb_out = 0; size_t arena_bytes = 0; uint8_t * arena = nullptr;
         float * emb = nullptr, * ple = nullptr, * hb_in = nullptr, * res[2] = {}, * xn = nullptr, * gate = nullptr, * lia = nullptr,
@@ -458,11 +513,26 @@ struct ae_engine {
     } wa;
     void swap_arena();
     int wide_max = 0;              // 0: off
-    bool wide_replay_mega = true;
-    bool last_wide = false; int w_pos0 = 0, w_sslot0 = 0; std::vector<int> w_toks; float * w_logits = nullptr;
+    int wide_replay_mode = 0;      // 0: fast (zero-replay state advance), 1: mega, 2: batch
+    float * rb_gdn_x = nullptr, * rb_gdn_ba = nullptr, * rb_ple_xn = nullptr;
+    bk::RbLayer * rb_layers_d = nullptr;
+    int rb_n_recr = 0, rb_ple_layer = -1;
+    std::vector<int> rb_recr_idx;
+    void alloc_wide_rb();
+    bool last_wide = false, last_mega8 = false, last_tree = false, mega8_on = false;
+    int mega_blocks8 = 32;
+    bool qsa_on = false;
+    float * qsa_scores = nullptr; unsigned * qsa_hist = nullptr; int * qsa_sel = nullptr, * qsa_nsel = nullptr;
+    int sere_cold = 0, moe_budget = 0;
+    uint8_t * d_sere_sim = nullptr, * d_sere_vram = nullptr;
+    std::vector<uint8_t> h_sere_vram;
+    void init_sere();
+    void sync_sere_vram();
+    int w_pos0 = 0, w_sslot0 = 0, rb_cap = 0; std::vector<int> w_toks; float * w_logits = nullptr;
     long w_n = 0, w_replays = 0; double w_ms = 0, w_replay_ms = 0;
     int verify_wide(const int * toks, int n, int * out);
     void replay(const int * toks, int m);
+    void df_inject_batch(int p0, int n);
     void df_catch_up();
     void save_counts();
     std::string counts_path() const;
@@ -854,8 +924,16 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     for (int s = 0; s < n_slots; ++s) {
         slots[s].kc.assign(n_layer, nullptr);
         slots[s].vc.assign(n_layer, nullptr);
+        slots[s].idx_kp.assign(n_layer, nullptr);
+        slots[s].idx_kraw.assign(n_layer, nullptr);
     }
     ckpt.resize(std::max<size_t>(8, (size_t) n_slots));
+
+    qsa_on = !(getenv("AE_QSA") && strcmp(getenv("AE_QSA"), "0") == 0);
+    bool any_qsa = false;
+    for (int il = 0; il < n_layer; ++il)
+        if (!recr.at(il) && f.get("blk." + std::to_string(il) + ".indexer.q_proj.weight") != nullptr) { any_qsa = true; break; }
+    qsa_on = qsa_on && any_qsa;
 
     L.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
@@ -884,6 +962,19 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
                 slot_bytes += kb + vb;
             }
             l.kc = slots[0].kc[il]; l.vc = slots[0].vc[il];
+            if (qsa_on && f.get(p + "indexer.q_proj.weight") && f.get(p + "indexer.k_proj.weight")) {
+                l.idx_qk = mat_q8_bf16_pair(p + "indexer.q_proj.weight", p + "indexer.k_proj.weight");
+                l.idx_qn = f32(p + "indexer.q_norm.weight");
+                l.idx_kn = f32(p + "indexer.k_norm.weight");
+                const size_t kpn = (size_t) ((ctx + mk::QSA_KPOOL - 1) / mk::QSA_KPOOL) * mk::QSA_D;
+                const size_t krn = (size_t) mk::QSA_RAW * mk::QSA_D;
+                for (int s = 0; s < n_slots; ++s) {
+                    slots[s].idx_kp[il] = dalloc<__half>(kpn);
+                    slots[s].idx_kraw[il] = dalloc<__half>(krn);
+                    slot_bytes += (kpn + krn) * sizeof(__half);
+                }
+                l.idx_kp = slots[0].idx_kp[il]; l.idx_kraw = slots[0].idx_kraw[il];
+            }
         }
         l.router = mat({p + "ffn_gate_inp.weight", p + "ffn_gate_inp_shexp.weight"});
         const bool gu_hq3 = f.need(p + "ffn_gate_exps.weight").type == (uint32_t) k::HQ3;
@@ -921,9 +1012,17 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     logits_r = dalloc<float>(n_expert + 1); wts = dalloc<float>(n_used + 1); ids = dalloc<int>(n_used);
     h = dalloc<float>((n_used + 1) * 2 * n_ff_exp); ffn_out = dalloc<float>(n_embd); logits = dalloc<float>(n_vocab);
     counts = dalloc<unsigned>((size_t) n_layer * n_expert);
-    HC(hipHostMalloc((void **) &in, sizeof(Inputs), hipHostMallocMapped)); memset(in, 0, sizeof(Inputs));
+    HC(hipHostMalloc((void **) &in, sizeof(Inputs), hipHostMallocMapped)); memset(in, 0, sizeof(Inputs)); host_allocs.push_back(in);
     HC(hipHostGetDevicePointer((void **) &in_d, in, 0));
     logits_host.resize(n_vocab);
+    if (qsa_on) {
+        qsa_scores = dalloc<float>((size_t) ((ctx + mk::QSA_KPOOL - 1) / mk::QSA_KPOOL));
+        qsa_hist = dalloc<unsigned>(256);
+        qsa_sel = dalloc<int>(mk::QSA_TOPP * mk::QSA_KPOOL + 64);
+        qsa_nsel = dalloc<int>(1);
+        fprintf(stderr, "ae: QSA Lightning Indexer enabled (kpool=%d, top_k=%d, active above %d tokens; AE_QSA=0 disables)\n",
+                mk::QSA_KPOOL, mk::QSA_TOPP * mk::QSA_KPOOL, mk::QSA_TOPP * mk::QSA_KPOOL);
+    }
     tk_keys = dalloc<unsigned long long>(64); tk_lse = dalloc<float>(1);
     tk_scratch = dalloc<uint8_t>((size_t) ((n_vocab + 1023) / 1024 + 2) * 64 * 8 * 2 + (size_t) ((n_vocab + 1023) / 1024) * 8);
 
@@ -931,10 +1030,15 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     {   // batched-path scratch before the expert bank takes the rest of the VRAM
         const int ub = getenv("AE_UBATCH") ? atoi(getenv("AE_UBATCH")) : 1024;   // 1024: ~1000 t/s prefill, ~0.25 GiB of expert bank
         // wide verification arena first (swapped out of the members), then the prefill arena the overlay cache reuses
-        const int wv = getenv("AE_WIDE_VERIFY") ? atoi(getenv("AE_WIDE_VERIFY")) : 16;
-        if (wv > mk::TMAX) { alloc_batch(std::min(wv, 16)); swap_arena(); wide_max = wa.nb; }
+        const int wv = getenv("AE_WIDE_VERIFY") ? atoi(getenv("AE_WIDE_VERIFY")) : 32;
         const char * wr = getenv("AE_WIDE_REPLAY");
-        wide_replay_mega = !(wr && strcmp(wr, "batch") == 0);
+        if (wr && strcmp(wr, "mega") == 0) wide_replay_mode = 1;
+        else if (wr && strcmp(wr, "batch") == 0) wide_replay_mode = 2;
+        else wide_replay_mode = 0;
+        if (wv > mk::TMAX) {
+            alloc_batch(std::min(wv, 32)); swap_arena(); wide_max = wa.nb;
+        }
+        if (wide_replay_mode == 0) alloc_wide_rb();
         if (ub > 0) alloc_batch(ub);
     }
     if (const char * dp = getenv("AE_DFLASH2"); dp && *dp) load_draft(dp);   // before the expert bank takes the rest
@@ -947,6 +1051,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     // the per-op graph path cannot follow the state ring (multi-token launches); per-phase timing: AE_TRACE, AE_BPROF
     if ((mode && strcmp(mode, "graph") == 0) || prof) throw std::runtime_error("AE_MODE=graph / AE_PROFILE were removed: use AE_TRACE=1 or AE_BPROF=1");
     use_mega = true; use_graph = false;
+    init_sere();
     build_mega();
 }
 
@@ -1093,7 +1198,8 @@ void ae_engine::place_experts(double reserve_gib) {
     h_dtab.assign(n_layer, std::vector<const uint8_t *>(n_expert, nullptr));
     x_layer_sg.assign(n_layer, 0);
     // overlay tier over the idle batch buffers (b_arena): keeps pinned copies valid, zero D2H on eviction
-    x_ov_on = (getenv("AE_OV_CACHE") == nullptr || atoi(getenv("AE_OV_CACHE")) != 0) && b_arena != nullptr && per > 0 && n_cold > 0;
+    x_ov_base = b_arena;
+    x_ov_on = (getenv("AE_OV_CACHE") == nullptr || atoi(getenv("AE_OV_CACHE")) != 0) && x_ov_base != nullptr && per > 0 && n_cold > 0;
     x_ov_n = x_ov_on ? std::min(n_cold, (int) (b_arena_bytes / per)) : 0;
     x_ovslot.assign((size_t) n_layer * n_expert, -1);
     x_ov_owner.assign(std::max(0, x_ov_n), -1);
@@ -1222,6 +1328,7 @@ void ae_engine::flush_cache_step() {
     const int nt = pending_cache_nt; pending_cache_nt = 0;
     const double t0 = now();
     cache_step(nt);
+    if (sere_cold && d_sere_vram) sync_sere_vram();
     st_t[3] += now() - t0;
 }
 
@@ -1384,6 +1491,97 @@ void ae_engine::cache_step(int nt) {
 static mk::MatD md(const Mat & m) { return mk::MatD{m.d, m.type, m.K, m.rows, (unsigned) m.rb}; }
 static mk::MatS mds(const MatG & g) { mk::MatS s{}; s.n = g.n; for (int i = 0; i < g.n; ++i) s.m[i] = md(g.m[i]); return s; }
 
+void ae_engine::sync_sere_vram() {
+    if (!d_sere_vram) return;
+    const size_t N = (size_t) n_layer * n_expert;
+    if (h_sere_vram.size() != N) h_sere_vram.resize(N);
+    for (size_t id = 0; id < N; ++id) h_sere_vram[id] = (x_vslot[id] >= 0 || x_ovslot[id] >= 0) ? 1u : 0u;
+    HC(hipMemcpyAsync(d_sere_vram, h_sere_vram.data(), N, hipMemcpyHostToDevice, st));
+}
+
+void ae_engine::init_sere() {
+    sere_cold = getenv("AE_SERE_COLD") ? atoi(getenv("AE_SERE_COLD")) : 0;
+    moe_budget = getenv("AE_MOE_BUDGET") ? atoi(getenv("AE_MOE_BUDGET")) : 0;
+    if (!sere_cold && moe_budget <= 0) return;
+    if (n_expert != 256) { fprintf(stderr, "ae: SERE requires n_expert == 256 (got %d); disabled\n", n_expert); sere_cold = 0; moe_budget = 0; return; }
+    const double t0 = now();
+    const size_t sim_bytes = (size_t) n_layer * 256 * 8;
+    std::vector<uint8_t> sim(sim_bytes, 0);
+    const char * home = getenv("HOME");
+    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere";
+    const std::string cpath = dir + "/" + model_stem(model_path) + "-sere-v1.bin";
+    bool loaded = false;
+    if (FILE * fp = fopen(cpath.c_str(), "rb")) {
+        uint32_t hdr[4] = {};
+        if (fread(hdr, 4, 4, fp) == 4 && hdr[0] == 0x53455245u && hdr[1] == 1u && hdr[2] == (uint32_t) n_layer && hdr[3] == 256u) {
+            if (fread(sim.data(), 1, sim_bytes, fp) == sim_bytes) loaded = true;
+        }
+        fclose(fp);
+    }
+    double avg_cos1 = 0.0, avg_cos4 = 0.0;
+    if (!loaded) {
+        constexpr int S = 16, M = 32, D = S * M;
+        std::vector<float> probes((size_t) S * n_embd);
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < probes.size(); ++i) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            probes[i] = ((rng * 0x2545F4914F6CDD1Dull) >> 63) ? 1.0f : -1.0f;
+        }
+        if (L[0].te_gu == k::HQ3) {
+            for (int p = 0; p < S; ++p) hq::wht32_row(probes.data() + (size_t) p * n_embd, n_embd);
+        }
+        float * probes_d = nullptr, * out_d = nullptr;
+        HC(hipMalloc(&probes_d, probes.size() * 4));
+        HC(hipMalloc(&out_d, (size_t) 256 * D * 4));
+        HC(hipMemcpy(probes_d, probes.data(), probes.size() * 4, hipMemcpyHostToDevice));
+        std::vector<float> F((size_t) 256 * D);
+        for (int il = 0; il < n_layer; ++il) {
+            bk::sere_sketch(st, L[il].te_gu, L[il].te_d, L[il].gtab, L[il].utab, L[il].dtab,
+                            L[il].rbe_gu, L[il].rbe_d, n_embd, n_ff_exp, n_expert, probes_d, out_d);
+            HC(hipMemcpyAsync(F.data(), out_d, F.size() * 4, hipMemcpyDeviceToHost, st));
+            HC(hipStreamSynchronize(st));
+            for (int e = 0; e < 256; ++e) {
+                float * v = F.data() + (size_t) e * D;
+                double ss = 0.0;
+                for (int d = 0; d < D; ++d) ss += (double) v[d] * v[d];
+                const float inv = ss > 1e-12 ? (float) (1.0 / sqrt(ss)) : 0.f;
+                for (int d = 0; d < D; ++d) v[d] *= inv;
+            }
+            for (int e = 0; e < 256; ++e) {
+                const float * ve = F.data() + (size_t) e * D;
+                std::pair<float, int> best[8];
+                for (int j = 0; j < 8; ++j) best[j] = {-2.f, (e + 1 + j) & 255};
+                for (int f = 0; f < 256; ++f) {
+                    if (f == e) continue;
+                    const float * vf = F.data() + (size_t) f * D;
+                    float dot = 0.f;
+                    for (int d = 0; d < D; ++d) dot += ve[d] * vf[d];
+                    if (dot > best[7].first) {
+                        best[7] = {dot, f};
+                        for (int j = 7; j > 0 && best[j].first > best[j - 1].first; --j) std::swap(best[j], best[j - 1]);
+                    }
+                }
+                for (int j = 0; j < 8; ++j) sim[((size_t) il * 256 + e) * 8 + j] = (uint8_t) best[j].second;
+                avg_cos1 += best[0].first; avg_cos4 += best[3].first;
+            }
+        }
+        HC(hipFree(probes_d)); HC(hipFree(out_d));
+        avg_cos1 /= (n_layer * 256.0); avg_cos4 /= (n_layer * 256.0);
+        mkdir(dir.c_str(), 0755);
+        if (FILE * fp = fopen(cpath.c_str(), "wb")) {
+            uint32_t hdr[4] = {0x53455245u, 1u, (uint32_t) n_layer, 256u};
+            fwrite(hdr, 4, 4, fp); fwrite(sim.data(), 1, sim_bytes, fp); fclose(fp);
+        }
+    }
+    d_sere_sim = (uint8_t *) dupload(sim.data(), sim_bytes);
+    d_sere_vram = dalloc<uint8_t>((size_t) n_layer * n_expert);
+    sync_sere_vram();
+    HC(hipStreamSynchronize(st));
+    if (loaded) fprintf(stderr, "ae: SERE loaded from cache (cold=%d, budget=%d)\n", sere_cold, moe_budget);
+    else fprintf(stderr, "ae: SERE built in %.2fs (top1 cos=%.3f, top4 cos=%.3f, cold=%d, budget=%d)\n",
+                 now() - t0, avg_cos1, avg_cos4, sere_cold, moe_budget);
+}
+
 void ae_engine::build_mega() {
     std::vector<mk::LayerD> ld(n_layer);
     for (int il = 0; il < n_layer; ++il) {
@@ -1395,18 +1593,26 @@ void ae_engine::build_mega() {
         d.qkvz_ba = mds(l.qkvz_ba); d.ssm_out = md(l.ssm_out);
         d.conv_w = l.conv_w; d.dt = l.dt; d.ssm_a = l.ssm_a; d.ssm_norm = l.ssm_norm; d.conv_state = l.conv_state; d.state = l.state;
         d.wqkv = mds(l.wqkv); d.wo = md(l.wo); d.q_norm = l.q_norm; d.k_norm = l.k_norm; d.kc = l.kc; d.vc = l.vc;
+        d.idx_qk = md(l.idx_qk); d.idx_qn = l.idx_qn; d.idx_kn = l.idx_kn; d.idx_kp = l.idx_kp; d.idx_kraw = l.idx_kraw;
         d.router = md(l.router); d.sh_gate = md(l.sh_gate); d.sh_up = md(l.sh_up); d.sh_down = md(l.sh_down);
         d.te_gu = l.te_gu; d.te_d = l.te_d; d.rbe_gu = (unsigned) l.rbe_gu; d.rbe_d = (unsigned) l.rbe_d;
         d.e_sg = (unsigned) (f.need("blk." + std::to_string(il) + ".ffn_gate_exps.weight").nbytes / n_expert);
         d.gtab = l.gtab; d.utab = l.utab; d.dtab = l.dtab;
         d.ple_kv = md(l.ple_kv); d.ple_nk = l.ple_nk; d.ple_nq = l.ple_nq; d.ple_nc = l.ple_nc; d.ple_cw = l.ple_cw; d.ple_hist = l.ple_hist;
+        const int ri = il < (int) rb_recr_idx.size() ? rb_recr_idx[il] : -1;
+        const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+        d.rb_gdn_x = (ri >= 0 && rb_gdn_x) ? rb_gdn_x + (size_t) ri * rb_cap * nch : nullptr;
+        d.rb_gdn_ba = (ri >= 0 && rb_gdn_ba) ? rb_gdn_ba + (size_t) ri * rb_cap * (2 * ssm_nv) : nullptr;
         d.cap = -1;
         for (size_t k = 0; k < df_taps.size(); ++k) if (df_taps[k] == il) d.cap = (int) k;
     }
     Ld_slots.resize(n_slots);
     for (int s = 0; s < n_slots; ++s) {
         for (int il = 0; il < n_layer; ++il) {
-            if (!L[il].recr) { ld[il].kc = slots[s].kc[il]; ld[il].vc = slots[s].vc[il]; }
+            if (!L[il].recr) {
+                ld[il].kc = slots[s].kc[il]; ld[il].vc = slots[s].vc[il];
+                ld[il].idx_kp = slots[s].idx_kp[il]; ld[il].idx_kraw = slots[s].idx_kraw[il];
+            }
         }
         Ld_slots[s] = (mk::LayerD *) dupload(ld.data(), ld.size() * sizeof(mk::LayerD));
     }
@@ -1427,20 +1633,33 @@ void ae_engine::build_mega() {
         F(g.xm, n_embd); F(g.big, 16384); F(g.gdn_o, ssm_nv * ssm_dk); F(g.blk_out, n_embd); F(g.qbuf, n_head * head_dim);
         F(g.part, (size_t) n_head * attn_splits * (head_dim + 4)); F(g.logits_r, n_expert + 1); F(g.h, (n_used + 1) * 2 * n_ff_exp);
         F(g.ffn_out, n_embd); F(g.logits, n_vocab); F(g.ple_kv, hc * n_embd + n_embd); F(g.moe_w, n_used + 1); F(g.ple_in, n_embd);
+        F(g.idx_buf, (mk::QSA_H + 1) * mk::QSA_D);
         lay.push_back({(void **) &g.moe_ids, sizeof(int) * n_used}); lay.push_back({(void **) &g.attn_cnt, sizeof(int) * 64});
         lay.push_back({(void **) &g.amax, 8});
         std::vector<size_t> offs;
         for (auto & e : lay) { offs.push_back(off); off += (e.second + 255) / 256 * 256; }
         g.tsb = off;
-        uint8_t * arena = dalloc<uint8_t>(off * mk::TMAX);
-        HC(hipMemset(arena, 0, off * mk::TMAX));
+        uint8_t * arena = dalloc<uint8_t>(off * mk::WMAX);
+        HC(hipMemset(arena, 0, off * mk::WMAX));
         for (size_t i = 0; i < lay.size(); ++i) *lay[i].first = arena + offs[i];
-        if (getenv("AE_DEBUG")) fprintf(stderr, "ae: token arena %p, %zu bytes/token x %d\n", (void *) arena, off, mk::TMAX);
+        if (getenv("AE_DEBUG")) fprintf(stderr, "ae: token arena %p, %zu bytes/token x %d\n", (void *) arena, off, mk::WMAX);
         logits = g.logits; lsel = logits;   // token 0's logits are the ones sampling reads after a step
     }
     g.exp_sg = (unsigned) x_sg;
     g.counts = counts; g.bar = bar; g.in = in_d;
     g.feat = df_on ? dg.feat : nullptr;
+    g.tree_feat = df_on ? dalloc<float>((size_t) mk::WMAX * mk::df::NTAP * n_embd) : nullptr;
+    g.rb_ple_xn = rb_ple_xn;
+    g.save_rb = 0;
+    g.sere_sim = d_sere_sim;
+    g.sere_vram = d_sere_vram;
+    g.sere_cold = sere_cold;
+    g.moe_budget = moe_budget;
+    g.qsa_on = qsa_on ? 1 : 0;
+    g.idx_scores = qsa_scores;
+    g.idx_hist = qsa_hist;
+    g.idx_sel = qsa_sel;
+    g.idx_nsel = qsa_nsel;
     {   // hc_down runs split-K over 8 slices of 1024 values: rows of 256-value blocks that stand alone (not Q6_KR)
         auto hcd_ok = [&](const mk::MatD & m) { return m.K == hc * n_embd && m.rows >= 256 && m.rows <= mk::HC_MAXR && m.type != k::Q6_KR; };
         bool ok = hcd_ok(g.head_down);
@@ -1448,19 +1667,29 @@ void ae_engine::build_mega() {
         if (!ok) throw std::runtime_error("hc_down matrices: unsupported shape or type for the split-K mixer");
         g.hcp = dalloc<float>((size_t) 8 * mk::HC_MAXR * mk::TMAX); g.hcss = dalloc<float>((size_t) 8 * mk::TMAX);
         HC(hipMemset(g.hcp, 0, (size_t) 8 * mk::HC_MAXR * mk::TMAX * 4)); HC(hipMemset(g.hcss, 0, (size_t) 8 * mk::TMAX * 4));
+        g.hcp8 = dalloc<float>((size_t) 8 * mk::HC_MAXR * mk::WMAX); g.hcss8 = dalloc<float>((size_t) 8 * mk::WMAX);
+        HC(hipMemset(g.hcp8, 0, (size_t) 8 * mk::HC_MAXR * mk::WMAX * 4)); HC(hipMemset(g.hcss8, 0, (size_t) 8 * mk::WMAX * 4));
     }
     g.deadline = (unsigned long long) (getenv("AE_DEADLINE_MS") ? atof(getenv("AE_DEADLINE_MS")) : 2000.0) * 100000ull;   // 100 MHz clock
     hipDeviceProp_t pr; HC(hipGetDeviceProperties(&pr, 0));
     const int per_cu = mk::max_blocks_per_cu();
+    const int per_cu8 = mk::max_decode8_blocks_per_cu();
     // leave room for the desktop's own waves: a block that cannot become resident would stall every grid barrier
     // measured on the RX 9060 XT (16 WGPs, 4 fit): 32 -> 84, 40 -> 86.5, 48 -> 84.5 t/s; 56+ were not all co-resident with the desktop
     int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::clamp(2 * per_cu - 3, 2, 5) / 2;
     mega_blocks = std::max(1, std::min(want, pr.multiProcessorCount * per_cu));
+    // decode8 uses 32 blocks (2 blocks/WGP = 1 block/CU on RX 9060 XT): zero VGPR spills, exact 32-head GDN & 8x4 HC mapping,
+    // and leaves 50% of every WGP free for the desktop compositor.
+    const int want8 = getenv("AE_BLOCKS8") ? atoi(getenv("AE_BLOCKS8")) : std::min(mega_blocks, pr.multiProcessorCount * std::min(per_cu8, 2));
+    mega_blocks8 = std::max(1, std::min(want8, pr.multiProcessorCount * per_cu8));
+    mega8_on = !(getenv("AE_MEGA8") && strcmp(getenv("AE_MEGA8"), "0") == 0) &&
+               per_cu8 > 0 && mega_blocks8 >= 8 && rb_layers_d != nullptr && rb_ple_xn != nullptr;
     // prefetch blocks (mk::prefetcher): beside the compute blocks, within what fits next to the desktop (see above)
     g.pfcap = getenv("AE_PFCAP") ? (unsigned) atoi(getenv("AE_PFCAP")) : 49152u;
     g.npf = std::clamp(getenv("AE_PFB") ? atoi(getenv("AE_PFB")) : 0, 0, std::max(0, std::min(16, pr.multiProcessorCount * per_cu - mega_blocks)));
     if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
-    fprintf(stderr, "ae: megakernel %d blocks + %d prefetch blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, g.npf, pr.multiProcessorCount, per_cu);
+    fprintf(stderr, "ae: megakernel %d blocks + %d prefetch blocks (%d CUs, %d blocks/CU fit, draft8 %d blocks/CU, decode8 %d blocks [%d/CU] %s)\n",
+            mega_blocks, g.npf, pr.multiProcessorCount, per_cu, mk::max_draft8_blocks_per_cu(), mega_blocks8, per_cu8, mega8_on ? "on" : "off");
     if (n_slots > 1) fprintf(stderr, "ae: %d user slots (%.2f GiB KV + state)\n", n_slots, slot_bytes / 1073741824.0);
 }
 
@@ -1496,6 +1725,8 @@ void ae_engine::select_slot(int target) {
         if (!L[il].recr) {
             L[il].kc = nw.kc[il];
             L[il].vc = nw.vc[il];
+            L[il].idx_kp = nw.idx_kp[il];
+            L[il].idx_kraw = nw.idx_kraw[il];
         }
     }
     Ld = Ld_slots[target];
@@ -1567,6 +1798,44 @@ void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple)
     gi_t[0] += g1 - g0; gi_t[1] += now() - g1; ++gi_n;
 }
 
+void ae_engine::gather_inputs_tree(const int * toks, const int * parents, int n, float * emb, float * ple) {
+    const size_t rb = gguf::row_bytes(t_ple->type, ple_dim), erb = gguf::row_bytes(t_embd->type, n_embd);
+    const size_t tlen = std::min<size_t>(history.size(), (size_t) ple_ngram);
+    std::vector<int> base_h(history.end() - tlen, history.end());
+    for (int i = 0; i < n; ++i) if (toks[i] < 0 || toks[i] >= n_vocab) throw std::runtime_error("token out of range");
+    int i0 = 0;
+    if (n >= 1 && pre_tok == toks[0] && pre_tail == base_h) {
+        memcpy(emb, pre_emb.data(), (size_t) n_embd * sizeof(float));
+        memcpy(ple, pre_ple.data(), (size_t) ple_heads * ple_dim * sizeof(float));
+        i0 = 1;
+    }
+    pre_tok = -1;
+    if (i0 >= n) return;
+    std::vector<int64_t> rows((size_t) n * 64);
+    std::vector<int> nr(n);
+    std::vector<int> h_i;
+    for (int i = i0; i < n; ++i) {
+        int anc[mk::WMAX], alen = 0;
+        for (int p = parents[i]; p >= 0; p = parents[p]) anc[alen++] = toks[p];
+        h_i = base_h;
+        for (int k = alen - 1; k >= 0; --k) h_i.push_back(anc[k]);
+        nr[i] = ple_row_ids(toks[i], h_i.data(), (int) h_i.size(), rows.data() + (size_t) i * 64);
+    }
+    const double g0 = now();
+    for (int i = i0; i < n; ++i)
+        for (int j = 0; j < nr[i]; ++j) {
+            const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
+            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+        }
+    const double g1 = now();
+    for (int i = i0; i < n; ++i) {
+        hq::deq_row(t_embd->type, t_embd->data + (size_t) toks[i] * erb, emb + (size_t) i * n_embd, n_embd);
+        for (int j = 0; j < nr[i]; ++j)
+            hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb, ple + (size_t) i * ple_heads * ple_dim + j * ple_dim, ple_dim);
+    }
+    gi_t[0] += g1 - g0; gi_t[1] += now() - g1; ++gi_n;
+}
+
 // one megakernel launch over toks[0..nt) (nt <= mk::TMAX) from the current slot; the history and slot are advanced by
 // the caller (step: 1 token; verify: provisional, see accept)
 void ae_engine::launch(const int * toks, int nt, bool head) {
@@ -1593,8 +1862,36 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     lsel = logits;
 }
 
+// Persistent wide megakernel launch over toks[0..nt) (nt <= mk::WMAX); writes final state to (sslot+1)%NSL
+// and saves compact rollback inputs so accept(m < nt) advances only GDN/PLE in ~0.5 ms.
+void ae_engine::launch8(const int * toks, int nt, bool head) {
+    if ((int) history.size() + nt > ctx) throw std::runtime_error("context full");
+    flush_cache_step();
+    const double ts0 = now();
+    gather_inputs(toks, nt, &in->emb[0][0], &in->ple[0][0]);
+    in->is_tree = 0;
+    in->pos = (int) history.size(); in->nt = nt; in->slot = sslot;
+    mg.want_head = head ? 1 : 0;
+    mg.prefetch = prefetch_on;
+    mg.save_rb = (wide_replay_mode == 0 && rb_layers_d != nullptr) ? 1 : 0;
+    const double ts1 = now();
+    mk::launch_decode8(st, mg, mega_blocks8);
+    const double ts2 = now();
+    wait_kernel("step8");
+    const double ts3 = now();
+    pending_cache_nt = nt;
+    st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; ++st_n;
+    nt_t[nt - 1] += ts3 - ts2; ++nt_n[nt - 1];
+    if (mg.trace) {
+        static const int tnt = getenv("AE_TRACE_NT") ? atoi(getenv("AE_TRACE_NT")) : 0;
+        if (tnt == 0 || tnt == nt) trace_collect(); else HC(hipMemset(mg.trace, 0, TRN * 8));
+    }
+    lsel = logits;
+}
+
 // wait for a megakernel launch (decode or draft) on st; a launch that does not finish is reported, not waited on
 void ae_engine::wait_kernel(const char * what) {
+    static const int wait_us = getenv("AE_WAIT_US") ? atoi(getenv("AE_WAIT_US")) : 0;
     const double t0 = now();
     while (hipStreamQuery(st) == hipErrorNotReady) {
         if (now() - t0 > 5.0) {
@@ -1603,10 +1900,20 @@ void ae_engine::wait_kernel(const char * what) {
             fprintf(stderr, "\n");
             abort();
         }
+        if (wait_us > 0) usleep((useconds_t) wait_us);
+#if defined(__x86_64__) || defined(__i386__)
+        else __builtin_ia32_pause();
+#endif
     }
     HC(hipStreamSynchronize(st));
     if (in->err == 2) { in->err = 0; throw std::runtime_error(std::string(what) + ": megakernel launch passed its deadline (AE_DEADLINE_MS) and was abandoned"); }
-    if (in->err) { in->err = 0; throw std::runtime_error(std::string(what) + ": megakernel barrier timeout (blocks not co-resident?)"); }
+    if (in->err) {
+        fprintf(stderr, "ae: %s barrier timeout (err=%d), last barrier per block:", what, in->err);
+        for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
+        fprintf(stderr, "\n");
+        in->err = 0;
+        throw std::runtime_error(std::string(what) + ": megakernel barrier timeout (blocks not co-resident?)");
+    }
 }
 
 int ae_engine::step(int tok, bool head) {
@@ -1619,20 +1926,51 @@ int ae_engine::step(int tok, bool head) {
 
 // draft verification: logits (and arg-max out[i]) after each of toks[0..n); then accept(m) keeps toks[0..m)
 int ae_engine::verify(const int * toks, int n, int * out) {
+    static const bool force_mega8 = getenv("AE_MEGA8") && strcmp(getenv("AE_MEGA8"), "force") == 0;
+    if (mega8_on && n >= 1 && n <= mk::WMAX && (n > mk::TMAX || force_mega8)) {
+        const int pos0 = (int) history.size(), s0 = sslot;
+        launch8(toks, n, true);
+        history.insert(history.end(), toks, toks + n);
+        last_nt = n; last_wide = false; last_mega8 = true;
+        w_pos0 = pos0; w_sslot0 = s0; w_toks.assign(toks, toks + n);
+        for (int i = 0; i < n; ++i) out[i] = in->tok[i];
+        return n;
+    }
     if (n > mk::TMAX && wide_max > 0) return verify_wide(toks, n, out);
     if (n < 1 || n > mk::TMAX) throw std::runtime_error("verify: 1..TMAX tokens");
     launch(toks, n, true);
     history.insert(history.end(), toks, toks + n);
-    last_nt = n;
+    last_nt = n; last_wide = false; last_mega8 = false;
     for (int i = 0; i < n; ++i) out[i] = in->tok[i];
     return n;
 }
 void ae_engine::accept(int m) {
     if (m < 1 || m > last_nt) throw std::runtime_error("accept: 1..n of the last verify");
-    if (last_wide) {
-        last_wide = false;
+    if (last_wide || last_mega8) {
+        const bool was_wide = last_wide;
+        last_wide = false; last_mega8 = false;
         const int n = last_nt; last_nt = 0;
-        if (m == n) return;   // batch() already advanced history, slot and draft KV over all n tokens
+        if (m == n) {
+            if (!was_wide) sslot = (w_sslot0 + 1) % mk::NSL;
+            return;
+        }
+        if (wide_replay_mode == 0 && rb_layers_d != nullptr) {
+            // Zero-replay partial rollback: advance only GDN/PLE recurrent states from untouched slot w_sslot0 to
+            // (w_sslot0 + 1) % NSL over the kept prefix 0..m (target KV and DFlash2 KV are positional and already valid).
+            const double t0 = now();
+            const int s_in = w_sslot0, s_out = (w_sslot0 + 1) % mk::NSL;
+            const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+            if (rb_ple_layer >= 0) {
+                Layer & lp = L[rb_ple_layer];
+                const size_t pz = (size_t) (ple_kern - 1) * ple_ngram * hc * n_embd;
+                bk::ple_rollback(st, lp.ple_hist + s_in * pz, lp.ple_hist + s_out * pz, rb_ple_xn, m, n_embd, hc, ple_kern, ple_ngram);
+            }
+            bk::gdn_rollback(st, rb_layers_d, rb_n_recr, s_in, s_out, nch, ssm_nk, ssm_nv, eps, m);
+            HC(hipStreamSynchronize(st));
+            history.resize(w_pos0 + m); sslot = s_out; df_done = std::min(df_done, w_pos0 + m);
+            w_replay_ms += 1e3 * (now() - t0); ++w_replays;
+            return;
+        }
         // rewind to the state before the launch (ring slot w_sslot0 is untouched) and replay the kept prefix
         history.resize(w_pos0); sslot = w_sslot0; df_done = std::min(df_done, w_pos0);
         const double t0 = now();
@@ -1643,6 +1981,107 @@ void ae_engine::accept(int m) {
     history.resize(history.size() - (last_nt - m));
     sslot = (sslot + m) % mk::NSL;
     last_nt = 0;
+}
+
+int ae_engine::verify_tree(const int * toks, const int * parents, int n, int * out) {
+    if (n < 1 || n > mk::WMAX) throw std::runtime_error("verify_tree: 1..WMAX nodes");
+    if (parents[0] != -1) throw std::runtime_error("verify_tree: parents[0] must be -1");
+    bool is_lin = true;
+    for (int i = 1; i < n; ++i) {
+        if (parents[i] < 0 || parents[i] >= i) throw std::runtime_error("verify_tree: parents must be topologically sorted");
+        if (parents[i] != i - 1) is_lin = false;
+    }
+    if (is_lin) return verify(toks, n, out);
+    if (!mega8_on) throw std::runtime_error("verify_tree: requires decode8 (AE_MEGA8=1)");
+    if ((int) history.size() + n > ctx) throw std::runtime_error("context full");
+    flush_cache_step();
+    const int pos0 = (int) history.size(), s0 = sslot;
+    const double ts0 = now();
+    gather_inputs_tree(toks, parents, n, &in->emb[0][0], &in->ple[0][0]);
+    in->is_tree = 1;
+    in->pos = pos0; in->nt = n; in->slot = s0;
+    for (int i = 0; i < n; ++i) {
+        in->parent[i] = parents[i];
+        in->depth[i] = i == 0 ? 0 : in->depth[parents[i]] + 1;
+        unsigned m = 0u;
+        for (int c = i; c >= 0; c = parents[c]) m |= (1u << c);
+        in->anc_mask[i] = m;
+        const int p1 = parents[i], p2 = p1 >= 0 ? parents[p1] : -1, p3 = p2 >= 0 ? parents[p2] : -1;
+        in->conv_src[i][3] = (int8_t) i;
+        if (p1 < 0) { in->conv_src[i][2] = -1; in->conv_src[i][1] = -2; in->conv_src[i][0] = -3; }
+        else {
+            in->conv_src[i][2] = (int8_t) p1;
+            if (p2 < 0) { in->conv_src[i][1] = -1; in->conv_src[i][0] = -2; }
+            else { in->conv_src[i][1] = (int8_t) p2; in->conv_src[i][0] = p3 >= 0 ? (int8_t) p3 : (int8_t) -1; }
+        }
+        for (int kk = 0; kk < ple_kern - 1; ++kk) {
+            const int lag = (ple_kern - 1 - kk) * ple_ngram;
+            if (in->depth[i] >= lag) {
+                int cur = i;
+                for (int s = 0; s < lag; ++s) cur = parents[cur];
+                in->ple_src[i][kk] = (int8_t) cur;
+            } else {
+                in->ple_src[i][kk] = (int8_t) (in->depth[i] - lag);
+            }
+        }
+    }
+    mg.want_head = 1; mg.prefetch = prefetch_on; mg.save_rb = 1;
+    const double ts1 = now();
+    mk::launch_decode8(st, mg, mega_blocks8);
+    const double ts2 = now();
+    wait_kernel("step8_tree");
+    const double ts3 = now();
+    in->is_tree = 0;
+    pending_cache_nt = n;
+    st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; ++st_n;
+    nt_t[n - 1] += ts3 - ts2; ++nt_n[n - 1];
+    lsel = logits;
+    last_nt = n; last_wide = false; last_mega8 = false; last_tree = true;
+    w_pos0 = pos0; w_sslot0 = s0; w_toks.assign(toks, toks + n);
+    for (int i = 0; i < n; ++i) out[i] = in->tok[i];
+    return n;
+}
+
+void ae_engine::accept_tree(const int * path, int m) {
+    if (!last_tree) { accept(m); return; }
+    if (m < 1 || m > last_nt || path[0] != 0) throw std::runtime_error("accept_tree: invalid path");
+    bk::TreePath tp{}; tp.m = m;
+    for (int i = 0; i < m; ++i) {
+        if (path[i] < 0 || path[i] >= last_nt || (i > 0 && path[i] <= path[i - 1]))
+            throw std::runtime_error("accept_tree: path must be strictly increasing");
+        tp.idx[i] = path[i];
+    }
+    const double t0 = now();
+    const int s_in = w_sslot0, s_out = (w_sslot0 + 1) % mk::NSL;
+    const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+    bk::KvLayers kvl{}; kvl.n_attn = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        if (!L[il].recr && kvl.n_attn < 16) { kvl.kc[kvl.n_attn] = L[il].kc; kvl.vc[kvl.n_attn] = L[il].vc; ++kvl.n_attn; }
+    }
+    bk::kv_compact(st, kvl, w_pos0, k::kv_row_bytes(kv_k), k::kv_row_bytes(kv_v), n_kv, tp);
+    if (qsa_on) {
+        bk::QsaLayers ql{}; ql.n_attn = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            if (!L[il].recr && L[il].idx_kp && ql.n_attn < 16) {
+                ql.kn[ql.n_attn] = L[il].idx_kn; ql.kp[ql.n_attn] = L[il].idx_kp; ql.kraw[ql.n_attn] = L[il].idx_kraw;
+                ++ql.n_attn;
+            }
+        }
+        bk::qsa_compact(st, ql, w_pos0, tp, n_rot, rope_base, eps);
+    }
+    if (df_on && mg.tree_feat && mg.feat)
+        bk::feat_compact(st, mg.tree_feat, mg.feat, w_pos0, mk::df::NTAP * n_embd, mk::df::FR - 1, tp);
+    if (rb_ple_layer >= 0) {
+        Layer & lp = L[rb_ple_layer];
+        const size_t pz = (size_t) (ple_kern - 1) * ple_ngram * hc * n_embd;
+        bk::ple_rollback_path(st, lp.ple_hist + s_in * pz, lp.ple_hist + s_out * pz, rb_ple_xn, tp, n_embd, hc, ple_kern, ple_ngram);
+    }
+    bk::gdn_rollback_path(st, rb_layers_d, rb_n_recr, s_in, s_out, nch, ssm_nk, ssm_nv, eps, tp);
+    HC(hipStreamSynchronize(st));
+    for (int i = 0; i < m; ++i) history.push_back(w_toks[path[i]]);
+    sslot = s_out;
+    last_tree = false; last_nt = 0;
+    w_replay_ms += 1e3 * (now() - t0); ++w_replays;
 }
 
 void ae_engine::swap_arena() {
@@ -1657,23 +2096,86 @@ void ae_engine::swap_arena() {
     swap(b_amax, wa.amax); swap(b_amax_h, wa.amax_h);
 }
 
+static size_t row_chunk_bytes(int type, int K) {
+    if (type == k::Q8_0R) return (size_t) (K / 256) * 272;
+    if (type == k::Q5_K) return (size_t) (K / 256) * 176;
+    if (type == k::Q4_K) return (size_t) (K / 256) * 144;
+    throw std::runtime_error("unsupported column-chunk layout type " + std::to_string(type));
+}
+
+// DFlash2: inject n feature-ring positions starting at p0 in one batched pass on the wide arena (keeps b_arena overlay intact)
+void ae_engine::df_inject_batch(int p0, int n) {
+    namespace D = mk::df;
+    if (!df_on || n <= 0 || wide_max <= 0) return;
+    const int E = n_embd, ldf = D::NTAP * E;
+    swap_arena();
+    try {
+        bk::DfKV kp{};
+        for (int l = 0; l < D::NL; ++l) { kp.kn[l] = df_kn[l]; kp.kc[l] = df_kc[l]; kp.vc[l] = df_vc[l]; }
+        int rem = n, cur = p0;
+        while (rem > 0) {
+            const int r0 = cur & (D::FR - 1);
+            const int m = std::min({rem, nb, D::FR - r0});
+            const float * fp = dg.feat + (size_t) r0 * ldf;
+            for (int k = 0; k < D::NTAP; ++k)
+                bk::gemm(st, df_fc.type, df_fc.d + (size_t) k * row_chunk_bytes(df_fc.type, E), df_fc.rb, E, E, fp + k * E, ldf, b_ple, E, m,
+                         1.f, k ? 1.f : 0.f);
+            bk::rms_rows(st, b_ple, E, df_encn, b_emb, E, m, E, df_eps);
+            bk::gemm(st, df_injkv.type, df_injkv.d, df_injkv.rb, df_injkv.K, df_injkv.rows, b_emb, E, b_big, ldb, m);
+            bk::df_kv_store(st, b_big, ldb, m, cur, kp, df_eps, df_base, D::RING);
+            cur += m; rem -= m;
+        }
+    } catch (...) { swap_arena(); throw; }
+    swap_arena();
+}
+
 // DFlash2: inject the feature-ring positions the megakernel consumed since the last draft() (n-gram drafts skip it)
 // into the draft KV, so a batched pass that injects its own positions leaves no hole behind it
 void ae_engine::df_catch_up() {
     if (!df_on) return;
     const int H = (int) history.size();
     int p0 = std::max(df_done, H - (mk::df::FR - mk::TMAX));
-    while (p0 < H) { const int k = std::min(mk::TMAX, H - p0); draft_launch(k, p0, 0, 0, 0); p0 += k; }
+    if (H - p0 > mk::TMAX && wide_max > 0) {
+        df_inject_batch(p0, H - p0);
+        p0 = H;
+    } else {
+        while (p0 < H) { const int k = std::min(mk::TMAX, H - p0); draft_launch(k, p0, 0, 0, 0); p0 += k; }
+    }
     df_done = std::max(df_done, H);
+}
+
+void ae_engine::alloc_wide_rb() {
+    rb_cap = std::max(wide_max, mk::WMAX);
+    const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
+    rb_recr_idx.assign(n_layer, -1);
+    rb_n_recr = 0; rb_ple_layer = -1;
+    for (int il = 0; il < n_layer; ++il) {
+        if (L[il].recr) rb_recr_idx[il] = rb_n_recr++;
+        if (L[il].ple) rb_ple_layer = il;
+    }
+    const size_t x_stride = (size_t) rb_cap * nch;
+    const size_t ba_stride = (size_t) rb_cap * (2 * ssm_nv);
+    rb_gdn_x = dalloc<float>((size_t) rb_n_recr * x_stride);
+    rb_gdn_ba = dalloc<float>((size_t) rb_n_recr * ba_stride);
+    if (rb_ple_layer >= 0) rb_ple_xn = dalloc<float>((size_t) rb_cap * hc * n_embd);
+    std::vector<bk::RbLayer> h(rb_n_recr);
+    for (int il = 0; il < n_layer; ++il) {
+        const int ri = rb_recr_idx[il];
+        if (ri < 0) continue;
+        h[ri] = bk::RbLayer{L[il].conv_w, L[il].dt, L[il].ssm_a, L[il].conv_state, L[il].state,
+                            rb_gdn_x + (size_t) ri * x_stride, rb_gdn_ba + (size_t) ri * ba_stride};
+    }
+    rb_layers_d = (bk::RbLayer *) dupload(h.data(), h.size() * sizeof(bk::RbLayer));
 }
 
 int ae_engine::verify_wide(const int * toks, int n, int * out) {
     if (n < 1 || n > wide_max) throw std::runtime_error("verify: too many tokens for the wide path (AE_WIDE_VERIFY)");
+    flush_cache_step();
     df_catch_up();
     const int pos0 = (int) history.size(), s0 = sslot;
     const double t0 = now();
     swap_arena();
-    try { batch(toks, n, n, true); }
+    try { batch(toks, n, n, true, wide_replay_mode == 0 && rb_layers_d != nullptr); }
     catch (...) { swap_arena(); b_last_out = 0; throw; }
     for (int i = 0; i < n; ++i) out[i] = b_amax_h[i];
     w_logits = b_logits;
@@ -1688,7 +2190,7 @@ int ae_engine::verify_wide(const int * toks, int n, int * out) {
 // consume toks[0..m) from the current slot without logits (rollback of a wide verify)
 void ae_engine::replay(const int * toks, int m) {
     if (m <= 0) return;
-    if (wide_replay_mega) {
+    if (wide_replay_mode == 1) {
         for (int i = 0; i < m;) {
             const int k = std::min(mk::TMAX, m - i);
             launch(toks + i, k, false);
@@ -1708,13 +2210,6 @@ void ae_engine::replay(const int * toks, int m) {
 
 // ------------------------------------------------------------------ DFlash2 drafter
 
-static size_t row_chunk_bytes(int type, int K) {
-    if (type == k::Q8_0R) return (size_t) (K / 256) * 272;
-    if (type == k::Q5_K) return (size_t) (K / 256) * 176;
-    if (type == k::Q4_K) return (size_t) (K / 256) * 144;
-    throw std::runtime_error("unsupported column-chunk layout type " + std::to_string(type));
-}
-
 void ae_engine::load_draft(const std::string & path) {
     namespace D = mk::df;
     const double t0 = now();
@@ -1731,7 +2226,9 @@ void ae_engine::load_draft(const std::string & path) {
     need_i("selector_rank", D::RANK); need_i("selector_top_k", D::TOPK); need_i("conv_kernel_size", 2); need_i("conv_group_size", 16);
     need_i("attention.sliding_window", D::WIN); need_i("rope.dimension_count", D::HD);
     if (F.geti(a + "attention.causal", 0) != 1) throw std::runtime_error("DFlash2 draft: the engine needs causal block attention");
-    if (F.geti(a + "block_size", 0) < mk::TMAX) throw std::runtime_error("DFlash2 draft: block size below the engine's block");
+    const int df_bsz = (int) F.geti(a + "block_size", 0);
+    if (df_bsz < mk::TMAX) throw std::runtime_error("DFlash2 draft: block size below the engine's block");
+    df_block_max = std::clamp(df_bsz, mk::TMAX, mk::df::BMAX);
     if (const auto * sec = F.getv(a + "rope.dimension_sections"); sec && !(sec->ai.size() >= 1 && sec->ai[0] == D::HD / 2))
         throw std::runtime_error("DFlash2 draft: rope sections other than [64, 0, 0, 0] (plain NEOX over the head)");
     const auto * tl = F.getv(a + "target_layers");
@@ -1906,7 +2403,7 @@ void ae_engine::load_draft(const std::string & path) {
         slot_bytes += dfeatn * sizeof(float);
     }
     d.feat = slots[0].df_feat;
-    const size_t T = mk::TMAX, E = n_embd;
+    const size_t T = mk::df::BMAX, E = n_embd;
     d.x0 = dalloc<float>(T * E); d.ginj = dalloc<float>(T * E); d.kvraw = dalloc<float>(T * D::NL * 4 * D::HD);
     d.x = dalloc<float>(T * E); d.xn = dalloc<float>(T * E); d.dyn = dalloc<float>(T * D::DYN); d.dyn2 = dalloc<float>(T * D::DYN);
     d.qkv = dalloc<float>(T * D::QKV); d.q = dalloc<float>(T * D::NH * D::HD);
@@ -1930,7 +2427,7 @@ void ae_engine::load_draft(const std::string & path) {
     df_on = true; df_done = 0;
     fprintf(stderr, "ae: DFlash2 draft %s: taps", path.c_str());
     for (int v : df_taps) fprintf(stderr, " %d", v);
-    fprintf(stderr, ", mask %d, rope base %g, draft vocabulary %d, loaded in %.1fs\n", df_mask, df_base, df_vocab, now() - t0);
+    fprintf(stderr, ", mask %d, rope base %g, block %d, draft vocabulary %d, loaded in %.1fs\n", df_mask, df_base, df_block_max, df_vocab, now() - t0);
 }
 
 void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor) {
@@ -1942,7 +2439,7 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
         for (int i = 1; i < nb; ++i) memcpy(din->emb[i], df_mask_emb.data(), sizeof(float) * n_embd);
     }
     const double t0 = now();
-    mk::launch_draft(st, mg, dg, mega_blocks);
+    mk::launch_draft(st, mg, dg, mega_blocks, nb > mk::TMAX || n_inj > mk::TMAX);
     // Overlap deferred cache bookkeeping and anchor PLE gather with draft_kernel execution.
     flush_cache_step();
     if (nb > 0 && anchor >= 0 && anchor < n_vocab) {
@@ -1966,25 +2463,105 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
     if (mg.trace) trace_collect(true);
 }
 
-// n_max (<= TMAX - 1) draft tokens after anchor, the token at position history.size() (not consumed yet); returns how
-// many were written to out. n_max = 0: only bring the draft KV up to date.
+// n_max (<= min(df_block_max, verify_max) - 1) draft tokens after anchor, the token at position history.size() (not consumed yet);
+// returns how many were written to out. n_max = 0: only bring the draft KV up to date.
 int ae_engine::draft(int anchor, int n_max, int * out) {
     namespace D = mk::df;
     if (!df_on) throw std::runtime_error("draft: no DFlash2 draft loaded (AE_DFLASH2)");
     const int H = (int) history.size();
-    n_max = std::clamp(n_max, 0, mk::TMAX - 1);
-    // the target features of positions [df_done, H) are still in the ring (the last FR - TMAX positions at most)
-    int p0 = std::max(df_done, H - (D::FR - mk::TMAX));
-    while (H - p0 > mk::TMAX) { draft_launch(mk::TMAX, p0, 0, 0, 0); p0 += mk::TMAX; }
+    const int vmax = std::max({mk::TMAX, mega8_on ? mk::WMAX : 0, wide_max});
+    const int max_d = std::min(df_block_max, vmax) - 1;
+    n_max = std::clamp(n_max, 0, max_d);
+    // the target features of positions [df_done, H) are still in the ring (the last FR - WMAX positions at most)
+    int p0 = std::max(df_done, H - (D::FR - mk::WMAX));
+    const int inj_lim = (n_max + 1 > mk::TMAX) ? D::BMAX : mk::TMAX;
+    if (H - p0 > inj_lim && wide_max > 0) {
+        df_inject_batch(p0, H - p0);
+        p0 = H;
+    } else {
+        while (H - p0 > inj_lim) { draft_launch(inj_lim, p0, 0, 0, 0); p0 += inj_lim; }
+    }
     const int nb = n_max > 0 ? n_max + 1 : 0;
     draft_launch(H - p0, p0, nb, H, anchor);
     df_done = H;
     if (nb == 0) return 0;
-    // greedy walk of the lattice (llama.cpp common_speculative_impl_draft_dflash2::draft), cut where it gets unsure: a
-    // draft token costs a verification row (about an eighth of a step: its experts) whether it is accepted or not. The
-    // step's confidence is the chosen candidate's softmax over the 16 candidates; measured on 667 launches (code, prose,
-    // math, German, chat, lists), its running product predicts acceptance well (>= 0.9: 92-95% accepted, < 0.4: < 35%)
-    // and a cut at 0.4 gave 8% more tokens per second overall, 10-20% on prose and German (0 drafts: a plain step).
+    static const bool use_viterbi = !(getenv("AE_DF_VITERBI") && atoi(getenv("AE_DF_VITERBI")) == 0);
+    static const bool use_rate = !(getenv("AE_DF_RATE") && atoi(getenv("AE_DF_RATE")) == 0);
+    if (use_viterbi && n_max > 1) {
+        // Exact Viterbi DP over the 16x16 log-probability selector lattice: finds the maximum-joint-probability trajectory
+        // of every length 1..n_max. For n_max > TMAX - 1 (Block-8), selects the draft length k maximizing expected
+        // accepted tokens / ms (using measured launch costs, jumping the N=4->5 cliff only when Block-8 beats N=4).
+        float dp[16][D::TOPK];
+        int prev[16][D::TOPK];
+        int best_j[16];
+        float best_p[16];
+        const float log_cut = df_conf > 0.f ? logf(df_conf) : -1e30f;
+        int conf_len = 0;
+        for (int t = 0; t < n_max; ++t) {
+            const float * row = din->lat[t];
+            if (t == 0) {
+                const float * sc = row + D::TOPK;   // predecessor 0 = anchor
+                float mx = sc[0];
+                for (int j = 1; j < D::TOPK; ++j) mx = std::max(mx, sc[j]);
+                float z = 0.f;
+                for (int j = 0; j < D::TOPK; ++j) z += expf(sc[j] - mx);
+                const float lz = mx + logf(z);
+                int bj = 0;
+                for (int j = 0; j < D::TOPK; ++j) {
+                    dp[0][j] = sc[j] - lz; prev[0][j] = 0;
+                    if (dp[0][j] > dp[0][bj]) bj = j;
+                }
+                best_j[0] = bj; best_p[0] = expf(dp[0][bj]);
+                if (dp[0][bj] >= log_cut) conf_len = 1;
+            } else {
+                for (int j = 0; j < D::TOPK; ++j) { dp[t][j] = -1e30f; prev[t][j] = 0; }
+                for (int k = 0; k < D::TOPK; ++k) {
+                    const float base = dp[t - 1][k];
+                    const float * sc = row + D::TOPK + k * D::TOPK;
+                    float mx = sc[0];
+                    for (int j = 1; j < D::TOPK; ++j) mx = std::max(mx, sc[j]);
+                    float z = 0.f;
+                    for (int j = 0; j < D::TOPK; ++j) z += expf(sc[j] - mx);
+                    const float lz = mx + logf(z);
+                    for (int j = 0; j < D::TOPK; ++j) {
+                        const float v = base + (sc[j] - lz);
+                        if (v > dp[t][j]) { dp[t][j] = v; prev[t][j] = k; }
+                    }
+                }
+                int bj = 0;
+                for (int j = 1; j < D::TOPK; ++j) if (dp[t][j] > dp[t][bj]) bj = j;
+                best_j[t] = bj; best_p[t] = expf(dp[t][bj]);
+                if (conf_len == t && dp[t][bj] >= log_cut) conf_len = t + 1;
+            }
+        }
+        int best_len = conf_len;
+        if (use_rate && n_max >= mk::TMAX) {
+            static const float prior_ms[8] = {9.8f, 12.6f, 14.1f, 15.6f, 19.2f, 20.8f, 22.0f, 23.2f};
+            const float d_ms = df_launches >= 3 ? (float) (df_ms / df_launches) : 2.3f;
+            auto vcost = [&](int k) -> float {
+                const int w = std::min(k, mk::WMAX - 1);
+                float c = (nt_n[w] >= 3) ? (float) (1e3 * nt_t[w] / nt_n[w]) : prior_ms[w];
+                if (k >= mk::TMAX) c += 0.40f;   // expected partial rollback overhead
+                return c + d_ms;
+            };
+            float gain = 1.0f;
+            best_len = 0;
+            float best_rate = gain / vcost(0);
+            for (int t = 0; t < n_max; ++t) {
+                gain += best_p[t];
+                const float r = gain / vcost(t + 1);
+                if (best_p[t] >= 0.08f && r > best_rate) {
+                    best_rate = r;
+                    best_len = t + 1;
+                }
+            }
+        }
+        int idx[16];
+        for (int t = best_len - 1, cur = (best_len > 0 ? best_j[best_len - 1] : 0); t >= 0; --t) { idx[t] = cur; cur = prev[t][cur]; }
+        for (int t = 0; t < best_len; ++t) out[t] = (int) din->lat[t][idx[t]];
+        return best_len;
+    }
+    // greedy walk fallback (AE_DF_VITERBI=0 or n_max == 1)
     int pred = 0, n = 0;
     float conf = 1.f;
     for (int t = 0; t < n_max; ++t) {
@@ -1999,6 +2576,134 @@ int ae_engine::draft(int anchor, int n_max, int * out) {
         out[n++] = (int) row[best];
     }
     return n;
+}
+
+// Best-first Diffusion Draft Tree (DDTree) over DFlash2's 16x16 selector lattice (up to max_nodes <= WMAX = 8):
+// greedily adds highest joint-probability nodes (provably maximizing E[accepted tokens] for every tree size k <= max_nodes),
+// then selects the rate-optimal tree size k in 1..max_nodes maximizing E[acc(k)] / (verify_cost(k) + draft_ms).
+int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * parents_out) {
+    namespace D = mk::df;
+    if (!df_on) throw std::runtime_error("draft_tree: no DFlash2 draft loaded (AE_DFLASH2)");
+    const int vmax = std::max({mk::TMAX, mega8_on ? mk::WMAX : 0, wide_max});
+    max_nodes = std::clamp(max_nodes, 1, std::min({df_block_max, vmax, mk::WMAX}));
+    const int H = (int) history.size();
+    int p0 = std::max(df_done, H - (D::FR - mk::WMAX));
+    const int inj_lim = (max_nodes > mk::TMAX) ? D::BMAX : mk::TMAX;
+    if (H - p0 > inj_lim && wide_max > 0) {
+        df_inject_batch(p0, H - p0);
+        p0 = H;
+    } else {
+        while (H - p0 > inj_lim) { draft_launch(inj_lim, p0, 0, 0, 0); p0 += inj_lim; }
+    }
+    const int nb = max_nodes > 1 ? max_nodes : 0;
+    draft_launch(H - p0, p0, nb, H, anchor);
+    df_done = H;
+    toks_out[0] = anchor; parents_out[0] = -1;
+    if (max_nodes <= 1) return 1;
+
+    static const bool use_tree = !(getenv("AE_DDTREE") && atoi(getenv("AE_DDTREE")) == 0);
+    const int T = max_nodes - 1;
+    int cands[mk::WMAX][D::TOPK];
+    float lprobs[mk::WMAX][D::TOPK][D::TOPK];
+    for (int t = 0; t < T; ++t) {
+        const float * row = din->lat[t];
+        for (int j = 0; j < D::TOPK; ++j) cands[t][j] = (int) row[j];
+        const int nk = (t == 0) ? 1 : D::TOPK;
+        for (int k = 0; k < nk; ++k) {
+            const float * sc = row + D::TOPK + k * D::TOPK;
+            float mx = sc[0];
+            for (int j = 1; j < D::TOPK; ++j) mx = std::max(mx, sc[j]);
+            float z = 0.f;
+            for (int j = 0; j < D::TOPK; ++j) z += expf(sc[j] - mx);
+            const float lz = mx + logf(z);
+            for (int j = 0; j < D::TOPK; ++j) lprobs[t][k][j] = sc[j] - lz;
+        }
+    }
+
+    int n_nodes = 1;
+    float node_p[mk::WMAX]; node_p[0] = 1.0f;
+    if (!use_tree || !mega8_on) {
+        float dp[mk::WMAX][D::TOPK]; int prev[mk::WMAX][D::TOPK]; int bj_arr[mk::WMAX];
+        for (int t = 0; t < T; ++t) {
+            if (t == 0) {
+                int bj = 0;
+                for (int j = 0; j < D::TOPK; ++j) { dp[0][j] = lprobs[0][0][j]; prev[0][j] = 0; if (dp[0][j] > dp[0][bj]) bj = j; }
+                bj_arr[0] = bj;
+            } else {
+                for (int j = 0; j < D::TOPK; ++j) { dp[t][j] = -1e30f; prev[t][j] = 0; }
+                for (int k = 0; k < D::TOPK; ++k)
+                    for (int j = 0; j < D::TOPK; ++j) {
+                        const float v = dp[t - 1][k] + lprobs[t][k][j];
+                        if (v > dp[t][j]) { dp[t][j] = v; prev[t][j] = k; }
+                    }
+                int bj = 0;
+                for (int j = 1; j < D::TOPK; ++j) if (dp[t][j] > dp[t][bj]) bj = j;
+                bj_arr[t] = bj;
+            }
+        }
+        int idx[mk::WMAX];
+        for (int t = T - 1, cur = bj_arr[T - 1]; t >= 0; --t) { idx[t] = cur; cur = prev[t][cur]; }
+        for (int t = 0; t < T; ++t) {
+            toks_out[t + 1] = cands[t][idx[t]]; parents_out[t + 1] = t; node_p[t + 1] = expf(dp[t][idx[t]]);
+        }
+        n_nodes = max_nodes;
+    } else {
+        struct Cand { float lp; int par, t, j, tid; };
+        std::vector<Cand> pool; pool.reserve(128);
+        for (int j = 0; j < D::TOPK; ++j) pool.push_back({lprobs[0][0][j], 0, 0, j, cands[0][j]});
+        while (n_nodes < max_nodes && !pool.empty()) {
+            int bi = 0;
+            for (int i = 1; i < (int) pool.size(); ++i) if (pool[i].lp > pool[bi].lp) bi = i;
+            const Cand best = pool[bi];
+            pool[bi] = pool.back(); pool.pop_back();
+            bool dup = false;
+            for (int i = 1; i < n_nodes; ++i) if (parents_out[i] == best.par && toks_out[i] == best.tid) { dup = true; break; }
+            if (dup) continue;
+            const int nid = n_nodes++;
+            toks_out[nid] = best.tid; parents_out[nid] = best.par; node_p[nid] = expf(best.lp);
+            if (best.t + 1 < T) {
+                const int nt2 = best.t + 1;
+                for (int j2 = 0; j2 < D::TOPK; ++j2)
+                    pool.push_back({best.lp + lprobs[nt2][best.j][j2], nid, nt2, j2, cands[nt2][j2]});
+            }
+        }
+    }
+
+    // Smooth monotonic cost curve scaled by measured N=4 / N=8 latency (avoids jagged per-width cold-miss noise
+    // causing draft_tree to prematurely truncate N=8 down to N=7 or N=4).
+    static const float base_ms[8] = {9.5f, 12.4f, 13.9f, 15.4f, 18.6f, 19.6f, 20.6f, 21.6f};
+    const float sc_lo = (nt_n[3] >= 3) ? std::clamp((float) (1e3 * nt_t[3] / nt_n[3]) / base_ms[3], 0.85f, 1.5f) : 1.0f;
+    float sc_hi = sc_lo;
+    {
+        double wsum = 0.0, tsum = 0.0;
+        for (int w = 4; w < mk::WMAX; ++w) {
+            if (nt_n[w] > 0) { tsum += 1e3 * nt_t[w]; wsum += (double) nt_n[w] * base_ms[w]; }
+        }
+        if (wsum > 0.0) sc_hi = std::clamp((float) (tsum / wsum), 0.85f, 1.6f);
+    }
+    const float d_ms = df_launches >= 3 ? (float) (df_ms / df_launches) : (max_nodes > 4 ? 2.2f : 1.5f);
+    auto vcost = [&](int k, bool lin) -> float {
+        const int w = std::min(k - 1, mk::WMAX - 1);
+        float c;
+        if (lin && k <= mk::TMAX) c = base_ms[w] * sc_lo;
+        else if (k <= mk::TMAX) c = base_ms[w] * sc_hi + 1.8f;   // non-linear N<=4 tree runs on decode8 + rollback
+        else c = base_ms[w] * sc_hi + 0.55f;                     // decode8 + tree accept rollback
+        return c + d_ms;
+    };
+    float gain = 1.0f;
+    int best_k = 1;
+    float best_rate = gain / vcost(1, true);
+    bool lin = true;
+    for (int k = 2; k <= n_nodes; ++k) {
+        if (parents_out[k - 1] != k - 2) lin = false;
+        gain += node_p[k - 1];
+        const float r = gain / vcost(k, lin);
+        if (node_p[k - 1] >= 0.04f && r > best_rate) {
+            best_rate = r;
+            best_k = k;
+        }
+    }
+    return best_k;
 }
 
 void ae_engine::save_counts() {
@@ -2021,7 +2726,7 @@ void ae_engine::save_counts() {
 // ------------------------------------------------------------------ batched path (prefill / verification)
 
 void ae_engine::alloc_batch(int n) {
-    nb = n; nb_out = std::min(n, 16);
+    nb = n; nb_out = std::min(n, 32);
     const int HCE = hc * n_embd, nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk, nffe = n_ff_exp;
     ldli = (hc_lo + hc + 3) / 4 * 4;
     ldb = std::max(nch + ssm_nv * ssm_dk + 2 * ssm_nv, n_head * 2 * head_dim + 2 * n_kv * head_dim);
@@ -2092,7 +2797,7 @@ void ae_engine::apply_table_updates() {
 }
 
 // n tokens at positions history.size() ..; logits (and arg-max) for the last n_out tokens; returns the arg-max of the last
-int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
+int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool save_rb) {
     if (n <= 0) return -1;
     if (n > nb) throw std::runtime_error("batch larger than AE_UBATCH");
     if (n_out < 0 || n_out > std::min(n, nb_out)) throw std::runtime_error("too many logit rows requested");
@@ -2153,7 +2858,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
             const size_t pz = (size_t) (ple_kern - 1) * ple_ngram * hc * n_embd;
             bk::ple(st, b_res[cur], b_res[cur ^ 1], add, inj, ldli, b_plekv, ldkv, l.ple_nk, l.ple_nq, l.ple_nc, l.ple_cw, l.ple_hist + sslot * pz,
                     l.ple_hist + ((sslot + 1) % mk::NSL) * pz, b_pleg, n, E, hc,
-                    ple_kern, ple_ngram, eps);
+                    ple_kern, ple_ngram, eps, save_rb ? rb_ple_xn : nullptr);
             cur ^= 1; add = nullptr;
         }
         bk::hc_pre(st, b_res[cur], b_res[cur ^ 1], add, inj, ldli, l.hc_attn_norm, b_xn, n, E, hc, eps); cur ^= 1;
@@ -2175,7 +2880,10 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
             const float * cs = l.conv_state + (size_t) sslot * (conv_k - 1) * nch;
             float * cn = l.conv_state + (size_t) ((sslot + 1) % mk::NSL) * (conv_k - 1) * nch;
             P(4);
-            bk::gdn_conv(st, b_big, ldb, cs, cn, l.conv_w, b_conv, nch, n);
+            const int ri = save_rb ? rb_recr_idx[il] : -1;
+            float * sx = ri >= 0 ? rb_gdn_x + (size_t) ri * rb_cap * nch : nullptr;
+            float * sba = ri >= 0 ? rb_gdn_ba + (size_t) ri * rb_cap * (2 * ssm_nv) : nullptr;
+            bk::gdn_conv(st, b_big, ldb, cs, cn, l.conv_w, b_conv, nch, n, sx, sba, ssm_nv, ssm_nv * ssm_dk);
             const size_t sz = (size_t) ssm_nv * ssm_dk * ssm_dk;
             bk::gdn_rec(st, b_conv, nch, b_big, ldb, l.dt, l.ssm_a, l.state + sslot * sz, l.state + ((sslot + 1) % mk::NSL) * sz, l.ssm_norm, b_go,
                         ssm_nk, ssm_nv, eps, n);
@@ -2184,9 +2892,21 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
         } else {
             int off = 0;
             for (int i = 0; i < l.wqkv.n; ++i) { G(l.wqkv.m[i], b_xm, E, b_big + off, ldb, n); off += l.wqkv.m[i].rows; }
+            const int idx_off = off;
+            const bool layer_qsa = qsa_on && l.idx_kp != nullptr && l.idx_qk.rows > 0;
+            if (layer_qsa) G(l.idx_qk, b_xm, E, b_big + idx_off, ldb, n);
             P(4);
             bk::attn_prep(st, b_big, ldb, l.q_norm, l.k_norm, b_q, l.kc, l.vc, kv_k, kv_v, pos0, n, n_head, n_kv, head_dim, n_rot, rope_base, eps);
-            bk::attn(st, b_q, l.kc, l.vc, kv_k, kv_v, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim);
+            const int * sel_p = nullptr; int n_sel = 0;
+            if (layer_qsa) {
+                bk::qsa_prep_pool(st, b_big + idx_off, ldb, l.idx_qn, l.idx_kn, l.idx_kp, l.idx_kraw, pos0, n, n_rot, rope_base, eps);
+                if (pos0 / mk::QSA_KPOOL > mk::QSA_TOPP && n <= 64) {
+                    bk::qsa_select(st, b_big + idx_off, ldb, l.idx_kp, qsa_scores, qsa_hist, qsa_sel, qsa_nsel, pos0, n);
+                    sel_p = qsa_sel;
+                    n_sel = mk::QSA_TOPP * mk::QSA_KPOOL + (pos0 + n - (pos0 / mk::QSA_KPOOL) * mk::QSA_KPOOL);
+                }
+            }
+            bk::attn(st, b_q, l.kc, l.vc, kv_k, kv_v, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim, sel_p, n_sel);
             P(3);
             G(l.wo, b_att, n_head * head_dim, b_blk, E, n);
         }
@@ -2202,15 +2922,18 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
         bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
         P(5);
         if (l.te_gu == k::HQ3) bk::wht32(st, b_xm, E, n);
-        bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper);
-        bk::swiglu(st, b_gu, b_act, n_ff_exp, n * n_used);
-        if (l.te_d == k::HQ3) bk::wht32(st, b_act, n_ff_exp, n * n_used);
-        bk::gemm_moe(st, l.te_d, l.dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper);
+        bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper, n);
+        if (l.te_d == k::HQ3) {
+            bk::swiglu_wht32_gemm_moe(st, l.te_d, l.dtab, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_gu, b_act, b_dn, E, maxper, n * n_used);
+        } else {
+            bk::swiglu(st, b_gu, b_act, n_ff_exp, n * n_used);
+            bk::gemm_moe(st, l.te_d, l.dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper, n * n_used);
+        }
         P(1);
         G(l.sh_gate, b_xm, E, b_shgu, 2 * n_ff_sh, n);
         G(l.sh_up, b_xm, E, b_shgu + n_ff_sh, 2 * n_ff_sh, n);
-        bk::swiglu(st, b_shgu, b_shact, n_ff_sh, n);
-        if (l.te_d == k::HQ3) bk::wht32(st, b_shact, n_ff_sh, n);
+        if (l.te_d == k::HQ3) bk::swiglu_wht32(st, b_shgu, b_shact, n_ff_sh, n);
+        else bk::swiglu(st, b_shgu, b_shact, n_ff_sh, n);
         G(l.sh_down, b_shact, n_ff_sh, b_sh, E, n);
         bk::moe_combine(st, b_dn, b_sh, b_w, b_ffn, E, n_used, n);
         add = b_ffn; inj = b_lif + hc_lo;
@@ -2298,7 +3021,7 @@ int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
 void ae_reset(ae_engine * e) {
     e->flush_cache_step(); e->pre_tok = -1;
     HC(hipStreamSynchronize(e->st));
-    e->history.clear(); e->sslot = 0; e->last_nt = 0; e->last_wide = false; e->df_done = 0;
+    e->history.clear(); e->sslot = 0; e->last_nt = 0; e->last_wide = false; e->last_mega8 = false; e->last_tree = false; e->df_done = 0;
     for (auto & l : e->L) {
         if (l.recr) {
             HC(hipMemset(l.conv_state, 0, sizeof(float) * mk::NSL * (e->conv_k - 1) * (2 * e->ssm_nk * e->ssm_dk + e->ssm_nv * e->ssm_dk)));
@@ -2315,7 +3038,7 @@ int ae_accept(ae_engine * e, int m) {
     try { e->accept(m); return 0; }
     catch (const std::exception & ex) { fprintf(stderr, "ae_accept: %s\n", ex.what()); return -2; }
 }
-int ae_verify_max(ae_engine * e) { return std::max(mk::TMAX, e->wide_max); }
+int ae_verify_max(ae_engine * e) { return std::max({mk::TMAX, e->mega8_on ? mk::WMAX : 0, e->wide_max}); }
 // wide verification counters: verifies, their ms, replays (partial accepts), their ms
 void ae_wide_stats(ae_engine * e, double * out) { out[0] = (double) e->w_n; out[1] = e->w_ms; out[2] = (double) e->w_replays; out[3] = e->w_replay_ms; }
 int ae_verify_select(ae_engine * e, int i) {   // logits row i of the last verify becomes the one ae_logits / ae_topk read
@@ -2326,10 +3049,11 @@ int ae_verify_select(ae_engine * e, int i) {   // logits row i of the last verif
 }
 void ae_free(ae_engine * e) {
     if (!e) return;
-    // nothing may still run on the memory freed below: expert moves on the copy stream, and the caller must not
-    // launch from another thread (the server waits for its request first: freed buffers under a launch fault the GPU)
+    // nothing may still run on the memory freed below: sync compute first so in->ids is valid for flush_cache_step,
+    // then sync again so any async copies flush_cache_step enqueued on x_cs finish before hipFree / hipHostFree.
     (void) hipDeviceSynchronize();
     e->flush_cache_step();
+    (void) hipDeviceSynchronize();
     e->P_print(e->prof_steps);
     e->trace_print();
     e->cache_print();
@@ -2376,7 +3100,7 @@ int ae_state_save(ae_engine * e, int slot) {
 }
 int ae_state_load(ae_engine * e, int slot) {
     if (slot < 0 || slot >= (int) e->ckpt.size() || !e->ckpt[slot].ok) return -1;
-    e->flush_cache_step(); e->pre_tok = -1; e->last_nt = 0; e->last_wide = false;
+    e->flush_cache_step(); e->pre_tok = -1; e->last_nt = 0; e->last_wide = false; e->last_mega8 = false; e->last_tree = false;
     auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
     HC(hipStreamSynchronize(e->st));
     for (size_t i = 0; i < bufs.size(); ++i) HC(hipMemcpy(bufs[i].first, c.bufs[i].data(), bufs[i].second, hipMemcpyHostToDevice));
@@ -2400,14 +3124,26 @@ int ae_draft(ae_engine * e, int anchor, int n_max, int * out) {
     try { return e->draft(anchor, n_max, out); }
     catch (const std::exception & ex) { fprintf(stderr, "ae_draft: %s\n", ex.what()); return -2; }
 }
-int ae_draft_max(ae_engine * e) { return e->df_on ? mk::TMAX - 1 : 0; }
+int ae_draft_max(ae_engine * e) { return e->df_on ? std::min(e->df_block_max, ae_verify_max(e)) - 1 : 0; }
 // draft timing: launches, total ms; and the last lattice (block positions 1 .. n, [16 ids | 16 x 16 scores] each)
 void ae_draft_stats(ae_engine * e, double * out) { out[0] = (double) e->df_launches; out[1] = e->df_ms; }
 int ae_draft_lattice(ae_engine * e, float * out, int n) {
     if (!e->df_on) return -1;
-    const int m = std::min(n, mk::TMAX);
+    const int m = std::min(n, mk::df::BMAX);
     for (int t = 0; t < m; ++t) memcpy(out + (size_t) t * mk::df::LAT, e->din->lat[t], sizeof(float) * mk::df::LAT);
     return m;
+}
+int ae_draft_tree(ae_engine * e, int anchor, int max_nodes, int * toks, int * parents) {
+    try { return e->draft_tree(anchor, max_nodes, toks, parents); }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_draft_tree: %s\n", ex.what()); return -2; }
+}
+int ae_verify_tree(ae_engine * e, const int * toks, const int * parents, int n, int * out) {
+    try { return e->verify_tree(toks, parents, n, out); }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_verify_tree: %s\n", ex.what()); return -2; }
+}
+int ae_accept_tree(ae_engine * e, const int * path, int m) {
+    try { e->accept_tree(path, m); return 0; }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_accept_tree: %s\n", ex.what()); return -2; }
 }
 int ae_batch(ae_engine * e, const int * toks, int n, int n_out) {
     try { return e->batch(toks, n, n_out); }
@@ -2431,9 +3167,9 @@ void ae_stats(ae_engine * e, double * out) {
 // bookkeeping, then per token count i = 1..TMAX: out[2 + 2i] launches, out[3 + 2i] kernel wait. Writes at most n values
 // and returns how many there are.
 int ae_timing(ae_engine * e, double * out, int n) {
-    double v[4 + 2 * mk::TMAX];
+    double v[4 + 2 * mk::WMAX];
     v[0] = (double) e->st_n; v[1] = 1e3 * e->st_t[2]; v[2] = 1e3 * e->st_t[0]; v[3] = 1e3 * e->st_t[3];
-    for (int i = 0; i < mk::TMAX; ++i) { v[4 + 2 * i] = (double) e->nt_n[i]; v[5 + 2 * i] = 1e3 * e->nt_t[i]; }
+    for (int i = 0; i < mk::WMAX; ++i) { v[4 + 2 * i] = (double) e->nt_n[i]; v[5 + 2 * i] = 1e3 * e->nt_t[i]; }
     const int m = (int) (sizeof(v) / sizeof(v[0]));
     for (int i = 0; i < std::min(n, m); ++i) out[i] = v[i];
     return m;

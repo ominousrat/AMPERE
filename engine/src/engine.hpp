@@ -46,6 +46,13 @@ int           ae_draft(ae_engine * e, int anchor, int n_max, int * out);
 int           ae_draft_max(ae_engine * e);                        // 0 without a draft
 void          ae_draft_stats(ae_engine * e, double * out);       // draft launches, their total ms
 int           ae_draft_lattice(ae_engine * e, float * out, int n);   // the last lattice rows (debug)
+// Diffusion Draft Tree (DDTree) + TreeWY verification (up to WMAX = 8 nodes):
+// ae_draft_tree fills toks[0..n-1] (toks[0] = anchor) and parents[0..n-1] (parents[0] = -1, parents[i] < i), returning n.
+// ae_verify_tree verifies the tree in one persistent megakernel launch and writes per-node argmaxes to out[0..n-1].
+// ae_accept_tree commits the accepted node path[0..m-1] (path[0] == 0, strictly increasing) into KV, DFlash2 ring, GDN & PLE.
+int           ae_draft_tree(ae_engine * e, int anchor, int max_nodes, int * toks, int * parents);
+int           ae_verify_tree(ae_engine * e, const int * toks, const int * parents, int n, int * out);
+int           ae_accept_tree(ae_engine * e, const int * path, int m);
 #ifdef __cplusplus
 }
 #endif

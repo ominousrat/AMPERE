@@ -14,10 +14,10 @@
 | **Host Machine** | Ryzen 7 9800X3D (8C/8T, 96 MB L3), **31.9 GiB RAM** (binding limit; desktop uses ~9 GiB), 15.2 GiB amdgpu GTT, **all 3 monitors on the 9060 XT** `[verified 2026-12-05]` |
 | **Model (`qwen4exp`)** | **Qwen4-35B-A3B** (`UD-IQ4_XS`): 40 trunk layers = 10 × (3 × Gated DeltaNet + 1 × Attention) + blk.40 MTP (unused in native). `E=2048`, `HC=4` (4× residual stream = 8192), `HD=256`, `n_head=16`, `n_kv=2` (GQA 8:1), `nv=32`, `dk=128`, MoE 256 experts (top-8 + 1 shared, `NFF=512`), Layer 1 PLE n-gram table (10.73 GiB IQ4_NL mmap, 16 rows/tok = 1.1 KB), `n_vocab=248320` `[verified 2026-12-21]` |
 | **Draft Model** | `RadixArk/Qwen4-35B-A3B-Dflash2` (converted to `~/models-ampere/Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, load-time requanted to `Q5_K` = 0.17 GiB): 5 non-causal layers, 5 feature taps (layers `20,24,28,32,36`), sliding window `WIN=2048`, `df_vocab=65536`, 16×16 selector lattice `[verified 2026-12-21]` |
-| **Current Speeds** | RX 9060 XT greedy (`--ctx 65536 --ubatch 4096 --vram-reserve 1.2 --kv-type-k q8_0 --kv-type-v q4_0 --dflash2 --wide-verify 16`): **Code 184–189 t/s**, **Prose 132–137 t/s**, **Code Edit 265–309 t/s**, **Prefill ~980–1,410 t/s** `[verified 2026-12-21]` |
-| **Build & Test** | `./ampere.sh engine-build` (runs `engine/build.sh`, `hipcc -O3 -std=c++20 --offload-arch=gfx1200`), `./ampere.sh test` (90 unit tests), GPU jobs via `tools/gpu_run.sh <secs> <cmd>` (always pins `HIP_VISIBLE_DEVICES=0`, RAM-capped scope) |
-| **GPU Safety Rules** | Desktop shares the 9060 XT: (1) always honor `--vram-reserve`; (2) test new device kernels standalone (`engine/test/`) before merging into `mega.hip`; (3) keep `AE_DEADLINE_MS` watchdog working; (4) stop after any hang and ask owner before running untested kernel changes |
-| **Known Latent Bug** | **`ae_free()` (`engine/src/engine.hip:2331-2342`)** calls `hipDeviceSynchronize()` *before* `e->flush_cache_step()`, which can enqueue new async copies on `x_cs` immediately before `hipFree()`/`hipHostFree()` with no second sync. Fix before heavy churn. |
+| **Current Speeds** | RX 9060 XT greedy (`--ctx 65536 --ubatch 4096 --vram-reserve 1.2 --kv-type-k q8_0 --kv-type-v q4_0 --dflash2 --wide-verify 32`): **Code Edit 493–578 t/s** (short, byte-identical) / **389–430 t/s** (10.9k ctx), **Greenfield Code 201.8 t/s** (`--dflash2-n-max 7`, `AL=4.65–5.13`), **Prose 134–148 t/s**, **Prefill ~980–1,410 t/s** `[verified 2026-12-21]` |
+| **Build & Test** | `./ampere.sh engine-build` (runs `engine/build.sh`, `hipcc -O3 -std=c++20 --offload-arch=gfx1200`), `./ampere.sh test` (92 unit tests), GPU jobs via `tools/gpu_run.sh <secs> <cmd>` (always pins `HIP_VISIBLE_DEVICES=0`, RAM-capped scope) |
+| **GPU Safety Rules** | Desktop shares the 9060 XT: (1) always honor `--vram-reserve`; (2) test new device kernels standalone (`engine/test/`) before merging into `mega.hip`/`mega8.hip`; (3) keep `AE_DEADLINE_MS` watchdog working; (4) stop after any hang and ask owner before running untested kernel changes |
+| **Resolved Bugs** | **`ae_free()` sync race** (`engine.hip`) fixed (sync -> `flush_cache_step` -> second sync + track `in` in `host_allocs`); **`x_ov_ptr()` swapped-arena fault** fixed via immutable `x_ov_base` `[verified 2026-12-21]` |
 
 ### Key Source Files
 
@@ -28,8 +28,8 @@
 | **Generation & Spec** | [ampere/native/gen.py](../ampere/native/gen.py), [ampere/native/draft.py](../ampere/native/draft.py), [ampere/native/sampling.py](../ampere/native/sampling.py) | `GenSession`, prompt checkpoint pool (`--prompt-ckpts`), `HybridDraft` (`NgramDraft` + `DFlash2Draft`), adaptive `LaunchCost`, exact top-64+LSE sampling |
 | **C ABI Binding** | [ampere/native/engine.py](../ampere/native/engine.py), [engine/src/engine.hpp](../engine/src/engine.hpp) | `ctypes` wrapper around `engine/build/libampere_engine.so` |
 | **Runtime & Cache** | [engine/src/engine.hip](../engine/src/engine.hip), [engine/src/gguf.hpp](../engine/src/gguf.hpp), [engine/src/hostquant.hpp](../engine/src/hostquant.hpp) | GGUF mmap loader, load-time `Q4_K`/`Q5_K`/`HQ3-LDLQ` requant + cache, 4-tier expert placement, overlay cache, async `x_cs` promotions, wide verify & replay |
-| **Decode Megakernel** | [engine/src/mega.hip](../engine/src/mega.hip), [engine/src/mega.hpp](../engine/src/mega.hpp), [engine/src/mattn.hpp](../engine/src/mattn.hpp) | Single-launch persistent 40-layer decode (`nt=1..4`, 415 grid barriers) + `draft_kernel` (5-layer DFlash2, 51 barriers) + RDNA4 WMMA decode attention |
-| **Batched Kernels** | [engine/src/batch.hip](../engine/src/batch.hip), [engine/src/batch.hpp](../engine/src/batch.hpp) | Prefill & wide-verify (`n=5..16`) WMMA GEMMs, grouped MoE GEMM, GQA-grouped & split-KV attention, column-split GDN recurrence, DFlash2 KV store |
+| **Decode Megakernel** | [engine/src/mega.hip](../engine/src/mega.hip), [engine/src/mega8.hip](../engine/src/mega8.hip), [engine/src/mega.hpp](../engine/src/mega.hpp), [engine/src/mattn.hpp](../engine/src/mattn.hpp) | Persistent 40-layer decode (`decode` `nt=1..4` @ 40 blocks; `decode8` `nt=5..8` @ 32 blocks) + `draft_kernel`/`draft_kernel8` (5-layer DFlash2 `nb<=8`) + RDNA4 WMMA decode attention (`N=1..4, 8`) |
+| **Batched Kernels** | [engine/src/batch.hip](../engine/src/batch.hip), [engine/src/batch.hpp](../engine/src/batch.hpp), [engine/src/wmma_q8.hpp](../engine/src/wmma_q8.hpp) | Prefill & wide-verify (`n=9..32`) WMMA/`dot4`+`iu8`-WMMA MoE GEMMs, `TN=32` dense tile, fused `swiglu_wht32_gemm_moe`, GQA-grouped & split-KV attention, column-split GDN, zero-replay GDN/PLE rollback, DFlash2 KV store |
 | **Quant & Primitives** | [engine/src/q8.hpp](../engine/src/q8.hpp), [engine/src/quant.hpp](../engine/src/quant.hpp), [engine/src/kv.hpp](../engine/src/kv.hpp), [engine/src/kernels.hip](../engine/src/kernels.hip) | `v_dot4_i32_iu8` int8-activation dots, `HQ3` (H32 + 3-bit Lloyd-Max), `Q8_0R`/`Q6_KR`, KV `f16`/`q8_0`/`q4_0`, `launch_topk` (only live op in `kernels.hip`) |
 
 ---
@@ -230,6 +230,10 @@ flowchart LR
 | **Prompt Checkpoint Pool** | `gen.py`, `engine.hip` (ADR-0005) | Up to 4 host-RAM recurrent checkpoints/slot (~63 MiB each) saved at `<\|im_start\|>` boundaries + prompt end; `Generator.kv` tracks KV validity | Instant prefix reuse across edited turns & shared system prompts | Exact (`--prompt-ckpts N`) |
 | **PLE Readahead + `MADV_RANDOM`** | `engine.hip` (ADR-0003) | `MADV_RANDOM` on 10.7 GiB table + batch `MADV_WILLNEED` on all 16 row pages before CPU dequant | Eliminated 0.1–1.8 ms serial page-fault stalls | Exact |
 | **KV Cache Quantization (`q8_0`/`q4_0`)** | `kv.hpp`, `mega.hip`, `batch.hip` | 16B-aligned per-32-val `q8_0` (272 B) & `q4_0` (144 B) rows, whole-dword scale loads | Cuts KV VRAM & bandwidth ~2.5× (`512 → 208 B` avg for K=q8/V=q4) | Minimal loss (`--kv-type-k/v`) |
+| **Zero-Replay Wide Rollback** | `batch.hip`, `mega8.hip`, `engine.hip` | Saves per-token GDN `(x, ba)` + PLE `xn`; partial accept advances only recurrent states from untouched slot `w_sslot0` | Partial rollback `14–92 ms → 0.53–0.87 ms` (**~35–100× faster**; `rollback_test` bit-identical) | Bit-identical (opt-out `AE_WIDE_REPLAY=mega\|batch`) |
+| **Fast Wide-Verify GEMMs & `N=32`** | `wmma_q8.hpp`, `batch.hip`, `quant.hpp` | Hybrid `dot4` (`cnt<=4`) + coalesced `iu8` WMMA (`cnt>4`) MoE, `dot4` dense (`n<=8`), `TN=32` tile (`n=17..32`), fused `swiglu_wht32_gemm_moe`, vectorized `Deq<T>`, `AE_WIDE_VERIFY=32` | `moe n=15`: `28.47 → 14.68 ms` (88% floor); `wide31 = 42.3 ms` (short) / `59.9 ms` (10.9k ctx) | Near-lossless (`rel_l2 0.004–0.008`; opt-out `AE_WIDE_Q8=0`) |
+| **SAM-Decoding (`SamDraft`)** | `draft.py`, `server.py` | Online $O(1)$ Suffix Automaton matching arbitrarily long verbatim suffixes up to 31 tokens | Code Edit **301/300 → 493/578 t/s** (short, byte-identical), **279/265 → 389/430 t/s** (10.9k ctx) | 100% Lossless |
+| **DFlash2 Block-8 + Viterbi DP + `decode8`** | `mega8.hip`, `mega.hip`, `mattn.hpp`, `engine.hip` | Exact Viterbi DP + rate-optimal length selection, `draft_kernel8` (`R=2`, 143 VGPRs, 0 spills), batched `df_inject_batch`, separate-TU persistent `decode8` (`32` blocks, `R=4`, single-slot GDN write `0.87 ms`, `mattn<8>`) | `n=5..8` verify `22.6–28.1 → 17.6–20.4 ms`; greenfield code **201.8 t/s** (`AL=4.65–5.13` with `--dflash2-n-max 7`) | Lossless target (opt-out `AE_MEGA8=0`, `AE_DF_VITERBI=0`, `AE_DF_RATE=0`) |
 
 ### 3.2 Tried & Rejected (Do Not Retry Without a Fundamentally New Mechanism)
 
@@ -341,45 +345,34 @@ flowchart LR
 
 ### Detailed Stage Breakdown (Ordered by ROI & Risk)
 
-#### Stage 0 — Immediate Bugfixes & Low-Risk Wins (1–2 sessions)
-1. **Fix `ae_free()` shutdown sync race** (`engine/src/engine.hip:2331`): call `flush_cache_step()` *before* `hipDeviceSynchronize()` (or sync `x_cs` again after) and track `in` in `host_allocs`.
-2. **Exact Viterbi DP over DFlash2's `16×16` lattice** (`engine/src/engine.hip:1975`): replaces greedy walk on `din->lat` in ~20 lines of C++, zero extra GPU time.
-3. **One-shot `df_catch_up()`** (`engine/src/engine.hip:1686`): use `batch.hip`'s `df_kv_store` (with a small `fc` + `inj_kv` pass) to inject up to 60 buffered feature-ring positions in **one** shot instead of 4-at-a-time `draft_kernel` loops.
-4. **Prefetch PLE rows for all draft tokens `1..nt-1`** + reduce `AE_DF_VOCAB` sweep (`32768` vs `65536`) + polite sleep/backoff in `wait_kernel()`.
+#### Stage 0 — Immediate Bugfixes & Low-Risk Wins **[DONE 2026-12-21]**
+1. ~~Fix `ae_free()` shutdown sync race~~ (`engine.hip`: sync -> `flush_cache_step` -> second sync + track `in` in `host_allocs` + fixed `x_ov_base`).
+2. ~~Exact Viterbi DP over DFlash2's `16×16` lattice~~ (`engine.hip`, default on, plus rate-optimal length selection for Block-8).
+3. ~~One-shot `df_catch_up()`~~ (`df_inject_batch` on `wa`, plus fused `n_inj <= 8` in `draft_kernel8`).
+4. ~~Polite `wait_kernel()` spin~~ (`__builtin_ia32_pause` + optional `AE_WAIT_US`). Remaining optional micro-win: PLE prefetch for draft tokens `1..nt-1` + `AE_DF_VOCAB` sweep.
 
-#### Stage 1 — Smash 500+ tok/s on Code Edits & Fix the Wide-Verify Engine
-1. **Zero-Replay Wide Rollback (Linear WY / Saved GDN Inputs):**
-   - During wide verify (`n <= 32`), save the compact per-token GDN `(q, k, v, β, g)` and `ple_in` vectors (~5.7 MB for 16 tokens in `wa`).
-   - On `ae_accept(m < n)`, instead of rewinding and re-running the whole 40-layer model (`14–92 ms`), run a tiny 30-layer GDN/PLE state-advance kernel over `0..m` (**<0.3 ms**).
-2. **Fast `N=8..16` Verification Kernel (Fused Wide Megakernel + Native RDNA4 `int8`/`iu4` WMMA):**
-   - Standalone benchmark first (`engine/test/gemm_bench.hip` + new `wmma_int8_test.hip`): build `v_wmma_i32_16x16x16_iu8` (and `v_wmma_i32_16x16x32_iu4` for `Q4_K`) tiles for `HQ3`, `Q4_K`, `Q8_0R`, `Q6_KR`, fixing `Deq<HQ3>`'s 2× wasted unpack.
-   - Fuse the `N=5..16` path into a **wide persistent megakernel** (`decode_wide<8>` / `decode_wide<16>`) using `wa` scratch, eliminating **~1,466 kernel launches (~5.8 ms)** and `split_sum_k`, and routing MoE experts with `cnt <= 3` to `dot4` and `cnt >= 4` to `iu8` WMMA!
-   - Target: **`N=8` in ~14–16 ms**, **`N=16` in ~18–22 ms** (down from 46 ms!).
-3. **SAM-Decoding / Suffix Automaton + Optional Repo/Workspace Index (`ampere/native/draft.py`):**
-   - Replace `NgramDraft(n_max=6)` with an $O(1)$ Suffix Automaton over prompt + session history + optional codebase files, proposing up to `24–32` tokens on verbatim/near-verbatim code spans.
-   - **Expected milestone:** Code edits hit **550–750+ t/s**; normal code rises to **~230–260 t/s**.
+#### Stage 1 — Smash 500+ tok/s on Code Edits & Fix the Wide-Verify Engine **[DONE 2026-12-21 — 578.3 t/s achieved!]**
+1. ~~Zero-Replay Wide Rollback~~ (`ple_rollback` + `gdn_rollback`, **0.53–0.87 ms** vs 14–92 ms, bit-identical).
+2. ~~Fast Wide-Verify GEMMs & Persistent `N=5..8` Megakernel (`decode8`)~~ (`wmma_q8.hpp` hybrid `dot4` + `iu8` WMMA MoE `28.5 → 14.7 ms`, `TN=32` dense tile, fused `swiglu_wht32_gemm_moe`, `AE_WIDE_VERIFY=32`, and separate-TU `mega8.hip` `decode8` at **17.6–20.4 ms** for `n=5..8`).
+3. ~~SAM-Decoding (`SamDraft` Suffix Automaton)~~ (`ampere/native/draft.py`).
+   - **Verified milestone:** Code edits hit **493.0 t/s cold / 578.3 t/s warm** (short ctx, 100% byte-identical) and **389.3 / 430.0 t/s** (10.9k ctx).
 
-#### Stage 2 — Unlock 380–460 tok/s on Greenfield Code (DFlash2 Block-8 + DDTree + TreeWY)
-1. **Unblock DFlash2 to Block Size 8 (and 12–16):**
-   - Decouple `DInputs`/`draft_kernel` block width from `mk::TMAX = 4` (allow `nb = 8..16`, `n_max = 7..15`) and pair with Stage 1's fast `N=8..16` verifier!
-   - Quantize draft weights to `Q4_K`/`HQ3` and tune `df_vocab` to get `draft_kernel` under **~0.9–1.1 ms** at `nb=8`.
-2. **TreeWY + DDTree (Diffusion Draft Trees):**
-   - Implement **TreeWY** (tree-structured WY triangular solve over `n <= 16` nodes) in the 30 GDN layers and ancestor-mask attention in `mattn.hpp`.
-   - Build a best-first 12–16 node **Diffusion Draft Tree** directly from DFlash2's top-16 candidates + transition lattice (and optionally inject top SAM-Decoding / Token Recycling branches into the tree!).
-   - **Expected milestone:** Average accepted tokens on greenfield code rises from **3.05 → ~6.5–7.5**, pushing greenfield code to **~380–460 t/s** (100% lossless!).
+#### Stage 2 — DFlash2 Block-8 + DDTree + TreeWY **[DONE 2026-12-21]**
+1. ~~Unblock DFlash2 to Block Size 8~~ (`draft_kernel8` + `decode8` + `mattn<8>` + rate-optimal Viterbi): **verified 201.8 t/s on greenfield code** (`AL = 4.65–5.13 tok/step`). (Note: `Q4_K` draft + `32768` vocab degraded Block-8 acceptance; `Q5_K` + `65536` kept.)
+2. ~~TreeWY + DDTree (Diffusion Draft Trees)~~:
+   - Implemented exact division-free **TreeWY** (`treewy_test`: `< 1e-6` vs f64) + ancestor-mask `mattn::attn<8>` (`< 6e-4`) in `decode8`, best-first `DDTree` (`ae_draft_tree`/`ae_verify_tree`/`ae_accept_tree`, opt-out `AE_DDTREE=0`), and `0.57 ms` `accept_tree` compaction (`kv_compact`, `feat_compact`, `gdn_rollback_path`, `ple_rollback_path`).
+   - Oracle simulation proved `DDTree N=8` is the optimal tree size for Block-8 (`AL = 4.78` vs linear `4.34`; `N=12/16` gives only `5.03/5.31` at higher verify cost). Live `DDTree` hit `AL = 5.47–5.67` on code (`10.5k code = 181.0 t/s`) and recovered short prose (`131.3 → 139.5 t/s`).
 
-#### Stage 3 — Break 500+ tok/s on Greenfield Code (Even at Long Context)
-1. **MoE-Spec / SERE for Wide & Tree Verification (opt-in, carefully quality-tested):**
-   - Precompute offline per-layer expert cosine-similarity tables (`[40][256]`) from the weights or calibration outputs.
-   - During `N=8..16` tree/wide verify, cap unique experts per layer at $B = 24..28$ by **re-routing** rank-7/8 single-node tail experts (and any cold PCIe misses!) to their most-similar already-active VRAM expert.
-   - Cuts `N=16` MoE bandwidth by **~35–45% (~3–5 ms)**, bringing a 16-node tree verify down to **~14–16 ms**!
-2. **HC Mixer Fusion & Barrier Reduction:**
-   - Fuse `hc_up` with the downstream consumer (`qkvz_ba` / `wqkv` / `router`) or compress `hc_*` weights (`Q4_K`/`HQ3`), reclaiming **~1.0–1.5 ms** per step.
-3. **QSA Lightning Indexer (Top-2048 Sparse Attention):**
-   - Load Qwen4's trained `indexer` tensors so 16k–128k coding contexts run at the exact same speed as 2k context (and match Qwen4's true trained long-context distribution).
-4. **Target Result:**
-   - **Greenfield code:** `7.5–8.5 accepted tok / (14.5 ms verify + 0.9 ms draft) ≈` **490–550+ tok/s** `[estimate]`.
-   - **Code editing / agentic refactoring:** **600–900+ tok/s** `[estimate]`.
+#### Stage 3 — SERE/MoE-Spec + QSA Lightning Indexer **[3a & 3c DONE 2026-12-21; 3b HC fusion remaining]**
+1. ~~MoE-Spec / SERE for `decode8` (opt-in)~~:
+   - Offline Rademacher functional expert fingerprinting (`bk::sere_sketch`, cached in `~/.cache/ampere/<model>-sere-v1.bin`) + parallel 256-thread top-`B` selection (`AE_SERE_COLD=1|2`, `AE_MOE_BUDGET=B`, default off).
+   - Cuts `decode8` from `24.2 → 19.2–21.2 ms` (`cold=1 + B=16`: exact anchor, `mean_kl = 0.0705`, `med_kl = 0.0121`, short-ctx code `182.1 → 193.3 t/s`, warm edit **503.4 t/s**).
+2. ~~QSA Lightning Indexer (Top-2048 Sparse Attention, default on above 2k ctx; `AE_QSA=0` disables)~~:
+   - Loads Qwen4's trained `indexer` weights (`Q8_0R`, `13.3 MiB` + `40 MiB` FP16 pooled keys at 64k ctx), fused into `wqkv` staging, zero-LDS RDNA4 WMMA ReLU scoring + 2-stage radix top-512 selection (`qsa_test`: `0.000e+00` err, `21.8×` attention speedup at 63k ctx).
+   - Live 16.6k ctx check: `wide24` `52.8 → 40.5 ms` (**−12.3 ms**), `decode<4>` `18.3 → 16.5 ms`, `verify_tree` `22.9 → 21.8 ms`, `KL = 0.00024–0.00075`, 4/4 top-1 match.
+3. **Remaining levers to push greenfield code past 300–500 t/s:**
+   - **HC mixer barrier fusion** (`hc_up` fused into downstream consumers to cut 80–160 barriers / ~1.5 ms lossless).
+   - **Block-16 DFlash2 or multi-block / PEARL async draft overlap** (to push `AL` beyond Block-8's depth-7 ceiling of ~5.5 tok/step).
 
 ---
 

@@ -848,6 +848,30 @@ class TestPoolKeepsSystemCheckpoint(unittest.TestCase):
         self.assertFalse(e.corrupt)
 
 
+class TestSamDraft(unittest.TestCase):
+    def test_long_suffix_match_and_latest_occurrence(self):
+        from ampere.native.draft import SamDraft
+        d = SamDraft(n_min=3, max_draft=24)
+        # First occurrence followed by 100..115, second occurrence followed by 200..215
+        pat = list(range(10, 22))   # 12 tokens (longer than NgramDraft's n_max=6)
+        hist = pat + list(range(100, 116)) + [999] + pat + list(range(200, 216)) + [888] + pat
+        out = d(hist)
+        self.assertEqual(out, list(range(200, 216)) + [888] + pat[:7])
+        self.assertEqual(d.last_len, 12)
+        self.assertEqual(d.last_n, 8)   # bucketed at bucket_max=8
+        # Incremental extension continues matching into 200..215
+        out2 = d(hist + [200, 201])
+        self.assertEqual(out2[:4], [202, 203, 204, 205])
+        self.assertEqual(d.last_len, 14)
+
+    def test_reset_on_new_conversation(self):
+        from ampere.native.draft import SamDraft
+        d = SamDraft(n_min=3, max_draft=8)
+        self.assertEqual(d([1, 2, 3, 4, 5, 9, 1, 2, 3]), [4, 5, 9, 1, 2, 3])
+        self.assertEqual(d([50, 51, 52, 53]), [])
+        self.assertEqual(d([50, 51, 52, 53, 60, 61, 50, 51, 52]), [53, 60, 61, 50, 51, 52])
+
+
 class TestPoolEditLastMessage(unittest.TestCase):
     def test_boundary_close_to_live_history_is_saved(self):
         B = TestPromptCachePool.B
@@ -862,3 +886,36 @@ class TestPoolEditLastMessage(unittest.TestCase):
         r2 = g.generate(a2e, p, max_tokens=4)
         self.assertEqual(r2.cached, len(a1) + len(r.tokens))
         self.assertEqual(r2.tokens, _ref_tokens(a2e, 4))
+
+
+class TestTreeDraftVerify(unittest.TestCase):
+    def test_generator_walks_non_linear_branch_and_accepts_path(self):
+        from ampere.native.draft import DraftTree
+
+        class FakeTreeEngine(FakeEngine):
+            verify_max = 8
+            def __init__(self):
+                super().__init__()
+                self.accepted_paths = []
+            def verify_tree(self, toks, parents):
+                # Root 0 predicts 20 (matches branch node 2, NOT node 1=10); node 2 predicts 30 (matches node 4); node 4 predicts 40 (no child -> bonus 40)
+                out = [0] * len(toks)
+                for i, t in enumerate(toks):
+                    out[i] = {toks[0]: 20, 20: 30, 30: 40}.get(t, 99)
+                return out
+            def verify_select(self, i): pass
+            def accept_tree(self, path):
+                self.accepted_paths.append(list(path))
+
+        class TreeSpec:
+            def __call__(self, hist):
+                # Tree: 0(anchor) -> 1(10) -> 3(11); 0 -> 2(20) -> 4(30)
+                return DraftTree([hist[-1], 10, 20, 11, 30], [-1, 0, 0, 1, 2])
+            def feedback(self, p, a): pass
+
+        e = FakeTreeEngine()
+        g = Generator(e, FakeTok(), stop_ids={99}, spec=TreeSpec())
+        r = g.generate([3, 4], SamplingParams(temperature=0), max_tokens=6)
+        self.assertTrue(e.accepted_paths)
+        self.assertEqual(e.accepted_paths[0], [0, 2, 4])
+        self.assertEqual(r.tokens[1:4], [20, 30, 40])

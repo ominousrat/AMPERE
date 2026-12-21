@@ -1,0 +1,293 @@
+{
+ "tag": "s3_c1b16_short",
+ "verify_max": 32,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 256,
+   "tps": 193.30620423750514,
+   "pp_n": 45,
+   "cached": 0,
+   "prompt_ms": 124.82441098836716,
+   "draft": [
+    196,
+    398
+   ],
+   "launches": {
+    "3": [
+     3,
+     14.09
+    ],
+    "4": [
+     6,
+     15.76
+    ],
+    "6": [
+     1,
+     17.97
+    ],
+    "7": [
+     4,
+     20.29
+    ],
+    "8": [
+     43,
+     20.82
+    ],
+    "20": [
+     1,
+     37.2
+    ],
+    "26": [
+     1,
+     43.61
+    ]
+   },
+   "df_launches": 52,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Check if a string is a palindrome (reads the same forwards and backwards).\n\nCase-insensitive comparison.\"\"\"\n   \n# Examples:\n# >>> is_palindrome(\"Racecar\")\n# True\n# >>> is_palindrome(\"Hello\")\n# False\n    s = s.lower()\n    return s == s[::-1]\n```\n\nWait, let me fix the indentation:\n\n```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Check if a string is a palindrome (reads the same forwards and backwards).\n\n    >>> is_palindrome(\"Racecar\")\n    True\n    >>> is_palindrome(\"Hello\")\n    False\n    \"\"\"\n    s = s.lower()\n    return s == s[::-1]\n```\n\n**How it works:**\n\n1. The input string is converted to lowercase to make the comparison case-insensitive.\n2. `s[::-1]` creates a reversed copy of the string using slicing.\n3. The reversed string is compared to the original \u2014 if they match, it's a palindrome.\n\n**Usage:**\n\n```python\n>>> is_palindrome(\"Racecar\")\n",
+   "wide": {
+    "verifies": 2,
+    "ms": 79.76267200137954,
+    "replays": 38,
+    "replay_ms": 21.18299803987611
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "6": 0.837,
+    "8": 0.943,
+    "4": 0.851
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 213,
+   "tps": 136.9316948697516,
+   "pp_n": 35,
+   "cached": 0,
+   "prompt_ms": 84.0195259952452,
+   "draft": [
+    133,
+    345
+   ],
+   "launches": {
+    "1": [
+     2,
+     9.44
+    ],
+    "2": [
+     1,
+     12.14
+    ],
+    "3": [
+     17,
+     14.01
+    ],
+    "4": [
+     19,
+     16.47
+    ],
+    "5": [
+     2,
+     18.51
+    ],
+    "6": [
+     9,
+     19.2
+    ],
+    "7": [
+     10,
+     19.45
+    ],
+    "8": [
+     20,
+     20.36
+    ]
+   },
+   "df_launches": 80,
+   "text": "The sky is blue because of a phenomenon called Rayleigh scattering. When sunlight enters Earth's atmosphere, it collides with tiny molecules of nitrogen and oxygen. These molecules are much smaller than the wavelengths of visible light, so they scatter light in all directions\u2014but not equally. Shorter wavelengths, like blue and violet, scatter more strongly than longer wavelengths like red and orange.\n\nOur eyes are more sensitive to blue light than violet, and the sun emits somewhat less violet light, so we perceive the sky as predominantly blue rather than violet. This selective scattering of short wavelengths is the same reason sunsets appear red: when the sun is low on the horizon, light travels through more atmosphere, so most of the blue light is scattered away before it reaches your eyes, leaving warm reds and oranges behind.\n\nIn short, the blue sky is essentially the result of air molecules acting as a filter, preferentially scattering blue light into our eyes while letting other colors pass more directly. It's a simple interplay between the physics of light and the biology of human vision.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 47,
+    "replay_ms": 26.821767081855796
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "6": 0.837,
+    "8": 0.943,
+    "4": 0.851
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 700,
+   "tps": 398.30461141458824,
+   "pp_n": 465,
+   "cached": 0,
+   "prompt_ms": 434.33485200512223,
+   "draft": [
+    638,
+    764
+   ],
+   "launches": {
+    "5": [
+     1,
+     17.03
+    ],
+    "6": [
+     1,
+     18.0
+    ],
+    "7": [
+     1,
+     19.08
+    ],
+    "8": [
+     38,
+     20.28
+    ],
+    "16": [
+     1,
+     44.71
+    ],
+    "17": [
+     1,
+     34.71
+    ],
+    "18": [
+     1,
+     45.08
+    ],
+    "19": [
+     1,
+     42.35
+    ],
+    "21": [
+     1,
+     42.45
+    ],
+    "22": [
+     1,
+     44.43
+    ],
+    "23": [
+     1,
+     44.57
+    ],
+    "24": [
+     1,
+     46.65
+    ],
+    "25": [
+     2,
+     39.33
+    ],
+    "27": [
+     1,
+     46.57
+    ],
+    "28": [
+     1,
+     50.23
+    ],
+    "29": [
+     5,
+     41.07
+    ],
+    "30": [
+     1,
+     55.74
+    ],
+    "31": [
+     1,
+     45.87
+    ],
+    "32": [
+     1,
+     47.28
+    ]
+   },
+   "df_launches": 27,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n    if not os.path.exists(self.path):\n        return\n    with open(self.path) as f:\n        raw = json.load(f)\n    for name, d in raw.items():\n        self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```\n\nWait, I introduced an indentation error in `load`. Let me fix that:\n\n```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f::\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name",
+   "wide": {
+    "verifies": 20,
+    "ms": 867.1249430335592,
+    "replays": 17,
+    "replay_ms": 10.883836992434226
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "6": 0.837,
+    "8": 0.976,
+    "4": 0.851
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 503.39394088771223,
+   "pp_n": 1,
+   "cached": 464,
+   "prompt_ms": 12.853983003878966,
+   "draft": [
+    382,
+    448
+   ],
+   "launches": {
+    "8": [
+     16,
+     19.29
+    ],
+    "29": [
+     12,
+     40.44
+    ]
+   },
+   "df_launches": 11,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n    return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 12,
+    "ms": 482.0795500272652,
+    "replays": 5,
+    "replay_ms": 2.846882023732178
+   },
+   "ngram_p": {
+    "5": 0.68,
+    "6": 0.837,
+    "8": 0.951,
+    "4": 0.851
+   },
+   "probes": 0
+  }
+ ],
+ "cost_ms": {
+  "1": 9.67,
+  "2": 12.14,
+  "3": 13.98,
+  "4": 16.26,
+  "5": 18.04,
+  "6": 18.52,
+  "7": 19.81,
+  "8": 19.43,
+  "16": 44.71,
+  "17": 34.71,
+  "18": 45.08,
+  "19": 42.35,
+  "20": 37.2,
+  "21": 42.45,
+  "22": 44.43,
+  "23": 44.57,
+  "24": 46.65,
+  "25": 39.3,
+  "26": 43.61,
+  "27": 46.57,
+  "28": 50.23,
+  "29": 40.82,
+  "30": 55.74,
+  "31": 45.87,
+  "32": 47.28
+ }
+}

@@ -195,14 +195,47 @@ class GenSession:
                 r.finish_reason = "cancelled"; self._finish(); return False
             tok = self.pending_tok
             drafts = []
+            tree = None
             if gen.spec is not None and vmax > 1:
                 room = min(vmax - 1, self.max_tokens - len(r.tokens) - 1, e.n_ctx - len(gen.hist) - 2)
                 if room > 0:
                     if set_cost:
                         set_cost(gen.cost.relative())
-                    drafts = list(gen.spec(gen.hist + [tok]))[:room]
+                    prop = gen.spec(gen.hist + [tok])
+                    if hasattr(prop, "parents") and hasattr(prop, "toks"):
+                        if len(prop.toks) > 1:
+                            lim = min(len(prop.toks), room + 1)
+                            tree = (list(prop.toks[:lim]), list(prop.parents[:lim]))
+                    else:
+                        drafts = list(prop)[:room]
             tl = time.perf_counter()
-            if not drafts:
+            if tree is not None:
+                ttoks, tpars = tree
+                pos0 = len(gen.hist)
+                out = e.verify_tree(ttoks, tpars)
+                path = [0]; acc = []
+                cur = 0
+                while True:
+                    e.verify_select(cur)
+                    y = self.sampler.sample(e, out[cur], gen.hist + [ttoks[0]] + acc)
+                    nxt = -1
+                    for i in range(cur + 1, len(ttoks)):
+                        if tpars[i] == cur and ttoks[i] == y:
+                            nxt = i; break
+                    if nxt < 0:
+                        break
+                    path.append(nxt); acc.append(y); cur = nxt
+                e.accept_tree(path)
+                # KV positions pos0..pos0+len(path)-1 hold the compacted accepted branch; positions beyond were overwritten
+                gen._wrote(pos0, [ttoks[p] for p in path] + [-1] * (len(ttoks) - len(path)))
+                gen._launched(r, len(ttoks), tl)
+                gen.hist += [tok] + acc
+                r.draft_n += len(ttoks) - 1; r.draft_n_accepted += len(acc)
+                fb = getattr(gen.spec, "feedback", None)
+                if fb:
+                    fb(len(ttoks) - 1, len(acc))
+                emitted_queue = acc + [y]
+            elif not drafts:
                 gen._wrote(len(gen.hist), [tok])
                 greedy = e.step(tok, True); gen.hist.append(tok)
                 y = self.sampler.sample(e, greedy, gen.hist)

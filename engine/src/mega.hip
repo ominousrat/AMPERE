@@ -75,6 +75,7 @@ struct Smem {
         mattn::Scratch wa;                                         // attention on the matrix cores (26 KiB)
         struct { float mx[NT]; float v[1024]; int i[1024]; int n; float thr; } tk;   // draft: top-k selection
         float dsc[256];   // draft: gate * predecessor row
+        struct { unsigned h[256]; unsigned cut0, cut1, above0, cnt; float sh[4 + QSA_D]; } qsa;
     };
 };
 
@@ -210,6 +211,14 @@ __device__ __forceinline__ void bsum4(float * v) {
     if (l == 0) for (int i = 0; i < 4; ++i) s.red[i * 8 + w] = v[i];
     __syncthreads();
     for (int i = 0; i < 4; ++i) { float t = l < 8 ? s.red[i * 8 + l] : 0.f; v[i] = dsum<32>(t); }
+}
+__device__ __forceinline__ void bsum8(float * v) {
+    for (int i = 0; i < 8; ++i) v[i] = dsum<32>(v[i]);
+    const int w = tid() >> 5, l = tid() & 31;
+    __syncthreads();
+    if (l == 0) for (int i = 0; i < 8; ++i) s.red[i * 8 + w] = v[i];
+    __syncthreads();
+    for (int i = 0; i < 8; ++i) { float t = l < 8 ? s.red[i * 8 + l] : 0.f; v[i] = dsum<32>(t); }
 }
 
 __device__ __forceinline__ void ld64(AE_GL const float * p, float * xr) {
@@ -591,7 +600,8 @@ __device__ __forceinline__ void hc_up(int nt, const MatD & wup, AE_GL float * xm
 
 // ---------------------------------------------------------------- stacked matrices (qkvz + beta/alpha, q + k + v)
 template <int N>
-__device__ AE_PH void mv_seg(int nt, const MatS & m, AE_GL const float * x, AE_GL float * y) {
+__device__ AE_PH void mv_seg(int nt, const MatS & m, AE_GL const float * x, AE_GL float * y,
+                             const MatD * ex = nullptr, AE_GL float * ey = nullptr) {
     const int K = uni(m.m[0].K);
     stage8([&](int n) { return TN(x, n); }, K, nt);
     XQ xr[N];
@@ -602,6 +612,8 @@ __device__ AE_PH void mv_seg(int nt, const MatS & m, AE_GL const float * x, AE_G
         mv8<32, N>(m.m[i], xr, [&](int n, int r, float v, int) { if (n < nt) TN(yo, n)[r] = v; });
         off += uni(m.m[i].rows);
     }
+    if (ex && ey && uni(ex->rows) > 0)
+        mv8<32, N>(*ex, xr, [&](int n, int r, float v, int) { if (n < nt) TN(ey, n)[r] = v; });
 }
 
 // ---------------------------------------------------------------- gated delta net
@@ -762,24 +774,196 @@ __device__ __forceinline__ int attn_ns(int npos, int nkv, int cap) {   // splits
 }
 constexpr int PS = HD + 4;   // partial of one (token, head, split): acc[HD] | max | sum | 2 pad (16-byte rows)
 
+// ---------------------------------------------------------------- QSA Lightning Indexer (decode<1..4>)
+__device__ __forceinline__ float qsa_rms_rope128(float v, AE_GL const float * nw, int t, int pos, int nrot, float base, float eps) {
+    const float sq = dsum<32>(v * v);
+    const int w = t >> 5, l = t & 31;
+    if (t < QSA_D && l == 0) s.qsa.sh[w] = sq;
+    __syncthreads();
+    const float tot = s.qsa.sh[0] + s.qsa.sh[1] + s.qsa.sh[2] + s.qsa.sh[3];
+    if (t < QSA_D) {
+        v = v * rsqrtf(tot / (float) QSA_D + eps) * nw[t];
+        s.qsa.sh[4 + t] = v;
+    }
+    __syncthreads();
+    if (t < nrot) {
+        const int half = nrot / 2, i = t % half;
+        const float th = (float) pos * powf(base, -2.0f * (float) i / (float) nrot);
+        float sn, cs; sincosf(th, &sn, &cs);
+        const float x0 = s.qsa.sh[4 + i], x1 = s.qsa.sh[4 + i + half];
+        v = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    return v;
+}
+
+__device__ AE_PH void qsa_prep(int nt, const LayerD & l, int pos0) {
+    AE_G;
+    const int t = tid();
+    const int p_first = pos0 / QSA_KPOOL, p_end = (pos0 + nt) / QSA_KPOOL, n_new_p = p_end - p_first;
+    const bool need_q = p_first > QSA_TOPP;
+    const int n_q = need_q ? (nt * QSA_H) : 0;
+    if (VB == 0 && need_q) g.idx_hist[t] = 0u;
+    const int tot = nt + n_new_p + n_q;
+    for (int u = VB; u < tot; u += VG) {
+        if (u < nt) {
+            if (t < QSA_D) l.idx_kraw[(size_t) ((pos0 + u) & (QSA_RAW - 1)) * QSA_D + t] =
+                __float2half(TN(g.idx_buf, u)[QSA_H * QSA_D + t]);
+        } else if (u < nt + n_new_p) {
+            const int p = p_first + (u - nt);
+            float sum = 0.f;
+            if (t < QSA_D) {
+#pragma unroll
+                for (int j = 0; j < QSA_KPOOL; ++j) {
+                    const int pos = p * QSA_KPOOL + j;
+                    if (pos >= pos0) sum += TN(g.idx_buf, pos - pos0)[QSA_H * QSA_D + t];
+                    else sum += __half2float(l.idx_kraw[(size_t) (pos & (QSA_RAW - 1)) * QSA_D + t]);
+                }
+            }
+            const float v = qsa_rms_rope128(sum * 0.25f, l.idx_kn, t, p * QSA_KPOOL, g.n_rot, g.rope_base, g.eps);
+            if (t < QSA_D) l.idx_kp[(size_t) p * QSA_D + t] = __float2half(v);
+        } else {
+            const int qi = u - nt - n_new_p, tok = qi / QSA_H, h = qi % QSA_H;
+            float v = t < QSA_D ? TN(g.idx_buf, tok)[h * QSA_D + t] : 0.f;
+            v = qsa_rms_rope128(v, l.idx_qn, t, pos0 + tok, g.n_rot, g.rope_base, g.eps);
+            if (t < QSA_D) TN(g.idx_buf, tok)[h * QSA_D + t] = v;
+        }
+    }
+}
+
+__device__ AE_PH void qsa_score(int nt, const LayerD & l, int n_pool) {
+    AE_G;
+    using h8 = mattn::h8;
+    using f8 = mattn::f8;
+    const int t = tid(), lane = t & 31, w = t >> 5;
+    s.qsa.h[t] = 0u;
+    __syncthreads();
+    const int l16 = lane & 15, kh8 = (lane >> 4) * 8;
+    const int nq = nt * QSA_H;   // <= 16 (single WMMA row tile!)
+    h8 qa0[8];
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int d0 = ks * 16 + kh8;
+        const int t0 = l16 / QSA_H, h0 = l16 % QSA_H;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            qa0[ks][j] = l16 < nq ? (_Float16) TN(g.idx_buf, t0)[h0 * QSA_D + d0 + j] : (_Float16) 0.f;
+    }
+    constexpr float inv_sq = 0.08838834764831845f;
+    const int stride = (int) VG * 8 * 16;
+    int dk = 0;
+    for (int p0 = ((int) VB * 8 + w) * 16; p0 < n_pool; p0 += stride) {
+        if (dead_every(dk)) break;
+        const int p = p0 + l16;
+        const bool valid = p < n_pool;
+        f8 a0 = {0,0,0,0,0,0,0,0};
+        AE_GL const _Float16 * krow = valid ? (AE_GL const _Float16 *) (l.idx_kp + (size_t) p * QSA_D) : nullptr;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            h8 b;
+            if (valid) b = *(AE_GL const h8 *) (krow + ks * 16 + kh8);
+            else { for (int j = 0; j < 8; ++j) b[j] = (_Float16) 0.f; }
+            a0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa0[ks], b, a0);
+        }
+        const float s0 = fmaxf(a0[0], 0.f) + fmaxf(a0[1], 0.f) + fmaxf(a0[2], 0.f) + fmaxf(a0[3], 0.f);
+        const float s1 = fmaxf(a0[4], 0.f) + fmaxf(a0[5], 0.f) + fmaxf(a0[6], 0.f) + fmaxf(a0[7], 0.f);
+        float best = fmaxf(s0, s1);
+        best = fmaxf(best, xsh<16>(best)) * inv_sq;
+        if (lane < 16 && valid) {
+            g.idx_scores[p] = best;
+            const unsigned k = best > 0.f ? __float_as_uint(best) : 0u;
+            atomicAdd(&s.qsa.h[(k >> 23) & 255u], 1u);
+        }
+    }
+    __syncthreads();
+    if (s.qsa.h[t]) atomicAdd(&g.idx_hist[t], s.qsa.h[t]);
+}
+
+__device__ AE_PH void qsa_select(int nt, int pos0) {
+    AE_G;
+    const int t = tid(), n_pool = pos0 / QSA_KPOOL;
+    s.qsa.h[t] = g.idx_hist[t];
+    __syncthreads();
+    if (t == 0) {
+        unsigned acc = 0; int b0 = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s.qsa.h[b] >= (unsigned) QSA_TOPP) { b0 = b; break; }
+            acc += s.qsa.h[b];
+        }
+        s.qsa.cut0 = (unsigned) b0; s.qsa.above0 = acc;
+    }
+    __syncthreads();
+    const unsigned c0 = s.qsa.cut0;
+    s.qsa.h[t] = 0u;
+    __syncthreads();
+    for (int p = t; p < n_pool; p += NT) {
+        const float sc = g.idx_scores[p];
+        const unsigned k = sc > 0.f ? __float_as_uint(sc) : 0u;
+        if (((k >> 23) & 255u) == c0) atomicAdd(&s.qsa.h[(k >> 15) & 255u], 1u);
+    }
+    __syncthreads();
+    if (t == 0) {
+        unsigned acc = s.qsa.above0; int b1 = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s.qsa.h[b] >= (unsigned) QSA_TOPP) { b1 = b; break; }
+            acc += s.qsa.h[b];
+        }
+        s.qsa.cut1 = (unsigned) b1; s.qsa.cnt = 0u;
+    }
+    __syncthreads();
+    const unsigned cut_key = (c0 << 23) | (s.qsa.cut1 << 15);
+    const unsigned cut_hi = cut_key + (1u << 15);
+    for (int p = t; p < n_pool; p += NT) {
+        const float sc = g.idx_scores[p];
+        const unsigned k = sc > 0.f ? __float_as_uint(sc) : 0u;
+        if (k >= cut_hi) {
+            const unsigned slot = atomicAdd(&s.qsa.cnt, 1u);
+            if (slot < (unsigned) QSA_TOPP) {
+                const int base = p * QSA_KPOOL;
+                g.idx_sel[slot * 4 + 0] = base + 0; g.idx_sel[slot * 4 + 1] = base + 1;
+                g.idx_sel[slot * 4 + 2] = base + 2; g.idx_sel[slot * 4 + 3] = base + 3;
+            }
+        }
+    }
+    __syncthreads();
+    for (int p = t; p < n_pool; p += NT) {
+        const float sc = g.idx_scores[p];
+        const unsigned k = sc > 0.f ? __float_as_uint(sc) : 0u;
+        if (k >= cut_key && k < cut_hi) {
+            const unsigned slot = atomicAdd(&s.qsa.cnt, 1u);
+            if (slot < (unsigned) QSA_TOPP) {
+                const int base = p * QSA_KPOOL;
+                g.idx_sel[slot * 4 + 0] = base + 0; g.idx_sel[slot * 4 + 1] = base + 1;
+                g.idx_sel[slot * 4 + 2] = base + 2; g.idx_sel[slot * 4 + 3] = base + 3;
+            }
+        }
+    }
+    __syncthreads();
+    const int n_kept = min(QSA_TOPP, (int) s.qsa.cnt) * QSA_KPOOL;
+    const int tail0 = n_pool * QSA_KPOOL, n_tail = (pos0 + nt) - tail0;
+    if (t < n_tail) g.idx_sel[n_kept + t] = tail0 + t;
+    if (t == 0) *g.idx_nsel = n_kept + n_tail;
+}
+
 template <int N, int TK, int TV>
-__device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, int gg, int sp, int NS) {
+__device__ __forceinline__ void attn_unit(int nt, const LayerD & l, int pos0, int gg, int sp, int NS, bool use_qsa) {
     AE_G;
     constexpr int PL = 8, U = 4;
     const int nkv = g.n_kv, gq = g.n_head / nkv;
-    const int npos = pos0 + nt, per = (npos + NS - 1) / NS;
+    const int npos = use_qsa ? uni(*g.idx_nsel) : (pos0 + nt), per = (npos + NS - 1) / NS;
     const int lane = tid() & 31, w = tid() >> 5, h = gg * gq + w;
     const unsigned kb = kv_row_bytes(TK), vb = kv_row_bytes(TV);
     const float scale = rsqrtf((float) HD);
     const int p0 = sp * per, p1 = min(npos, p0 + per);
 #if AE_MATT_WMMA
-    if (uni(gq) == mattn::G && npos >= AE_MATT_MIN) {
+    if (uni(gq) == mattn::G && (use_qsa || npos >= AE_MATT_MIN)) {
         const uint8_t * kb0 = l.kc + (size_t) gg * kb, * vb0 = l.vc + (size_t) gg * vb;
         const size_t ks = (size_t) nkv * kb, vs = (size_t) nkv * vb;
+        const int * sel = use_qsa ? (const int *) g.idx_sel : nullptr;
         mattn::attn<N, TK, TV>(nt, pos0, p0, p1, [] () -> mattn::Scratch & { return s.wa; },
             [&](int n, int hh) { return TN(g.qbuf, n) + (gg * gq + hh) * HD; },
             [&](int p) { return kb0 + (size_t) p * ks; }, [&](int p) { return vb0 + (size_t) p * vs; },
-            [&](int n, int hh) { return TN(g.part, n) + ((size_t) (gg * gq + hh) * NS + sp) * PS; }, [] { return dead(); });
+            [&](int n, int hh) { return TN(g.part, n) + ((size_t) (gg * gq + hh) * NS + sp) * PS; }, [] { return dead(); }, nullptr, sel);
         return;
     }
 #endif
@@ -908,18 +1092,19 @@ __device__ __forceinline__ void attn_merge(int nt, int gg, int NS, int sp) {
 
 // la = index of this attention layer in the launch: the split counters only grow within a launch (zeroed in phase 0)
 template <int N>
-__device__ AE_PH void attn_split(int nt, const LayerD & l, int pos0, int la) {
+__device__ AE_PH void attn_split(int nt, const LayerD & l, int pos0, int la, bool use_qsa) {
     AE_G;
     const int nkv = g.n_kv;
-    const int NS = uni(attn_ns(pos0 + nt, nkv, g.attn_splits));   // nkv * NS <= blocks: one unit per block at most
+    const int npos = use_qsa ? uni(*g.idx_nsel) : (pos0 + nt);
+    const int NS = uni(attn_ns(npos, nkv, g.attn_splits));   // nkv * NS <= blocks: one unit per block at most
     const int tk = uni(g.kv_k), tv = uni(g.kv_v);
     const int u = VB;
     if (u >= nkv * NS) return;
     const int gg = u / NS, sp = u % NS;
 #define AE_KV2(TK) switch (tv) { \
-        case KV_Q8: attn_unit<N, TK, KV_Q8>(nt, l, pos0, gg, sp, NS); break; \
-        case KV_Q4: attn_unit<N, TK, KV_Q4>(nt, l, pos0, gg, sp, NS); break; \
-        default: attn_unit<N, TK, KV_F16>(nt, l, pos0, gg, sp, NS); break; }
+        case KV_Q8: attn_unit<N, TK, KV_Q8>(nt, l, pos0, gg, sp, NS, use_qsa); break; \
+        case KV_Q4: attn_unit<N, TK, KV_Q4>(nt, l, pos0, gg, sp, NS, use_qsa); break; \
+        default: attn_unit<N, TK, KV_F16>(nt, l, pos0, gg, sp, NS, use_qsa); break; }
     switch (tk) { case KV_Q8: AE_KV2(KV_Q8) break; case KV_Q4: AE_KV2(KV_Q4) break; default: AE_KV2(KV_F16) break; }
 #undef AE_KV2
     // wait for the head's other splits (all blocks are co-resident), then merge this block's slice
@@ -1278,11 +1463,20 @@ __device__ __forceinline__ void run(int nt, int want_head) {
             mv8_plain<64, N>(nt, l.ssm_out, [&](int n) { return TN(g.gdn_o, n); },
                              [&](int n, int r, float v, int) { if (n < nt) TN(g.blk_out, n)[r] = v; });
         } else {
-            mv_seg<N>(nt, l.wqkv, g.xm, g.big);
+            const bool has_qsa = uni(g.qsa_on) != 0 && l.idx_kp != nullptr && uni(l.idx_qk.rows) > 0;
+            mv_seg<N>(nt, l.wqkv, g.xm, g.big, has_qsa ? &l.idx_qk : nullptr, g.idx_buf);
             gsync(target, PH_QKV);
             attn_prep(nt, l, pos0);
+            if (has_qsa) qsa_prep(nt, l, pos0);
             gsync(target, PH_APREP);
-            attn_split<N>(nt, l, pos0, la++);
+            const bool use_qsa = has_qsa && (pos0 / QSA_KPOOL) > QSA_TOPP;
+            if (use_qsa) {
+                qsa_score(nt, l, pos0 / QSA_KPOOL);
+                gsync(target, PH_ASPLIT);
+                if (VB == 0) qsa_select(nt, pos0);
+                gsync(target, PH_ASPLIT);
+            }
+            attn_split<N>(nt, l, pos0, la++, use_qsa);
             gsync(target, PH_ASPLIT, g.npf ? nullptr : &l.wo, 64);
             mv8_plain<64, N>(nt, l.wo, [&](int n) { return TN(g.qbuf, n); },
                              [&](int n, int r, float v, int) { if (n < nt) TN(g.blk_out, n)[r] = v; });
@@ -1404,6 +1598,10 @@ __device__ __forceinline__ const DGlob & dgl() { int z = 0; asm volatile("" : "+
 enum { PD_IN = 20, PD_KV, PD_ST, PD_AIN, PD_QKV, PD_QK, PD_ATT, PD_AM, PD_WO, PD_FIN, PD_GU, PD_DN, PD_HEAD, PD_TK, PD_TKM, PD_N };
 
 __device__ __forceinline__ float sel4(const float * a, int n) { return n == 0 ? a[0] : n == 1 ? a[1] : n == 2 ? a[2] : a[3]; }
+template <int N> __device__ __forceinline__ float selN(const float * a, int n) {
+    if constexpr (N <= 4) return sel4(a, n);
+    else return n < 4 ? sel4(a, n) : (n == 4 ? a[4] : n == 5 ? a[5] : n == 6 ? a[6] : a[7]);
+}
 __device__ __forceinline__ void ld32(AE_GL const float * p, float * v) {
     AE_GL const float4 * q = (AE_GL const float4 *) p;
 #pragma unroll
@@ -1436,18 +1634,80 @@ template <class VF4> __device__ __forceinline__ void stage8v4(VF4 && val4, int K
     }
     __syncthreads();
 }
+// Low-VGPR LDS-reading matvec for N = 8 tokens (K = 2048, C = 32 lanes/row, R = 4/2 rows/pass):
+// cuts LDS reads 4x and boosts weight MLP while keeping draft_kernel8 at 4 blocks/CU.
+template <int TY, int R, class OUT>
+__device__ __forceinline__ void mv8_lds8_r(int nrows, int K, const uint8_t * d, unsigned rb, int nt, OUT && out) {
+    constexpr int C = 32, RPI = NT / C, RW = R * RPI, V = R * 8;
+    nrows = uni(nrows);
+    const int c = tid() & 31, gi = tid() >> 5, lane = c;
+    const int nit = (nrows + RW - 1) / RW;
+    if ((int) VB >= nit) return;
+    int dk = 0;
+    for (int it = VB; it < nit; it += VG) {
+        if (dead_every(dk)) break;
+        float acc[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) acc[i] = 0.f;
+        WC wc[R];
+#pragma unroll
+        for (int k = 0; k < R; ++k) {
+            const int r = it * RW + k * RPI + gi;
+            if (r < nrows) D8<TY>::ld(d + (size_t) r * rb, K, c, wc[k]);
+        }
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            if (n < nt) {
+                XQ x; ldx_at(n * K, n * (K >> 5), c, x);
+#pragma unroll
+                for (int k = 0; k < R; ++k) {
+                    if (it * RW + k * RPI + gi < nrows) acc[k * 8 + n] = D8<TY>::dot(wc[k], x);
+                }
+            }
+        }
+        xp_run<V, 32>(acc);
+        if (XP<V, 32>::writer(lane)) {
+            const int b0 = XP<V, 32>::base(lane);
+#pragma unroll
+            for (int j = 0; j < XP<V, 32>::OUT; ++j) {
+                const int idx = b0 + j, k = idx / 8, n = idx % 8, r = it * RW + k * RPI + gi;
+                if (r < nrows && n < nt) out(n, r, acc[j], 0);
+            }
+        }
+    }
+}
+template <int TY, class OUT>
+__device__ __forceinline__ void mv8_lds8_t(int nrows, int K, const uint8_t * d, unsigned rb, int nt, OUT && out) {
+    if (uni(nrows) >= (int) VG * 32) mv8_lds8_r<TY, 4>(nrows, K, d, rb, nt, out);
+    else mv8_lds8_r<TY, 2>(nrows, K, d, rb, nt, out);
+}
+template <class OUT> __device__ __forceinline__ void mv8_lds8(const MatD & m, int nt, OUT && out) {
+    switch (uni(m.type)) {
+        case Q4_K:   mv8_lds8_t<Q4_K>(m.rows, m.K, m.d, m.rb, nt, out); break;
+        case Q5_K:   mv8_lds8_t<Q5_K>(m.rows, m.K, m.d, m.rb, nt, out); break;
+        case Q8_0R:  mv8_lds8_t<Q8_0R>(m.rows, m.K, m.d, m.rb, nt, out); break;
+        case Q6_KR:  mv8_lds8_t<Q6_KR>(m.rows, m.K, m.d, m.rb, nt, out); break;
+        case IQ4_XS: mv8_lds8_t<IQ4_XS>(m.rows, m.K, m.d, m.rb, nt, out); break;
+    }
+}
+
 // the staged inputs (K = 2048) times one matrix
 template <int N, class OUT> __device__ __forceinline__ void dmv(int nt, const MatD & m, OUT && out) {
-    XQ x[N];
-    ldxn<N>(nt, E, tid() % 32, x);
-    mv8<32, N>(m, x, out);
+    if constexpr (N <= 4) {
+        XQ x[N];
+        ldxn<N>(nt, E, tid() % 32, x);
+        mv8<32, N>(m, x, out);
+    } else {
+        mv8_lds8(m, nt, out);
+    }
 }
 __device__ __forceinline__ float4 f4add(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
-// 1 / rms of nt (<= 4) rows of E values using coalesced float4 loads (xv4(n, d4): float4 d4 of row n)
-template <class XV4> __device__ __forceinline__ void rms4_f4(XV4 && xv4, int nt, float eps, float * inv) {
-    float v[4] = {0.f, 0.f, 0.f, 0.f};
+// 1 / rms of nt (<= N) rows of E values using coalesced float4 loads (xv4(n, d4): float4 d4 of row n)
+template <int N, class XV4> __device__ __forceinline__ void rmsN_f4(XV4 && xv4, int nt, float eps, float * inv) {
+    float v[N];
 #pragma unroll
-    for (int n = 0; n < 4; ++n) {
+    for (int n = 0; n < N; ++n) {
+        v[n] = 0.f;
         if (n < nt) {
             float a = 0.f;
             for (int d4 = tid(); d4 < E / 4; d4 += NT) {
@@ -1457,9 +1717,10 @@ template <class XV4> __device__ __forceinline__ void rms4_f4(XV4 && xv4, int nt,
             v[n] = a;
         }
     }
-    bsum4(v);
+    if constexpr (N <= 4) bsum4(v);
+    else bsum8(v);
 #pragma unroll
-    for (int n = 0; n < 4; ++n) inv[n] = rsqrtf(v[n] / E + eps);
+    for (int n = 0; n < N; ++n) inv[n] = rsqrtf(v[n] / E + eps);
 }
 // vectorized block conv over 4 consecutive channels [4 d4 .. 4 d4 + 3] (all share group d4 >> 2)
 __device__ __forceinline__ float4 dconv4(AE_GL const float * x, AE_GL const float * dyn, AE_GL const float * base, int side, int t, int d4) {
@@ -1514,10 +1775,10 @@ template <int N> __device__ AE_PH void d_inj_fc(int ni, int ip, int nb) {
 }
 template <int N> __device__ AE_PH void d_inj_kv(int ni) {
     AE_D;
-    float inv[4];
-    rms4_f4([&](int n, int d4) { return ((AE_GL const float4 *) (D.ginj + n * E))[d4]; }, ni, D.eps, inv);
+    float inv[N];
+    rmsN_f4<N>([&](int n, int d4) { return ((AE_GL const float4 *) (D.ginj + n * E))[d4]; }, ni, D.eps, inv);
     stage8v4([&](int n, int b, int sub) {
-        const float iv = sel4(inv, n);
+        const float iv = selN<N>(inv, n);
         const float4 f = ((AE_GL const float4 *) (D.ginj + n * E + 32 * b))[sub];
         const float4 w = ((AE_GL const float4 *) (D.enc_norm + 32 * b))[sub];
         return make_float4(f.x * iv * w.x, f.y * iv * w.y, f.z * iv * w.z, f.w * iv * w.w);
@@ -1547,11 +1808,11 @@ __device__ AE_PH void d_inj_store(int ni, int ip) {
 // ---- block layers
 template <int N> __device__ AE_PH void d_attn_in(int nb, int l) {   // attention norm, conv projection
     AE_D; const DLayer & L = D.L[l];
-    float inv[4];
-    rms4_f4([&](int n, int d4) { return d_xin4(D, l, n, d4); }, nb, D.eps, inv);
+    float inv[N];
+    rmsN_f4<N>([&](int n, int d4) { return d_xin4(D, l, n, d4); }, nb, D.eps, inv);
     const bool wr = bid() == 0;
     stage8v4([&](int n, int b, int sub) {
-        const float iv = sel4(inv, n);
+        const float iv = selN<N>(inv, n);
         const int d4 = 8 * b + sub;
         const float4 x = d_xin4(D, l, n, d4);
         const float4 w = ((AE_GL const float4 *) L.attn_norm)[d4];
@@ -1602,53 +1863,56 @@ __device__ AE_PH void d_attn(int nb, int l, int pos, int ns) {
     const int hk = u / ns, sp = u % ns;
     const int k0 = max(0, pos - df::WIN + 1), nk = pos + nb - k0;
     const int a = k0 + sp * nk / ns, b = k0 + (sp + 1) * nk / ns;
-    const int qi = tid() >> 3, sub = tid() & 7, t = qi >> 3, h = hk * 8 + (qi & 7), qp = pos + t;
-    const bool live = t < nb;
-    float q[16], acc[16];
-    {
-        AE_GL const float4 * qq = (AE_GL const float4 *) (D.q + (live ? t : 0) * (df::NH * df::HD) + h * df::HD + 16 * sub);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { const float4 f = qq[i]; q[4 * i] = f.x; q[4 * i + 1] = f.y; q[4 * i + 2] = f.z; q[4 * i + 3] = f.w; }
-    }
-#pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = 0.f;
-    float m = -INFINITY, ls = 0.f;
+    const int qi = tid() >> 3, sub = tid() & 7, h = hk * 8 + (qi & 7);
     AE_GL const __half * kc = L.kc + hk * df::HD + 16 * sub, * vc = L.vc + hk * df::HD + 16 * sub;
-    int dk = 0;
-    for (int kp = a; kp < b; kp += 4) {
-        if (dead_every(dk)) break;
-        uint4 kr[4][2], vr[4][2];
+    for (int t0 = 0; t0 < nb; t0 += 4) {
+        const int t = t0 + (qi >> 3), qp = pos + t;
+        const bool live = t < nb;
+        float q[16], acc[16];
+        {
+            AE_GL const float4 * qq = (AE_GL const float4 *) (D.q + (live ? t : 0) * (df::NH * df::HD) + h * df::HD + 16 * sub);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const size_t o = (size_t) (min(kp + j, b - 1) & (df::RING - 1)) * (df::NKV * df::HD);
-            kr[j][0] = *(AE_GL const uint4 *) (kc + o); kr[j][1] = *(AE_GL const uint4 *) (kc + o + 8);
-            vr[j][0] = *(AE_GL const uint4 *) (vc + o); vr[j][1] = *(AE_GL const uint4 *) (vc + o + 8);
+            for (int i = 0; i < 4; ++i) { const float4 f = qq[i]; q[4 * i] = f.x; q[4 * i + 1] = f.y; q[4 * i + 2] = f.z; q[4 * i + 3] = f.w; }
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float kf[16];
-            h16(kr[j][0], kr[j][1], kf);
-            float sd = 0.f;
+        for (int i = 0; i < 16; ++i) acc[i] = 0.f;
+        float m = -INFINITY, ls = 0.f;
+        int dk = 0;
+        for (int kp = a; kp < b; kp += 4) {
+            if (dead_every(dk)) break;
+            uint4 kr[4][2], vr[4][2];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) sd += q[i] * kf[i];
-            sd = dsum<8>(sd);
-            const int kk = kp + j;
-            if (live && kk < b && kk <= qp && kk > qp - df::WIN) {
-                const float mn = fmaxf(m, sd), cr = __expf(m - mn), pe = __expf(sd - mn);
-                float vf[16];
-                h16(vr[j][0], vr[j][1], vf);
-                ls = ls * cr + pe;
+            for (int j = 0; j < 4; ++j) {
+                const size_t o = (size_t) (min(kp + j, b - 1) & (df::RING - 1)) * (df::NKV * df::HD);
+                kr[j][0] = *(AE_GL const uint4 *) (kc + o); kr[j][1] = *(AE_GL const uint4 *) (kc + o + 8);
+                vr[j][0] = *(AE_GL const uint4 *) (vc + o); vr[j][1] = *(AE_GL const uint4 *) (vc + o + 8);
+            }
 #pragma unroll
-                for (int i = 0; i < 16; ++i) acc[i] = acc[i] * cr + pe * vf[i];
-                m = mn;
+            for (int j = 0; j < 4; ++j) {
+                float kf[16];
+                h16(kr[j][0], kr[j][1], kf);
+                float sd = 0.f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) sd += q[i] * kf[i];
+                sd = dsum<8>(sd);
+                const int kk = kp + j;
+                if (live && kk < b && kk <= qp && kk > qp - df::WIN) {
+                    const float mn = fmaxf(m, sd), cr = __expf(m - mn), pe = __expf(sd - mn);
+                    float vf[16];
+                    h16(vr[j][0], vr[j][1], vf);
+                    ls = ls * cr + pe;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) acc[i] = acc[i] * cr + pe * vf[i];
+                    m = mn;
+                }
             }
         }
-    }
-    if (live) {
-        AE_GL float * pp = D.part + ((size_t) (t * df::NH + h) * df::NS + sp) * DPS;
+        if (live) {
+            AE_GL float * pp = D.part + ((size_t) (t * df::NH + h) * df::NS + sp) * DPS;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) ((AE_GL float4 *) (pp + 16 * sub))[i] = make_float4(acc[4 * i], acc[4 * i + 1], acc[4 * i + 2], acc[4 * i + 3]);
-        if (sub == 0) { pp[df::HD] = m; pp[df::HD + 1] = ls; }
+            for (int i = 0; i < 4; ++i) ((AE_GL float4 *) (pp + 16 * sub))[i] = make_float4(acc[4 * i], acc[4 * i + 1], acc[4 * i + 2], acc[4 * i + 3]);
+            if (sub == 0) { pp[df::HD] = m; pp[df::HD + 1] = ls; }
+        }
     }
 }
 __device__ AE_PH void d_amerge(int nb, int ns) {   // one wave per (token, head)
@@ -1682,11 +1946,11 @@ template <int N> __device__ AE_PH void d_ffn_in(int nb, int l) {   // conv (side
     auto fin4 = [&](int n, int d4) {
         return f4add(dconv4(D.cur, D.dyn, L.conv_a_base, 1, n, d4), ((AE_GL const float4 *) (D.x + n * E))[d4]);
     };
-    float inv[4];
-    rms4_f4(fin4, nb, D.eps, inv);
+    float inv[N];
+    rmsN_f4<N>(fin4, nb, D.eps, inv);
     const bool wr = bid() == 0;
     stage8v4([&](int n, int b, int sub) {
-        const float iv = sel4(inv, n);
+        const float iv = selN<N>(inv, n);
         const int d4 = 8 * b + sub;
         const float4 x = fin4(n, d4);
         const float4 w = ((AE_GL const float4 *) L.ffn_norm)[d4];
@@ -1719,20 +1983,25 @@ template <int N> __device__ AE_PH void d_down(int nb, int l) {   // silu(gate) *
 // ---- head: final norm of block positions 1 .. nb-1, the target's lm head, the selector gate
 template <int N> __device__ AE_PH void d_head(int nt) {
     AE_D;
-    float inv[4];
-    rms4_f4([&](int n, int d4) { return d_xin4(D, df::NL, n + 1, d4); }, nt, D.eps, inv);
+    float inv[N];
+    rmsN_f4<N>([&](int n, int d4) { return d_xin4(D, df::NL, n + 1, d4); }, nt, D.eps, inv);
     stage8v4([&](int n, int b, int sub) {
-        const float iv = sel4(inv, n);
+        const float iv = selN<N>(inv, n);
         const int d4 = 8 * b + sub;
         const float4 x = d_xin4(D, df::NL, n + 1, d4);
         const float4 w = ((AE_GL const float4 *) D.out_norm)[d4];
         return make_float4(x.x * iv * w.x, x.y * iv * w.y, x.z * iv * w.z, x.w * iv * w.w);
     }, E, nt);
-    XQ x[N];
-    ldxn<N>(nt, E, tid() % 32, x);
     const int V = D.n_vocab;
-    mv8<32, N>(D.output, x, [&](int n, int r, float v, int) { if (n < nt) D.logits[(size_t) n * V + r] = v; });
-    mv8<32, N>(D.sel_hidden, x, [&](int n, int r, float v, int) { if (n < nt) D.gate[n * df::RANK + r] = v; });
+    if constexpr (N <= 4) {
+        XQ x[N];
+        ldxn<N>(nt, E, tid() % 32, x);
+        mv8<32, N>(D.output, x, [&](int n, int r, float v, int) { if (n < nt) D.logits[(size_t) n * V + r] = v; });
+        mv8<32, N>(D.sel_hidden, x, [&](int n, int r, float v, int) { if (n < nt) D.gate[n * df::RANK + r] = v; });
+    } else {
+        mv8_lds8(D.output, nt, [&](int n, int r, float v, int) { if (n < nt) D.logits[(size_t) n * V + r] = v; });
+        mv8_lds8(D.sel_hidden, nt, [&](int n, int r, float v, int) { if (n < nt) D.gate[n * df::RANK + r] = v; });
+    }
 }
 // top-k of each logits row, stage 1: unit = (row, slice) per block. Threshold = the 16th largest per-thread maximum
 // (every top-16 value reaches it, and at least 16 values do); the values reaching it are ranked in LDS.
@@ -1841,7 +2110,7 @@ __device__ __forceinline__ void draft_run() {
     }
     if (nb < 2) return;
     d_head<N>(nb - 1); gsync(target, PD_HEAD);
-    const int S = min(df::TKS, (int) nbl() / (nb - 1));
+    const int S = max(1, min(df::TKS, (int) nbl() / (nb - 1)));
     d_topk(nb - 1, S); gsync(target, PD_TK);
     d_topk_merge(nb - 1, S); gsync(target, PD_TKM);
     d_scores(nb - 1);
@@ -1852,6 +2121,13 @@ __global__ __launch_bounds__(NT, AE_WPE) void draft_kernel() {
     if (bid() == 0 && tid() == 0 && gk.trace) { gk.trace[0] = PD_N; gk.trace[1] = wall_clock64(); }
     __syncthreads();
     draft_run<TMAX>();
+}
+
+__global__ __launch_bounds__(NT, AE_WPE) void draft_kernel8() {
+    if (tid() == 0) { s.tp_n = 0; s.t_dead = wall_clock64() + gk.deadline; s.tt = 0; }
+    if (bid() == 0 && tid() == 0 && gk.trace) { gk.trace[0] = PD_N; gk.trace[1] = wall_clock64(); }
+    __syncthreads();
+    draft_run<df::BMAX>();
 }
 
 static void upload_glob(hipStream_t st, const Glob & gh, int nblocks) {
@@ -1870,7 +2146,7 @@ void launch_decode(hipStream_t st, const Glob & gh, int nblocks) {
     decode<<<nblocks + gh.npf, NT, 0, st>>>(gh.want_head);   // the prefetch blocks after the compute blocks
 }
 
-void launch_draft(hipStream_t st, const Glob & gh, const DGlob & dh, int nblocks) {
+void launch_draft(hipStream_t st, const Glob & gh, const DGlob & dh, int nblocks, bool wide8) {
     static DGlob last; static bool have = false;
     if (!have || memcmp(&last, &dh, sizeof(DGlob)) != 0) {
         last = dh; have = true;
@@ -1878,12 +2154,18 @@ void launch_draft(hipStream_t st, const Glob & gh, const DGlob & dh, int nblocks
     }
     upload_glob(st, gh, nblocks);   // the draft uses the decode kernel's barrier counter, deadline and error report
     (void) hipMemsetAsync(gh.bar, 0, sizeof(unsigned), st);
-    draft_kernel<<<nblocks, NT, 0, st>>>();
+    if (wide8) draft_kernel8<<<nblocks, NT, 0, st>>>();
+    else draft_kernel<<<nblocks, NT, 0, st>>>();
 }
 
 int max_blocks_per_cu() {
     int n = 0;
     if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, decode, NT, 0) != hipSuccess) return 1;
+    return n;
+}
+int max_draft8_blocks_per_cu() {
+    int n = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&n, draft_kernel8, NT, 0) != hipSuccess) return 1;
     return n;
 }
 

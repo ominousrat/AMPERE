@@ -326,38 +326,65 @@ template <> struct D8<Q6_KR> : D8f<Q6_KR> {
 // ---------------------------------------------------------------- batched-path dequantization of the repacked layouts
 // (16 values from e0, e0 % 16 == 0; K = row length)
 template <> struct Deq<HQ3> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
+    constexpr uint32_t T0 = 0xf2d3b181u, T1 = 0x7f4f2d0eu;
     G8 * b = (G8 *) row + (e0 >> 8) * 104;
     const int sub = (e0 >> 5) & 7, hi16 = (e0 >> 4) & 1;
     const uint32_t dsh = *(G32 *) b, sl = *(G32 *) (b + 4);
     const uint32_t ls = ((sl >> (4 * sub)) & 0xfu) | ((((dsh >> 16) >> (2 * sub)) & 3u) << 4);
     const float sc = lo_h(dsh) * (float) ls;
     G32 * qp = (G32 *) (b + 8 + 12 * sub);
-    int w[8];
-    hq3_unpack32(qp[0], qp[1], qp[2], w);
+    uint32_t w[4];
+    const uint32_t qa = qp[0], qb = qp[1];
+    if (!hi16) {
+        w[0] = __builtin_amdgcn_perm(T1, T0, qa & 0x07070707u);
+        w[1] = __builtin_amdgcn_perm(T1, T0, (qa >> 3) & 0x07070707u);
+        w[2] = __builtin_amdgcn_perm(T1, T0, qb & 0x07070707u);
+        w[3] = __builtin_amdgcn_perm(T1, T0, (qb >> 3) & 0x07070707u);
+    } else {
+        const uint32_t qc = qp[2];
+        w[0] = __builtin_amdgcn_perm(T1, T0, qc & 0x07070707u);
+        w[1] = __builtin_amdgcn_perm(T1, T0, (qc >> 3) & 0x07070707u);
+        w[2] = __builtin_amdgcn_perm(T1, T0, ((qa >> 6) & 0x03030303u) | ((qc >> 4) & 0x04040404u));
+        w[3] = __builtin_amdgcn_perm(T1, T0, ((qb >> 6) & 0x03030303u) | ((qc >> 5) & 0x04040404u));
+    }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t v = (uint32_t) w[4 * hi16 + i];
+        const uint32_t v = w[i];
         o[4 * i + 0] = sc * (float) (int8_t) (v & 0xffu);
         o[4 * i + 1] = sc * (float) (int8_t) ((v >> 8) & 0xffu);
         o[4 * i + 2] = sc * (float) (int8_t) ((v >> 16) & 0xffu);
         o[4 * i + 3] = sc * (float) (int8_t) (v >> 24);
     } } };
 template <> struct Deq<Q8_0R> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
-    const uint8_t * sb = row + (e0 >> 8) * 272; const int r = e0 & 255;
-    const float d = __half2float(*(const __half *) (sb + 2 * (r >> 5)));
-    const int8_t * q = (const int8_t *) (sb + 16 + r);
+    G8 * sb = (G8 *) row + (e0 >> 8) * 272; const int r = e0 & 255;
+    const float d = h2f(sb + 2 * (r >> 5));
+    const uint4 qv = *(G4 *) (sb + 16 + r);
+    const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
 #pragma unroll
-    for (int i = 0; i < 16; ++i) o[i] = d * (float) q[i]; } };
+    for (int i = 0; i < 4; ++i) {
+        o[4 * i + 0] = d * (float) (int8_t) (w[i] & 0xffu);
+        o[4 * i + 1] = d * (float) (int8_t) ((w[i] >> 8) & 0xffu);
+        o[4 * i + 2] = d * (float) (int8_t) ((w[i] >> 16) & 0xffu);
+        o[4 * i + 3] = d * (float) (int8_t) (w[i] >> 24);
+    } } };
 template <> struct Deq<Q6_KR> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int K) {
+    G8 * rg = (G8 *) row;
     const int c = e0 >> 6, g = (e0 & 63) >> 4;
-    const uint8_t * ql = row + 32 * c + 16 * (g & 1), * qh = row + (K >> 1) + 16 * c;
-    const float d = __half2float(*(const __half *) (row + (K >> 1) + (K >> 2) + (K >> 4) + 2 * (c >> 2)));
-    const float sc = d * (float) (int8_t) row[(K >> 1) + (K >> 2) + 4 * c + g];
+    const uint4 qlv = *(G4 *) (rg + 32 * c + 16 * (g & 1));
+    const uint4 qhv = *(G4 *) (rg + (K >> 1) + 16 * c);
+    const float d = h2f(rg + (K >> 1) + (K >> 2) + (K >> 4) + 2 * (c >> 2));
+    const float sc = d * (float) (int8_t) rg[(K >> 1) + (K >> 2) + 4 * c + g];
+    const uint32_t ql[4] = {qlv.x, qlv.y, qlv.z, qlv.w}, qh[4] = {qhv.x, qhv.y, qhv.z, qhv.w};
+    const int sh = 2 * g, hi = g >= 2;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const int lo = g < 2 ? (ql[i] & 15) : (ql[i] >> 4);
-        const int u = lo | (((qh[i] >> (2 * g)) & 3) << 4);
-        o[i] = sc * (float) (u - 32);
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lo = hi ? ((ql[i] >> 4) & 0x0f0f0f0fu) : (ql[i] & 0x0f0f0f0fu);
+        const uint32_t h2 = (qh[i] >> sh) & 0x03030303u;
+        const uint32_t v = lo | __builtin_amdgcn_perm(0u, 0x1000f0e0u, h2);
+        o[4 * i + 0] = sc * (float) (int8_t) (v & 0xffu);
+        o[4 * i + 1] = sc * (float) (int8_t) ((v >> 8) & 0xffu);
+        o[4 * i + 2] = sc * (float) (int8_t) ((v >> 16) & 0xffu);
+        o[4 * i + 3] = sc * (float) (int8_t) (v >> 24);
     } } };
 
 }  // namespace k

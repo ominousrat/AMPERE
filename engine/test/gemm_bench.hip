@@ -47,11 +47,11 @@ static void moe(int n) {
     for (int pass = 0; pass < 2; ++pass) {
         HC(hipEventRecord(a));
         for (int i = 0; i < R; ++i) { const int l = i % LAY;
-            bk::gemm_moe(0, type, tg + l * NE, tu + l * NE, rbg, E, FF, doff, dlist, NE, X, E, NU, GU, 2 * FF, 0); }
+            bk::gemm_moe(0, type, tg + l * NE, tu + l * NE, rbg, E, FF, doff, dlist, NE, X, E, NU, GU, 2 * FF, 0, n); }
         HC(hipEventRecord(b)); HC(hipEventSynchronize(b)); HC(hipEventElapsedTime(&ms1, a, b));
         HC(hipEventRecord(a));
         for (int i = 0; i < R; ++i) { const int l = i % LAY;
-            bk::gemm_moe(0, type, td + l * NE, nullptr, rbd, FF, E, doff, dlist, NE, A, FF, 1, D, E, 0); }
+            bk::gemm_moe(0, type, td + l * NE, nullptr, rbd, FF, E, doff, dlist, NE, A, FF, 1, D, E, 0, n * NU); }
         HC(hipEventRecord(b)); HC(hipEventSynchronize(b)); HC(hipEventElapsedTime(&ms2, a, b));
     }
     const double us1 = 1000.0 * ms1 / R, us2 = 1000.0 * ms2 / R, f1 = used * 2.0 * eg / 300e3, f2 = used * (double) ed / 300e3;

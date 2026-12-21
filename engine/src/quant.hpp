@@ -293,19 +293,54 @@ template <> struct Deq<Q8_0> { static __device__ __forceinline__ void f(const ui
 #pragma unroll
     for (int i = 0; i < 16; ++i) o[i] = d * (float) (int8_t) b[2 + l0 + i]; } };
 template <> struct Deq<Q4_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
-    const uint8_t * b = row + (e0 >> 8) * 144; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
-    float sc, mn; scale_min_k4(2 * j + half, b + 4, sc, mn);
-    const float d = __half2float(*(const __half *) b) * sc, m = __half2float(*(const __half *) (b + 2)) * mn;
-    const uint8_t * q = b + 16 + 32 * j + l0;
+    G8 * b = (G8 *) row + (e0 >> 8) * 144; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
+    const uint4 hdr = *(G4 *) b;
+    const uint32_t dm = hdr.x, S0 = hdr.y, S1 = hdr.z, S2 = hdr.w;
+    const int sh = 16 * (j & 1);
+    const uint32_t a = S0 >> sh, bm = S1 >> sh, cc = S2 >> sh;
+    uint32_t sc_u, mn_u;
+    if (j < 2) { sc_u = half ? ((a >> 8) & 63) : (a & 63); mn_u = half ? ((bm >> 8) & 63) : (bm & 63); }
+    else {
+        sc_u = half ? (((cc >> 8) & 0xF) | ((a >> 10) & 0x30)) : ((cc & 0xF) | ((a >> 2) & 0x30));
+        mn_u = half ? (((cc >> 12) & 0xF) | ((bm >> 10) & 0x30)) : (((cc >> 4) & 0xF) | ((bm >> 2) & 0x30));
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) (dm & 0xffff))) * (float) sc_u;
+    const float m = __half2float(__ushort_as_half((unsigned short) (dm >> 16))) * (float) mn_u;
+    const uint4 qv = *(G4 *) (b + 16 + 32 * j + l0);
+    const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
 #pragma unroll
-    for (int i = 0; i < 16; ++i) o[i] = d * (float) (half ? q[i] >> 4 : q[i] & 15) - m; } };
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q = half ? ((w[i] >> 4) & 0x0f0f0f0fu) : (w[i] & 0x0f0f0f0fu);
+        o[4 * i + 0] = fmaf(d, (float) (q & 0xffu), -m);
+        o[4 * i + 1] = fmaf(d, (float) ((q >> 8) & 0xffu), -m);
+        o[4 * i + 2] = fmaf(d, (float) ((q >> 16) & 0xffu), -m);
+        o[4 * i + 3] = fmaf(d, (float) (q >> 24), -m);
+    } } };
 template <> struct Deq<Q5_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
-    const uint8_t * b = row + (e0 >> 8) * 176; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
-    float sc, mn; scale_min_k4(2 * j + half, b + 4, sc, mn);
-    const float d = __half2float(*(const __half *) b) * sc, m = __half2float(*(const __half *) (b + 2)) * mn;
-    const uint8_t * qh = b + 16 + l0, * ql = b + 48 + 32 * j + l0; const int hb = 2 * j + half;
+    G8 * b = (G8 *) row + (e0 >> 8) * 176; const int r = e0 & 255, j = r >> 6, half = (r >> 5) & 1, l0 = r & 31;
+    const uint4 hdr = *(G4 *) b;
+    const uint32_t dm = hdr.x, S0 = hdr.y, S1 = hdr.z, S2 = hdr.w;
+    const int sh = 16 * (j & 1);
+    const uint32_t a = S0 >> sh, bm = S1 >> sh, cc = S2 >> sh;
+    uint32_t sc_u, mn_u;
+    if (j < 2) { sc_u = half ? ((a >> 8) & 63) : (a & 63); mn_u = half ? ((bm >> 8) & 63) : (bm & 63); }
+    else {
+        sc_u = half ? (((cc >> 8) & 0xF) | ((a >> 10) & 0x30)) : ((cc & 0xF) | ((a >> 2) & 0x30));
+        mn_u = half ? (((cc >> 12) & 0xF) | ((bm >> 10) & 0x30)) : (((cc >> 4) & 0xF) | ((bm >> 2) & 0x30));
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) (dm & 0xffff))) * (float) sc_u;
+    const float m = __half2float(__ushort_as_half((unsigned short) (dm >> 16))) * (float) mn_u;
+    const uint4 qhv = *(G4 *) (b + 16 + l0), qlv = *(G4 *) (b + 48 + 32 * j + l0);
+    const uint32_t qh[4] = {qhv.x, qhv.y, qhv.z, qhv.w}, ql[4] = {qlv.x, qlv.y, qlv.z, qlv.w};
+    const int hb = 2 * j + half;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) o[i] = d * (float) ((half ? ql[i] >> 4 : ql[i] & 15) | (((qh[i] >> hb) & 1) << 4)) - m; } };
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q = (half ? ((ql[i] >> 4) & 0x0f0f0f0fu) : (ql[i] & 0x0f0f0f0fu)) | (((qh[i] >> hb) & 0x01010101u) << 4);
+        o[4 * i + 0] = fmaf(d, (float) (q & 0xffu), -m);
+        o[4 * i + 1] = fmaf(d, (float) ((q >> 8) & 0xffu), -m);
+        o[4 * i + 2] = fmaf(d, (float) ((q >> 16) & 0xffu), -m);
+        o[4 * i + 3] = fmaf(d, (float) (q >> 24), -m);
+    } } };
 template <> struct Deq<Q6_K> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * b = row + (e0 >> 8) * 210; const int r = e0 & 255, n = r >> 7, qq = (r >> 5) & 3, l0 = r & 31;
     const uint8_t * ql = b + 64 * n + (qq & 1) * 32 + l0, * qh = b + 128 + 32 * n + l0;

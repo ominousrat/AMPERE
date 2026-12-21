@@ -79,12 +79,13 @@ ap.add_argument("--ctx", type=int, default=8192)
 ap.add_argument("--ubatch", default="2048")
 ap.add_argument("--reserve", type=float, default=0.5)
 ap.add_argument("--pad-file", default=None, help="an earlier turn with this file's text (a long editing session)")
+ap.add_argument("--dflash2-n-max", type=int, default=3)
 a = ap.parse_args()
 
 env = {"AE_KV_K": "q8_0", "AE_KV_V": "q4_0", "AE_UBATCH": a.ubatch}
 if os.path.exists(HOT):
     env["AE_HOT_MAP"] = HOT
-M = Model(MODEL, a.ctx, a.reserve, env=env, dflash2=DRAFT, dflash2_n_max=3, chat_kwargs={"reasoning_effort": "off"},
+M = Model(MODEL, a.ctx, a.reserve, env=env, dflash2=DRAFT, dflash2_n_max=a.dflash2_n_max, chat_kwargs={"reasoning_effort": "off"},
           spec_ngram=not a.no_ngram)
 e = M.eng
 p = SamplingParams(temperature=0.0)

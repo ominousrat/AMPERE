@@ -10,8 +10,9 @@ class EngineError(RuntimeError):
 
 
 class Engine:
-    _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "select_slot", "logits", "topk", "n_past",
-                        "reset", "save", "load", "drop", "stats", "info", "timing", "pci_bus_id", "draft", "draft_stats"))
+    _CALLS = frozenset(("step", "batch", "verify", "verify_tree", "accept", "accept_tree", "verify_select", "select", "select_slot",
+                        "logits", "topk", "n_past", "reset", "save", "load", "drop", "stats", "info", "timing", "pci_bus_id",
+                        "draft", "draft_tree", "draft_stats"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
         os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
@@ -58,6 +59,13 @@ class Engine:
             self._draft = True
         except AttributeError:
             self._draft = False
+        try:   # DDTree + TreeWY verification (up to WMAX = 8 nodes)
+            L.ae_draft_tree.restype = c_int; L.ae_draft_tree.argtypes = [vp, c_int, c_int, ctypes.POINTER(c_int), ctypes.POINTER(c_int)]
+            L.ae_verify_tree.restype = c_int; L.ae_verify_tree.argtypes = [vp, ctypes.POINTER(c_int), ctypes.POINTER(c_int), c_int, ctypes.POINTER(c_int)]
+            L.ae_accept_tree.restype = c_int; L.ae_accept_tree.argtypes = [vp, ctypes.POINTER(c_int), c_int]
+            self._tree = True
+        except AttributeError:
+            self._tree = False
         try:   # checkpoint pool (ids 0..4095) and wide verification counters
             L.ae_state_drop.restype = c_int; L.ae_state_drop.argtypes = [vp, c_int]
             L.ae_wide_stats.argtypes = [vp, ctypes.POINTER(c_double)]
@@ -80,7 +88,8 @@ class Engine:
         self.batch_max = L.ae_batch_max(self.e)
         self.verify_max = L.ae_verify_max(self.e)
         self.draft_max = L.ae_draft_max(self.e) if self._draft else 0   # 0: no DFlash2 draft loaded
-        self._dout = (c_int * 8)()
+        self._dout = (c_int * 16)()
+        self._pout = (c_int * 16)()
         self._ids = (c_int * 64)(); self._lg = (c_float * 64)(); self._lse = c_float()
 
     # one token; returns the greedy next token when want_logits, else -1
@@ -125,6 +134,29 @@ class Engine:
         if n < 0:
             raise EngineError("ae_draft failed (see the log above)")
         return list(self._dout[:n])
+
+    def draft_tree(self, anchor, max_nodes):
+        if not getattr(self, "_tree", False):
+            d = self.draft(anchor, max_nodes - 1)
+            toks = [int(anchor)] + d
+            return toks, list(range(-1, len(toks) - 1))
+        n = self.lib.ae_draft_tree(self.e, int(anchor), int(max_nodes), self._dout, self._pout)
+        if n < 0:
+            raise EngineError("ae_draft_tree failed (see the log above)")
+        return list(self._dout[:n]), list(self._pout[:n])
+
+    def verify_tree(self, toks, parents):
+        n = len(toks)
+        ta = (ctypes.c_int * n)(*toks); pa = (ctypes.c_int * n)(*parents); out = (ctypes.c_int * n)()
+        if self.lib.ae_verify_tree(self.e, ta, pa, n, out) < 0:
+            raise EngineError("ae_verify_tree failed (see the log above)")
+        return list(out)
+
+    def accept_tree(self, path):
+        m = len(path)
+        pa = (ctypes.c_int * m)(*path)
+        if self.lib.ae_accept_tree(self.e, pa, m) != 0:
+            raise EngineError("ae_accept_tree failed")
 
     def draft_stats(self):
         a = (ctypes.c_double * 2)()
