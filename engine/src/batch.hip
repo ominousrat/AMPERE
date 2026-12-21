@@ -369,8 +369,75 @@ __global__ __launch_bounds__(256) void gdn_rec_k(const float * __restrict__ conv
 #pragma unroll
     for (int c = 0; c < 16; ++c) dp[(size_t) (16 * w + c) * (DK / 4)] = S[c];
 }
+// Column-split recurrence: the delta rule updates each value column j of a head's state independently given the
+// token's q, k, v, so block (h, cs) owns columns [cs * 8 * CPW, +8 * CPW) and wave w CPW of them. gdn_rec_k had 32
+// blocks for the whole GPU, 16 columns per wave and two block barriers per token (for the output norm over the
+// head's 128 columns); here 4x the blocks, 4 columns per wave and no barrier: the waves run their token loops freely.
+// Writes the unnormalised o * hs; gdn_norm_k applies the head norm and the gate afterwards.
+template <int CPW>
+__global__ __launch_bounds__(256) void gdn_rec_cs_k(const float * __restrict__ conv, int nch, const float * __restrict__ big, int ldb,
+                                                    const float * __restrict__ dt, const float * __restrict__ ssm_a, const float * __restrict__ sin,
+                                                    float * __restrict__ sout, float * __restrict__ out, int nk, int nv, float eps, int n) {
+    constexpr int DK = 128;
+    const int h = blockIdx.x, kh = h % nk, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int c0 = blockIdx.y * 8 * CPW + w * CPW;   // this wave's first column
+    const float4 * sp = (const float4 *) (sin + (size_t) h * DK * DK) + lane;
+    float4 * dp = (float4 *) (sout + (size_t) h * DK * DK) + lane;
+    float4 S[CPW];
+#pragma unroll
+    for (int c = 0; c < CPW; ++c) S[c] = sp[(size_t) (c0 + c) * (DK / 4)];
+    const float hs = rsqrtf((float) DK), ah = ssm_a[h], dth = dt[h];
+    for (int t = 0; t < n; ++t) {
+        const float * cr = conv + (size_t) t * nch;
+        const float4 q = ((const float4 *) (cr + kh * DK))[lane];
+        const float4 kk = ((const float4 *) (cr + nk * DK + kh * DK))[lane];
+        const float qn = rsqrtf(wsum<32>(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) + eps);
+        const float kn = rsqrtf(wsum<32>(kk.x * kk.x + kk.y * kk.y + kk.z * kk.z + kk.w * kk.w) + eps);
+        const float * ba = big + (size_t) t * ldb + nch + nv * DK;
+        const float beta = sigm(ba[h]);
+        float a = ba[nv + h] + dth;
+        a = a > 20.0f ? a : log1pf(__expf(a));
+        const float decay = __expf(a * ah);
+        const float * vr = cr + 2 * nk * DK + h * DK + c0;
+        float * op = out + (size_t) t * nv * DK + h * DK + c0;
+#pragma unroll
+        for (int c = 0; c < CPW; ++c) {
+            float4 sv = S[c];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
+            const float sk = wsum<32>(sv.x * kk.x + sv.y * kk.y + sv.z * kk.z + sv.w * kk.w) * kn;
+            const float dl = (vr[c] - sk) * beta * kn;
+            sv.x += kk.x * dl; sv.y += kk.y * dl; sv.z += kk.z * dl; sv.w += kk.w * dl;
+            const float o = wsum<32>(sv.x * q.x + sv.y * q.y + sv.z * q.z + sv.w * q.w) * qn;
+            S[c] = sv;
+            if (lane == 0) op[c] = o * hs;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < CPW; ++c) dp[(size_t) (c0 + c) * (DK / 4)] = S[c];
+}
+// in place: out[t][h][:] = o * rsqrt(mean(o^2) + eps) * nw * sigmoid(z), one block of 128 threads per (token, head)
+__global__ __launch_bounds__(128) void gdn_norm_k(const float * __restrict__ big, int ldb, int nch, const float * __restrict__ nw,
+                                                  float * __restrict__ out, int nv, float eps) {
+    constexpr int DK = 128;
+    __shared__ float red[32];
+    const int t = blockIdx.x / nv, h = blockIdx.x % nv, d = threadIdx.x;
+    float * o = out + (size_t) t * nv * DK + h * DK;
+    const float ov = o[d];
+    const float inv = rsqrtf(bsum(ov * ov, red) / DK + eps);
+    o[d] = ov * inv * nw[d] * sigm(big[(size_t) t * ldb + nch + h * DK + d]);
+}
+static int g_gdn_split = -1;   // -1: from AE_GDN_SPLIT (default on), 0: gdn_rec_k, 1: column split
+void gdn_split_mode(int m) { g_gdn_split = m; }
+
 void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int ldb, const float * dt, const float * a, const float * sin,
              float * sout, const float * nw, float * out, int nk, int nv, float eps, int n) {
+    if (g_gdn_split < 0) g_gdn_split = !(getenv("AE_GDN_SPLIT") && atoi(getenv("AE_GDN_SPLIT")) == 0);
+    if (g_gdn_split == 1) {
+        constexpr int CPW = 4;
+        gdn_rec_cs_k<CPW><<<dim3(nv, 128 / (8 * CPW)), 256, 0, st>>>(conv, nch, big, ldb, dt, a, sin, sout, out, nk, nv, eps, n);
+        gdn_norm_k<<<n * nv, 128, 0, st>>>(big, ldb, nch, nw, out, nv, eps);
+        return;
+    }
     gdn_rec_k<<<nv, 256, 0, st>>>(conv, nch, big, ldb, dt, a, sin, sout, nw, out, nk, nv, eps, n);
 }
 

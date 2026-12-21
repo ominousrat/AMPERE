@@ -114,3 +114,15 @@ Setup: `tools/bench_wide.py`, RX 9060 XT, IQ4_XS + DFlash2 Q8_0, ctx 8192, ubatc
 | Code edit at 10.6k context | 219 / 236 t/s | **248 / 255 t/s** |
 
 - **Output.** Code and edit text is byte-identical. One prose reply took a different near-tie ("about 10 times" against "about 5–10×") from the changed summation order (~1e-6 relative).
+
+## Column-split GDN recurrence `[verified 2026-12-21]` (branch `faster-gdn`)
+- **Before.** `gdn_rec_k` ran one block per v head: 32 blocks for the whole GPU, 16 state columns per wave, and two block barriers per token for the head's output norm. 616 ms per 4096-token prefill chunk (~19% of prefill), 3.3 ms per wide pass (`AE_BPROF`).
+- **`gdn_rec_cs_k<4>` + `gdn_norm_k`.** The delta rule updates each value column independently given the token's q, k, v.
+  - Block (head, column quarter), 4 columns per wave, no barriers: each wave runs its token loop on its own.
+  - The head norm and gate run afterwards in a small kernel.
+  - 53 VGPRs, no spills. Opt-out: `AE_GDN_SPLIT=0`.
+- **Test.** `engine/test/gdn_split_test.hip` checks outputs and the final state against the original kernel for n = 1..300: **bit-identical** (same operation order per column).
+- **Measured** with the desktop using the GPU heavily (26–83% busy before the runs), so as alternating A/B pairs in one sitting:
+  - GDN phase per 4096 chunk: 616 → 361 ms (profiled).
+  - Prefill of 10,400 tokens: 9.17 / 8.71 → **8.00 / 8.08 s**.
+  - 15-token wide pass: ~1–2 ms faster at short and long context, within noise under that load.

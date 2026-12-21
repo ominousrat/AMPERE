@@ -30,6 +30,8 @@ void hc_init(hipStream_t st, float * res, const float * emb, int n, int E, int H
 void gdn_conv(hipStream_t st, const float * x, int ldx, const float * cs, float * cn, const float * w, float * out, int nch, int n);
 void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int ldb, const float * dt, const float * a, const float * sin,
              float * sout, const float * nw, float * out, int nk, int nv, float eps, int n);
+// gdn_rec's column-split kernels: -1 from AE_GDN_SPLIT (default on), 0 the one-block-per-head kernel, 1 split (tests)
+void gdn_split_mode(int m);
 
 // attention: q/k norm + rope, k/v into the cache at pos0 + t; causal attention over the cache; * sigmoid(gate)
 // (kc / vc: cache rows of k::kv_row_bytes(tk / tv) bytes, kv.hpp layouts)

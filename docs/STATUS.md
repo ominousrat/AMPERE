@@ -12,6 +12,7 @@ Verified on the GPU 2026-12-21. Unit tests: 90 of 90 pass. **Code edit: 248 → 
 - **Prompt checkpoint pool** (`--prompt-ckpts`, default 4 per slot, about 63 MiB of RAM each): checkpoints are saved at `<|im_start|>` boundaries (after the system prompt, and the last two messages) as well as at each prompt's end. This covers edited earlier messages and new chats that share a system prompt. KV validity is tracked per position (`Generator.kv`).
 - **Long context** (owner setup, ~10.6k-token prompt): wide passes were 2.4× slower because the batch attention was serial over positions. Split-KV attention for <= 16 tokens: edit 185/214 → 219/236 t/s (ADR-0005).
 - **GQA-grouped batch attention** (branch `wide-longctx`): prefill attention 3.2× faster (a 10.2k-token prompt prefills in 8.05 s instead of 11.6 s); edit at 10.6k context 219/236 → 248/255 t/s. ADR-0005.
+- **Column-split GDN recurrence** (branch `faster-gdn`): bit-identical, prefill of 10.4k tokens ~10% faster (8.7–9.2 → 8.0–8.1 s, measured under heavy desktop GPU load). ADR-0005.
 - **Next**: DFlash2 catch-up injection is at most 4 positions per launch, and it eats the draft launches n-gram steps skip. Also look at wide-pass launch overhead (about 1,000 kernels: HIP graph for 8/16 tokens) and at decode attention.
 
 ## Native engine decode optimizations (2026-12-21, [ADR-0004](decisions/ADR-0004-native-decode-optimizations.md))

@@ -2117,7 +2117,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
         }
     };
     P(7);
-    static const bool gtest = getenv("AE_GRAPHTEST") && atoi(getenv("AE_GRAPHTEST"));   // timing experiment only (corrupts state)
+    const bool gtest = getenv("AE_GRAPHTEST") && atoi(getenv("AE_GRAPHTEST"));   // timing experiment only (corrupts state)
     if (gtest) { HC(hipStreamSynchronize(st)); HC(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed)); }
     bk::hc_init(st, b_res[0], b_emb, n, E, hc);
     for (auto & l : L) if (l.ple) G(l.ple_kv, b_ple, PD, b_plekv, ldkv, n);
