@@ -1,7 +1,8 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-21 (ADR-0006 WMMA decode attention: long-context code 160 → 184 t/s, prose 124 → 132 t/s; ADR-0005 wide verify / checkpoint pool: code edit 248 → 309 t/s; before that ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
+**Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
+**Last updated:** 2026-12-21 (added [ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md); ADR-0006 WMMA decode attention: long-context code 160 → 184 t/s, prose 124 → 132 t/s; ADR-0005 wide verify / checkpoint pool: code edit 248 → 309 t/s; before that ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## Decode attention on the matrix cores, one-kernel expert-table updates (2026-12-21, [ADR-0006](decisions/ADR-0006-decode-attention-on-matrix-cores.md))
