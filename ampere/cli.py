@@ -13,14 +13,29 @@ def run_native(o, prof, kv):
         print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
               f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. The legacy llama.cpp path still runs it: --backend vulkan", file=sys.stderr)
         return 1
-    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--dflash2": o.dflash2, "--users": o.users != 1,
-               "--kv-type-k/v": o.kv_type_k or o.kv_type_v, "--ubatch": o.ubatch, "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
+    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--users": o.users != 1,
+               "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
                "--no-gpu-mode": o.no_gpu_mode, "--moe-cache-cpu-share": o.moe_cache_cpu_share is not None}
+    draft = None
+    if o.dflash2:
+        from ampere.dflash2 import find_draft, check_draft
+        draft = find_draft(prof, o.gguf) if o.dflash2 == "auto" else o.dflash2
+        if not draft:
+            print("no DFlash2 draft found for this model: run ./ampere.sh dflash2 first", file=sys.stderr); return 1
+        bad = check_draft(prof, draft)
+        if bad:
+            print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
+    n_max = o.dflash2_n_max or 3
+    if draft and not 1 <= n_max <= 3:
+        print(f"WARNING: the native engine drafts at most 3 tokens per step (--dflash2-n-max {n_max} -> 3)"); n_max = min(max(n_max, 1), 3)
+    kv_k = o.kv_type_k or o.kv_type_v; kv_v = o.kv_type_v or o.kv_type_k
     ignored = [k for k, v in pending.items() if v]
     reserve = 2.5 if o.vram_reserve is None else o.vram_reserve
     ctx = o.ctx or 32768
     print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
-    print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", effort {o.effort}" if o.effort else ""))
+    print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", effort {o.effort}" if o.effort else "")
+          + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "")
+          + (f", DFlash2 n_max {n_max}" if draft else ""))
     if ignored:
         print("WARNING: not implemented in the native engine yet, ignored: " + ", ".join(ignored))
     if o.host in ("0.0.0.0", "::"):
@@ -35,6 +50,10 @@ def run_native(o, prof, kv):
     if o.effort: argv += ["--effort", o.effort]
     # the native engine's n-gram drafts are on unless switched off (any llama.cpp ngram mode name means on)
     if o.spec_ngram == "off": argv += ["--spec-ngram", "off"]
+    if kv_k: argv += ["--kv-type-k", kv_k, "--kv-type-v", kv_v]
+    if o.ubatch: argv += ["--ubatch", str(o.ubatch)]
+    if draft: argv += ["--dflash2", draft, "--dflash2-n-max", str(n_max)]
+    if o.requant != "auto": argv += ["--requant", o.requant]
     return native_main(argv)
 
 def main():
@@ -61,6 +80,8 @@ def main():
         s.add_argument("--no-unified", action="store_true", help="on an APU: plan as for a dGPU (-cmoe + expert cache) instead of all weights on the iGPU")
         s.add_argument("--mtp-depth", type=int, default=None, help="MTP draft tokens per step (profile default 2; 3 measured slower)")
         s.add_argument("--ubatch", type=int, default=0, help="prompt-processing batch (-ub); profile default 1024; 2048 = faster prompts, smaller expert cache")
+        s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
+                       help="native engine: re-quantize dense weights at load (lossy; needs the imatrix): auto = Q4_K lm_head + projections, q4_K = all (fastest), q5_K = all at 5.5 bits, off = exact")
         s.add_argument("--spec-ngram", default=None, choices=["off", "ngram-mod", "ngram-simple", "ngram-map-k"],
                        help="n-gram self-speculation tried before MTP (profile default; helps when output copies the prompt)")
         s.add_argument("--dflash2", nargs="?", const="auto", default=None, metavar="DRAFT_GGUF",

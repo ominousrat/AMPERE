@@ -7,9 +7,9 @@
 
 namespace bk {
 
-// Y[t][y0 + r] = alpha * W[r] . X[t]   (r < rows, t < n), W rows of rb bytes, K values
+// Y[t][r] = alpha * W[r] . X[t] + beta * Y[t][r]   (r < rows, t < n), W rows of rb bytes, K values
 void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n,
-          float alpha = 1.f);
+          float alpha = 1.f, float beta = 0.f);
 // grouped MoE GEMM over the experts' token lists:
 // for expert e, list entries i in [off[e], off[e+1]): ent = list[i] (token * nslot + slot);
 // x row = X + (ent / xdiv) * ldx, y row = Y + ent * ldy; rows [0, rows) of tab_a[e] (and rows [rows, 2 rows) of tab_b[e] if given,
@@ -53,5 +53,12 @@ void ple(hipStream_t st, const float * rin, float * rout, const float * add, con
          int dil, float eps);
 
 void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, int n);
+
+// y[t] = x[t] / rms(x[t]) * w   (n rows of E values)
+void rms_rows(hipStream_t st, const float * x, int ldx, const float * w, float * y, int ldy, int n, int E, float eps);
+// DFlash2 injection of n positions from pos0: per draft layer l, the k rows (rms norm per head, kn[l], NEOX rope over
+// the 128-value head) and v rows at kv[t][l * 512: k heads, then v heads] into the f16 rings kc[l] / vc[l] [ring][2][128]
+struct DfKV { const float * kn[5]; __half * kc[5], * vc[5]; };
+void df_kv_store(hipStream_t st, const float * kv, int ld, int n, int pos0, const DfKV & p, float eps, float base, int ring);
 
 }  // namespace bk

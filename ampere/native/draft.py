@@ -141,3 +141,23 @@ class AdaptiveDraft:
         p = self.p.get(n, self.prior)
         self.p[n] = p + self.alpha * (obs - p)
 
+
+class DFlash2Draft:
+    """DFlash2 block drafts computed by the engine (engine/src/mega.hip, draft kernel): each call injects the target
+    features of the positions consumed since the last call into the draft's KV, runs the block [anchor, mask x n_max]
+    through the 5 draft layers and walks the selector lattice greedily. The drafts are verified like any other, so the
+    output is the target's; acceptance is only tracked for the logs."""
+
+    def __init__(self, eng, n_max=3):
+        if not getattr(eng, "draft_max", 0):
+            raise ValueError("the engine has no DFlash2 draft loaded (AE_DFLASH2)")
+        self.eng = eng
+        self.n_max = max(1, min(int(n_max), eng.draft_max))
+        self.proposed = self.accepted = 0
+
+    def __call__(self, hist):
+        # hist: the tokens the engine has consumed, then the sampled anchor
+        return self.eng.draft(hist[-1], self.n_max)
+
+    def feedback(self, proposed, accepted):
+        self.proposed += proposed; self.accepted += accepted

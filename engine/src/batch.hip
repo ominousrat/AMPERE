@@ -161,7 +161,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int n
 
 template <int T, int TN>
 __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, size_t rb, int K, int rows, const float * __restrict__ X, int ldx,
-                                              float * __restrict__ Y, int ldy, int n, float alpha, float * __restrict__ part) {
+                                              float * __restrict__ Y, int ldy, int n, float alpha, float beta, float * __restrict__ part) {
     const int r0 = blockIdx.x * TM, t0 = blockIdx.y * TN;
     const int nrow = min(TM, rows - r0), ntok = min(TN, n - t0);
     // split-K (gridDim.z > 1): each split writes its partial sums to part[z][token][row]; split_sum adds them in order
@@ -173,7 +173,8 @@ __global__ __launch_bounds__(256) void gemm_k(const uint8_t * __restrict__ W, si
         [&](int r) { return W + (size_t) (r0 + r) * rb; },
         [&](int t) { return X + (size_t) (t0 + t) * ldx; },
         [&](int t, int r, float v) {
-            if (split) pz[(size_t) (t0 + t) * rows + r0 + r] = v; else Y[(size_t) (t0 + t) * ldy + r0 + r] = alpha * v;
+            if (split) pz[(size_t) (t0 + t) * rows + r0 + r] = v;
+            else { float * y = Y + (size_t) (t0 + t) * ldy + r0 + r; *y = beta != 0.f ? alpha * v + beta * *y : alpha * v; }
         });
 }
 
@@ -198,18 +199,20 @@ __global__ __launch_bounds__(256) void gemm_moe_k(const uint8_t * const * __rest
     }
 }
 
-__global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int rows, float * __restrict__ Y, int ldy, float alpha) {
+__global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int rows, float * __restrict__ Y, int ldy, float alpha, float beta) {
     const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x, tot = (size_t) n * rows;
     if (i >= tot) return;
     float a = 0.f;
     for (int z = 0; z < sp; ++z) a += part[(size_t) z * tot + i];
-    Y[(i / rows) * ldy + i % rows] = alpha * a;
+    float * y = Y + (i / rows) * ldy + i % rows;
+    *y = beta != 0.f ? alpha * a + beta * *y : alpha * a;
 }
 static float * g_part = nullptr; static size_t g_part_n = 0;
 
 #define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(Q8_0R) X(Q6_KR)
 
-void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n, float alpha) {
+void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n, float alpha,
+          float beta) {
     if (n <= 0 || rows <= 0) return;
     if (K % TK) abort();
     const bool small = n <= 16;
@@ -228,13 +231,13 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
         }
         if (sp > 1) grid.z = sp;
     }
-#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, g_part); \
-                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, g_part); break;
+#define C(TT) case TT: if (small) gemm_k<TT, 16><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part); \
+                       else gemm_k<TT, 64><<<grid, 256, 0, st>>>(W, rb, K, rows, X, ldx, Y, ldy, n, alpha, beta, g_part); break;
     switch (type) { BK_TYPES(C) default: abort(); }
 #undef C
     if (grid.z > 1) {
         const size_t tot = (size_t) n * rows;
-        split_sum_k<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha);
+        split_sum_k<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha, beta);
     }
 }
 
@@ -607,5 +610,54 @@ __global__ __launch_bounds__(1024) void argmax_rows_k(const float * __restrict__
     }
 }
 void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, int n) { argmax_rows_k<<<n, 1024, 0, st>>>(x, ld, cols, out); }
+
+
+// ---------------------------------------------------------------- DFlash2 injection (prefill)
+__global__ __launch_bounds__(256) void rms_rows_k(const float * __restrict__ x, int ldx, const float * __restrict__ w, float * __restrict__ y,
+                                                  int ldy, int E, float eps) {
+    __shared__ float red[8];
+    const float * xr = x + (size_t) blockIdx.x * ldx;
+    float a = 0.f;
+    for (int d = threadIdx.x; d < E; d += 256) a += xr[d] * xr[d];
+    a = dsum<32>(a);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = a;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < 8; ++i) t += red[i];
+    const float inv = rsqrtf(t / E + eps);
+    for (int d = threadIdx.x; d < E; d += 256) y[(size_t) blockIdx.x * ldy + d] = xr[d] * inv * w[d];
+}
+void rms_rows(hipStream_t st, const float * x, int ldx, const float * w, float * y, int ldy, int n, int E, float eps) {
+    if (n > 0) rms_rows_k<<<n, 256, 0, st>>>(x, ldx, w, y, ldy, E, eps);
+}
+// one block per position, one wave per (layer, k / v, head) row of 128 values (lane: values 4 lane .. 4 lane + 3)
+__global__ __launch_bounds__(256) void df_kv_k(const float * __restrict__ kv, int ld, int pos0, DfKV p, float eps, float base, int ring) {
+    const int t = blockIdx.x, lane = threadIdx.x & 31, pos = pos0 + t;
+    for (int r = threadIdx.x >> 5; r < 20; r += 8) {
+        const int l = r / 4, isv = (r / 2) & 1, h = r & 1;
+        const float4 f = ((const float4 *) (kv + (size_t) t * ld + l * 512 + isv * 256 + h * 128))[lane];
+        float v[4] = {f.x, f.y, f.z, f.w};
+        if (!isv) {
+            const float ss = dsum<32>(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+            const float inv = rsqrtf(ss / 128.0f + eps);
+            const float4 w = ((const float4 *) p.kn[l])[lane];
+            v[0] *= inv * w.x; v[1] *= inv * w.y; v[2] *= inv * w.z; v[3] *= inv * w.w;
+            const bool hi = lane >= 16;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {   // NEOX pairs (i, i + 64): the partner value sits 16 lanes away
+                const float o = xsh<16>(v[j]);
+                const int i = (4 * lane + j) & 63;
+                const float th = (float) pos * powf(base, -2.0f * (float) i / 128.0f);
+                float sn, cs; sincosf(th, &sn, &cs);
+                v[j] = hi ? o * sn + v[j] * cs : v[j] * cs - o * sn;
+            }
+        }
+        __half * dst = (isv ? p.vc[l] : p.kc[l]) + ((size_t) (pos & (ring - 1)) * 2 + h) * 128 + 4 * lane;
+        dst[0] = __float2half(v[0]); dst[1] = __float2half(v[1]); dst[2] = __float2half(v[2]); dst[3] = __float2half(v[3]);
+    }
+}
+void df_kv_store(hipStream_t st, const float * kv, int ld, int n, int pos0, const DfKV & p, float eps, float base, int ring) {
+    if (n > 0) df_kv_k<<<n, 256, 0, st>>>(kv, ld, pos0, p, eps, base, ring);
+}
 
 }  // namespace bk

@@ -11,14 +11,14 @@ class EngineError(RuntimeError):
 
 class Engine:
     _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "logits", "topk", "n_past",
-                        "reset", "save", "load", "stats", "info", "timing", "pci_bus_id"))
+                        "reset", "save", "load", "stats", "info", "timing", "pci_bus_id", "draft", "draft_stats"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
         os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
         os.environ.setdefault("ROCR_VISIBLE_DEVICES", "0")
         for k, v in (env or {}).items():
             os.environ[k] = str(v)
-        path = lib or LIB
+        path = lib or os.environ.get("AE_LIB") or LIB   # AE_LIB: another build of the library (A/B timing)
         if not os.path.exists(path):
             raise EngineError(f"{path} is missing: build it with ./ampere.sh engine-build")
         L = self.lib = ctypes.CDLL(path)
@@ -50,6 +50,14 @@ class Engine:
             self._timing = True
         except AttributeError:
             self._timing = False
+        try:   # DFlash2 drafts (env AE_DFLASH2 = the draft GGUF)
+            L.ae_draft.restype = c_int; L.ae_draft.argtypes = [vp, c_int, c_int, ctypes.POINTER(c_int)]
+            L.ae_draft_max.restype = c_int; L.ae_draft_max.argtypes = [vp]
+            L.ae_draft_stats.argtypes = [vp, ctypes.POINTER(c_double)]
+            L.ae_draft_lattice.restype = c_int; L.ae_draft_lattice.argtypes = [vp, ctypes.POINTER(c_float), c_int]
+            self._draft = True
+        except AttributeError:
+            self._draft = False
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
@@ -57,6 +65,8 @@ class Engine:
         self.n_ctx = L.ae_n_ctx(self.e)
         self.batch_max = L.ae_batch_max(self.e)
         self.verify_max = L.ae_verify_max(self.e)
+        self.draft_max = L.ae_draft_max(self.e) if self._draft else 0   # 0: no DFlash2 draft loaded
+        self._dout = (c_int * 8)()
         self._ids = (c_int * 64)(); self._lg = (c_float * 64)(); self._lse = c_float()
 
     # one token; returns the greedy next token when want_logits, else -1
@@ -92,6 +102,25 @@ class Engine:
         if self.lib.ae_verify(self.e, arr, n, out) < 0:
             raise EngineError("ae_verify failed (see the log above)")
         return list(out)
+
+    # DFlash2: up to n_max draft tokens after anchor (the sampled token not consumed yet); also injects the positions
+    # consumed since the last call into the draft's KV (n_max = 0: only that)
+    def draft(self, anchor, n_max):
+        n = self.lib.ae_draft(self.e, int(anchor), int(n_max), self._dout)
+        if n < 0:
+            raise EngineError("ae_draft failed (see the log above)")
+        return list(self._dout[:n])
+
+    def draft_stats(self):
+        a = (ctypes.c_double * 2)()
+        self.lib.ae_draft_stats(self.e, a)
+        return {"launches": int(a[0]), "ms": a[1]}
+
+    def draft_lattice(self, n=4):
+        import numpy as np
+        out = np.zeros((n, 16 + 256), dtype=np.float32)
+        m = self.lib.ae_draft_lattice(self.e, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n)
+        return out[:max(m, 0)]
 
     def accept(self, m):
         if self.lib.ae_accept(self.e, int(m)) != 0:

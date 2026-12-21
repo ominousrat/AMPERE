@@ -8,7 +8,7 @@ import sys, json, os, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import AdaptiveDraft, NgramDraft
+from ampere.native.draft import AdaptiveDraft, DFlash2Draft, NgramDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator
 from ampere.native.gpumon import GpuMonitor
@@ -50,7 +50,8 @@ def _sysfs_mem():
 
 
 class Model:
-    def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True):
+    def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
+                 dflash2_n_max=3):
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
@@ -63,9 +64,17 @@ class Model:
             if t is not None:
                 stop.add(t)
         stop.discard(None)
+        env = dict(env or {})
+        if dflash2:
+            env["AE_DFLASH2"] = dflash2
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
         self.gpumon = GpuMonitor(self.eng.pci_bus_id())
-        self.gen = Generator(self.eng, self.tok, stop, spec=AdaptiveDraft(NgramDraft()) if spec_ngram else None)
+        if dflash2:   # DFlash2 block drafts (n-gram lookup is not combined with them)
+            spec = DFlash2Draft(self.eng, dflash2_n_max)
+            print(f"speculative decoding: DFlash2, {spec.n_max} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
+        else:
+            spec = AdaptiveDraft(NgramDraft()) if spec_ngram else None
+        self.gen = Generator(self.eng, self.tok, stop, spec=spec)
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
         d.top_k = int(self.kv.get("general.sampling.top_k", d.top_k))

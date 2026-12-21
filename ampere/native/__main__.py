@@ -26,6 +26,15 @@ def add_args(s):
     s.add_argument("--learn", action="store_true", help="save expert usage at exit to rank the VRAM bank next time (AE_LEARN)")
     s.add_argument("--spec-ngram", default="on", choices=["on", "off"],
                    help="speculative decoding with prompt-lookup drafts (default on; output is unchanged, only faster on repetitive text)")
+    s.add_argument("--dflash2", default=None, metavar="DRAFT_GGUF", help="DFlash2 block drafts from this draft model (replaces the n-gram drafts)")
+    s.add_argument("--dflash2-n-max", type=int, default=3, help="DFlash2 draft tokens per step (1..3)")
+    s.add_argument("--kv-type-k", default=None, choices=["f16", "q8_0", "q4_0"], help="K cache type (default f16)")
+    s.add_argument("--kv-type-v", default=None, choices=["f16", "q8_0", "q4_0"], help="V cache type (default f16)")
+    s.add_argument("--ubatch", type=int, default=0, help="prompt tokens per batched pass (default 1024); larger = faster long prompts, less expert VRAM")
+    s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
+                   help="re-quantize dense weights at load (lossy, cached in ~/.cache/ampere; needs the model's imatrix in "
+                        "~/models-ampere): auto = Q4_K for the lm_head and the projections, q4_K = every dense weight "
+                        "(fastest), q5_K = every dense weight at 5.5 bits, off = the file's weights")
 
 
 def open_model(o):
@@ -42,11 +51,23 @@ def open_model(o):
         env["AE_HOT_MAP"] = hot
     if o.learn:
         env["AE_LEARN"] = "1"
+    if o.kv_type_k:
+        env["AE_KV_K"] = o.kv_type_k
+    if o.kv_type_v:
+        env["AE_KV_V"] = o.kv_type_v
+    if o.ubatch:
+        env["AE_UBATCH"] = str(o.ubatch)
+    if o.requant == "off":
+        env["AE_REQUANT"] = "off"
+    elif o.requant != "auto":   # every dense weight at that type (auto leaves the hc mixers and the shared expert)
+        env["AE_REQUANT_TYPE"] = o.requant
+        env["AE_REQUANT_SKIP"] = ""
     kw = {}
     if o.effort:
         kw["reasoning_effort"] = o.effort
     d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
-    return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off")
+    return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off",
+                 dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max)
 
 
 def main(argv=None):

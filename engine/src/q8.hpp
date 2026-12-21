@@ -146,6 +146,12 @@ template <int T> struct D8f {
 #pragma unroll
         for (int n = 0; n < N; ++n) acc[n] += D8<T>::dot(w, x[n]);
     }
+    // only the tokens in m (wave-uniform: an expert's rows serve just the tokens routed to it)
+    template <int N> static __device__ __forceinline__ void fm(const uint8_t * row, int K, int c, const XQ * x, float * acc, unsigned m) {
+        WC w; D8<T>::ld(row, K, c, w);
+#pragma unroll
+        for (int n = 0; n < N; ++n) if ((m >> n) & 1u) acc[n] += D8<T>::dot(w, x[n]);
+    }
 };
 
 // 32-value halves, signed or unsigned weight lanes

@@ -194,6 +194,146 @@ inline void repack_q6_k_row(const uint8_t * src, uint8_t * dst, int K) {
         memcpy(dd + 2 * b, blk + 208, 2);
     }
 }
+// ---------------------------------------------------------------- float -> Q4_K (load-time re-quantization)
+// Q4_K: per 256 values f16 d, f16 dmin, 12 bytes of packed 6-bit (scale, min) pairs for the 8 sub-blocks of 32, then
+// 4-bit codes (value = d * sc * q - dmin * m; layout as deq_q4_k reads it). Method: every sub-block gets a weighted
+// least-squares fit x ~ s * q - o (o >= 0) over a sweep of candidate grids; the 8 scales and the 8 offsets are then
+// coded in 6 bits against the f16 block scales (weighted by the sub-blocks' total weight), and the codes are redone
+// with the coded scales. Weights: imp[i] * sqrt(sigma^2 + x^2) with an importance vector (mean squared activation of
+// column i, from an imatrix), else sigma + |x|.
+namespace q4k_detail {
+inline int nint(float v) {   // round half to even for |v| < 2^22, branch-free (vectorizes)
+    const float f = v + 12582912.f; int i; memcpy(&i, &f, 4); return (i & 0x007fffff) - 0x00400000;
+}
+inline float rnd(float v) { return (v + 12582912.f) - 12582912.f; }   // round half to even, |v| < 2^22 (vectorizes)
+// best (s, o) with x ~ s * q - o, q in [0, nmax]; returns s, sets o and the codes. A candidate grid's weighted error
+// comes from the sums of its least-squares fit (no second pass over the values).
+inline float fit_sub(const float * x, const float * w, int n, int nmax, uint8_t * q, float & o, float rmin, float rdelta, int nstep) {
+    float mn = x[0], mx = x[0], sw = 0.f, sx = 0.f, sxx = 0.f;
+    for (int i = 0; i < n; ++i) { mn = std::min(mn, x[i]); mx = std::max(mx, x[i]); sw += w[i]; sx += w[i] * x[i]; sxx += w[i] * x[i] * x[i]; }
+    if (mn > 0.f) mn = 0.f;
+    if (mx <= mn) { memset(q, 0, n); o = -mn; return 0.f; }
+    const float fmax = (float) nmax, rng = mx - mn;
+    auto sums = [&](float it, float & sl, float & sl2, float & sxl) {
+        float a = 0.f, b = 0.f, c = 0.f;
+        for (int i = 0; i < n; ++i) {
+            const float l = std::min(fmax, std::max(0.f, rnd(it * (x[i] - mn))));
+            a += w[i] * l; b += w[i] * l * l; c += w[i] * l * x[i];
+        }
+        sl = a; sl2 = b; sxl = c;
+    };
+    auto err = [&](float s, float m, float sl, float sl2, float sxl) {
+        return s * s * sl2 + 2.f * s * m * sl - 2.f * s * sxl + m * m * sw - 2.f * m * sx + sxx;
+    };
+    float bit = fmax / rng, bs = 1.f / bit, bm = mn, best;
+    { float sl, sl2, sxl; sums(bit, sl, sl2, sxl); best = err(bs, bm, sl, sl2, sxl); }
+    for (int k = 0; k <= nstep; ++k) {
+        const float it = (rmin + rdelta * k + fmax) / rng;
+        float sl, sl2, sxl; sums(it, sl, sl2, sxl);
+        const float D = sw * sl2 - sl * sl;
+        if (D <= 0.f) continue;
+        float ts = (sw * sxl - sx * sl) / D, tm = (sl2 * sx - sl * sxl) / D;
+        if (tm > 0.f) { tm = 0.f; ts = sxl / sl2; }
+        const float e = err(ts, tm, sl, sl2, sxl);
+        if (e < best) { best = e; bs = ts; bm = tm; bit = it; }
+    }
+    for (int i = 0; i < n; ++i) q[i] = (uint8_t) std::min(fmax, std::max(0.f, rnd(bit * (x[i] - mn))));
+    o = -bm;
+    return bs;
+}
+// n non-negative values v ~ d * L (L in [0, nmax]) minimizing the w-weighted squared error; returns d
+inline float fit_pos(const float * v, const float * w, int n, int nmax, uint8_t * L) {
+    float mx = 0.f;
+    for (int i = 0; i < n; ++i) mx = std::max(mx, v[i]);
+    if (mx <= 0.f) { memset(L, 0, n); return 0.f; }
+    auto err_of = [&](float it) {
+        const float sc = 1.f / it; float e = 0.f;
+        for (int i = 0; i < n; ++i) { const int l = std::min(nmax, nint(it * v[i])); const float d = v[i] - sc * l; e += w[i] * d * d; }
+        return e;
+    };
+    float it = nmax / mx, be = err_of(it);
+    for (int k = -4; k <= 4; ++k) {
+        if (k == 0) continue;
+        const float t = (0.1f * k + nmax) / mx, e = err_of(t);
+        if (e < be) { be = e; it = t; }
+    }
+    float slx = 0.f, sl2 = 0.f;
+    for (int i = 0; i < n; ++i) { const int l = std::min(nmax, nint(it * v[i])); L[i] = (uint8_t) l; slx += w[i] * v[i] * l; sl2 += w[i] * l * l; }
+    for (int pass = 0; pass < 5; ++pass) {   // move single codes while that improves the fit (d = slx / sl2 refit)
+        int changed = 0;
+        for (int i = 0; i < n; ++i) {
+            const float a = slx - w[i] * v[i] * L[i], b = sl2 - w[i] * L[i] * L[i];
+            if (a <= 0.f || b <= 0.f) continue;
+            const int nl = std::min(nmax, nint(v[i] * b / a));
+            if (nl == L[i]) continue;
+            const float a2 = a + w[i] * v[i] * nl, b2 = b + w[i] * nl * nl;
+            if (a2 * a2 * sl2 > slx * slx * b2) { L[i] = (uint8_t) nl; slx = a2; sl2 = b2; ++changed; }
+        }
+        if (!changed) break;
+    }
+    return sl2 > 0.f ? slx / sl2 : 0.f;
+}
+}  // namespace q4k_detail
+
+// K-quant with 4-bit (Q4_K, 144 bytes per 256) or 5-bit codes (Q5_K, 176 bytes: the codes' high bits in qh)
+template <int BITS>
+inline void quant_qk_row(const float * x, const float * imp, uint8_t * dst, int K) {
+    using namespace q4k_detail;
+    constexpr int NMAX = (1 << BITS) - 1, BB = BITS == 4 ? 144 : 176;
+    for (int b = 0; b < K / 256; ++b, x += 256, dst += BB) {
+        float s2 = 0.f;
+        for (int i = 0; i < 256; ++i) s2 += x[i] * x[i];
+        const float sig2 = 2.f * s2 / 256, sig = std::sqrt(sig2);
+        uint8_t L[256]; float sc[8], mo[8], sw[8], w[32];
+        for (int j = 0; j < 8; ++j) {
+            const float * xj = x + 32 * j;
+            for (int i = 0; i < 32; ++i)
+                w[i] = imp ? imp[256 * b + 32 * j + i] * std::sqrt(sig2 + xj[i] * xj[i]) : sig + std::fabs(xj[i]);
+            float s = 0.f; for (int i = 0; i < 32; ++i) s += w[i];
+            sw[j] = s;
+            sc[j] = imp ? fit_sub(xj, w, 32, NMAX, L + 32 * j, mo[j], -0.9f, 0.05f, 36)
+                        : fit_sub(xj, w, 32, NMAX, L + 32 * j, mo[j], -1.0f, 0.1f, 20);
+        }
+        uint8_t Ls[8], Lm[8];
+        const float d = fit_pos(sc, sw, 8, 63, Ls), dm = fit_pos(mo, sw, 8, 63, Lm);
+        uint8_t * scb = dst + 4;
+        memset(scb, 0, 12);
+        for (int j = 0; j < 8; ++j) {
+            if (j < 4) { scb[j] = Ls[j]; scb[j + 4] = Lm[j]; }
+            else {
+                scb[j + 4] = (uint8_t) ((Ls[j] & 0xF) | ((Lm[j] & 0xF) << 4));
+                scb[j - 4] |= (uint8_t) ((Ls[j] >> 4) << 6);
+                scb[j] |= (uint8_t) ((Lm[j] >> 4) << 6);
+            }
+        }
+        const uint16_t dh = f32_to_fp16(d), mh = f32_to_fp16(dm);
+        memcpy(dst, &dh, 2); memcpy(dst + 2, &mh, 2);
+        const float df = fp16_to_f32(dh), mf = fp16_to_f32(mh);
+        for (int j = 0; j < 8; ++j) {
+            uint8_t s, m; scale_min_k4(j, scb, s, m);
+            const float dj = df * s, mj = mf * m;
+            if (dj == 0.f) continue;   // codes stay as fitted (the sub-block decodes to -mj)
+            for (int i = 0; i < 32; ++i) L[32 * j + i] = (uint8_t) std::max(0, std::min(NMAX, nint((x[32 * j + i] + mj) / dj)));
+        }
+        if (BITS == 4) {
+            uint8_t * q = dst + 16;
+            for (int c = 0; c < 4; ++c)
+                for (int l = 0; l < 32; ++l) q[32 * c + l] = (uint8_t) (L[64 * c + l] | (L[64 * c + 32 + l] << 4));
+        } else {   // Q5_K: qh[l] bit 2c / 2c + 1 = high bit of value l / l + 32 of chunk c; then the low nibbles as Q4_K
+            uint8_t * qh = dst + 16, * q = dst + 48;
+            memset(qh, 0, 32);
+            for (int c = 0; c < 4; ++c)
+                for (int l = 0; l < 32; ++l) {
+                    const int a = L[64 * c + l], h = L[64 * c + 32 + l];
+                    qh[l] |= (uint8_t) (((a >> 4) & 1) << (2 * c) | ((h >> 4) & 1) << (2 * c + 1));
+                    q[32 * c + l] = (uint8_t) ((a & 15) | ((h & 15) << 4));
+                }
+        }
+    }
+}
+inline void quant_q4_k_row(const float * x, const float * imp, uint8_t * dst, int K) { quant_qk_row<4>(x, imp, dst, K); }
+inline void quant_q5_k_row(const float * x, const float * imp, uint8_t * dst, int K) { quant_qk_row<5>(x, imp, dst, K); }
+
 // the layout a dense GGUF matrix gets on the device: Q8_0 -> Q8_0R, Q6_K -> Q6_KR, F32 / BF16 / F16 -> Q8_0R (lossy:
 // int8 per 32 values; the kernels quantize the inputs to int8 anyway); other types unchanged. Returns the new type.
 inline int dense_layout(int type, int K, size_t rows, size_t rb_src, const uint8_t * src, std::vector<uint8_t> & out, size_t & rb) {

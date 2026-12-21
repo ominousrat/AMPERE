@@ -9,7 +9,12 @@
 #include "kv.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -148,15 +153,15 @@ struct ae_engine {
     void * dupload(const void * src, size_t n) {
         void * p; HC(hipMalloc(&p, n)); HC(hipMemcpy(p, src, n, hipMemcpyHostToDevice)); dev_allocs.push_back(p); dev_bytes += n; return p;
     }
-    float * f32(const std::string & name) {
-        const auto & t = f.need(name);
+    float * f32(const std::string & name, const gguf::File * F = nullptr) {
+        const auto & t = (F ? *F : f).need(name);
         if (t.type != gguf::F32) throw std::runtime_error(name + " is not F32");
         return (float *) dupload(t.data, t.nbytes);
     }
     // stack tensors with the same type and row length into one device matrix
-    Mat mat(std::initializer_list<std::string> names) {
+    Mat mat(std::initializer_list<std::string> names, const gguf::File * F = nullptr) {
         Mat m; std::vector<const gguf::Tensor *> ts;
-        for (auto & n : names) { ts.push_back(&f.need(n)); }
+        for (auto & n : names) { ts.push_back(&(F ? *F : f).need(n)); }
         m.type = ts[0]->type; m.K = (int) ts[0]->ne[0];
         for (auto * t : ts) {
             if ((int) t->type != m.type || t->ne[0] != m.K) throw std::runtime_error("cannot stack " + t->name);
@@ -203,6 +208,7 @@ struct ae_engine {
 
     void load(const std::string & path, int ctx_, double reserve_gib);
     void validate_types();
+    void requant(const std::string & path);
     void gtt_check(size_t pin_bytes);
     void place_experts(double reserve_gib);
     // adaptive expert cache (megakernel path): VRAM slots + pinned slots, moves applied between steps
@@ -217,24 +223,74 @@ struct ae_engine {
         in->upd[in->n_upd++] = mk::TabUpd{id / n_expert, id % n_expert, (unsigned long long) base};
     }
     void cache_step(int nt = 1);
+    // AE_WSTAT=1 (debug): distribution of the renormalised routing weights in the batched path
+    bool wstat_on = getenv("AE_WSTAT") != nullptr;
+    double ws_rank[16] = {}, ws_lt[16][6] = {}, ws_keep[4] = {}; long ws_n = 0;
+    std::vector<double> ws_lay = std::vector<double>(128, 0.0); std::vector<long> ws_layn = std::vector<long>(128, 0);
+    void wstat_add(int il, int n) {
+        static const float th[6] = {0.02f, 0.03f, 0.05f, 0.08f, 0.10f, 0.15f};
+        static const float mass[4] = {0.80f, 0.90f, 0.95f, 0.98f};
+        std::vector<float> w((size_t) n * (n_used + 1));
+        HC(hipMemcpyAsync(w.data(), b_w, w.size() * 4, hipMemcpyDeviceToHost, st)); HC(hipStreamSynchronize(st));
+        for (int t = 0; t < n; ++t) {
+            const float * x = &w[(size_t) t * (n_used + 1)];
+            float c = 0.f; int kept[4] = {0, 0, 0, 0};
+            for (int j = 0; j < n_used; ++j) {
+                ws_rank[j] += x[j];
+                for (int q = 0; q < 6; ++q) ws_lt[j][q] += x[j] < th[q];
+                for (int q = 0; q < 4; ++q) if (c < mass[q]) ++kept[q];
+                c += x[j];
+            }
+            for (int q = 0; q < 4; ++q) ws_keep[q] += kept[q];
+            ws_lay[il] += x[n_used - 1] + x[n_used - 2]; ++ws_layn[il];
+            ++ws_n;
+        }
+    }
+    void wstat_print() const {
+        if (!ws_n) return;
+        fprintf(stderr, "ae wstat (%ld token-layers): mean weight by rank:", ws_n);
+        for (int j = 0; j < n_used; ++j) fprintf(stderr, " %.3f", ws_rank[j] / ws_n);
+        fprintf(stderr, "\n  share below 0.02 / 0.03 / 0.05 / 0.08 / 0.10 / 0.15 by rank:\n");
+        for (int j = 0; j < n_used; ++j) {
+            fprintf(stderr, "    rank %d:", j);
+            for (int q = 0; q < 6; ++q) fprintf(stderr, " %.3f", ws_lt[j][q] / ws_n);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "  experts kept for routed mass 0.80 / 0.90 / 0.95 / 0.98: %.2f %.2f %.2f %.2f\n", ws_keep[0] / ws_n,
+                ws_keep[1] / ws_n, ws_keep[2] / ws_n, ws_keep[3] / ws_n);
+        fprintf(stderr, "  mass of the two weakest by layer:");
+        for (int il = 0; il < n_layer; ++il) fprintf(stderr, " %d:%.3f", il, ws_lay[il] / std::max(1L, ws_layn[il]));
+        fprintf(stderr, "\n");
+    }
+    // distinct experts per layer in a launch of nt tokens (the verify launch reads each once)
+    double x_uni[8] = {}; long x_unin[8] = {};
     int prefetch_on = getenv("AE_PREFETCH") ? atoi(getenv("AE_PREFETCH")) : 1;
     double st_t[4] = {}; long st_n = 0;   // host time per step: inputs, launch, kernel wait, cache bookkeeping
+    double gi_t[2] = {}; long gi_n = 0;   // gather_inputs: PLE readahead requests, row reads + dequantization
     double nt_t[mk::TMAX] = {}; long nt_n[mk::TMAX] = {};   // kernel wait and launches by token count (ae_timing)
     void cache_print() const {
         if (x_hits + x_miss) fprintf(stderr, "ae: expert cache %.1f%% hits (%.1f misses/token), %ld promotions\n",
                                      100.0 * x_hits / (x_hits + x_miss), (double) x_miss / std::max(1, x_steps), x_prom);
         if (st_n) fprintf(stderr, "ae: host us/step: inputs %.1f, launch %.1f, kernel wait %.1f, cache %.1f\n", 1e6 * st_t[0] / st_n,
                           1e6 * st_t[1] / st_n, 1e6 * st_t[2] / st_n, 1e6 * st_t[3] / st_n);
+        if (gi_n) fprintf(stderr, "ae: inputs us/call: PLE readahead %.1f, rows + dequant %.1f\n", 1e6 * gi_t[0] / gi_n, 1e6 * gi_t[1] / gi_n);
+        bool any = false;
+        for (int i = 0; i < 8; ++i) if (x_unin[i]) {
+            if (!any) fprintf(stderr, "ae: distinct experts per layer by launch tokens:"); any = true;
+            fprintf(stderr, " %d: %.2f", i + 1, x_uni[i] / x_unin[i]);
+        }
+        if (any) fprintf(stderr, "\n");
+        wstat_print();
     }
     void build_mega();
-    std::vector<double> tr_sum = std::vector<double>(32, 0.0); std::vector<long> tr_n = std::vector<long>(32, 0); int tr_steps = 0;
+    std::vector<double> tr_sum = std::vector<double>(48, 0.0); std::vector<long> tr_n = std::vector<long>(48, 0); int tr_steps = 0;
     unsigned long long * trace_h = nullptr;
     static constexpr size_t TRN = 4096 + 2048 * 256;
-    std::vector<double> tr_amin = std::vector<double>(32, 0.0), tr_amax = tr_amin, tr_amean = tr_amin;
+    std::vector<double> tr_amin = std::vector<double>(48, 0.0), tr_amax = tr_amin, tr_amean = tr_amin;
     std::vector<long> tr_last = std::vector<long>(256, 0);
     std::vector<int> lay_miss = std::vector<int>(64, 0);
     double tr_mt[6] = {}; long tr_mn[6] = {}; double tr_dint[20 * 12] = {};
-    void trace_collect() {
+    void trace_collect(bool draft = false) {
         HC(hipMemcpy(trace_h, mg.trace, TRN * 8, hipMemcpyDeviceToHost));
         const int G = std::min(mega_blocks, 256);
         int n_gu = 0, n_dn = 0;
@@ -261,17 +317,23 @@ struct ae_engine {
             }
         }
         HC(hipMemset(mg.trace, 0, TRN * 8));
-        ++tr_steps;
+        if (!draft) ++tr_steps;
     }
     void trace_print() {
         if (!tr_steps) return;
         static const char * nm[] = {"start", "ple", "hc_down_attn", "hc_up_attn", "gdn_qkvz", "gdn_core", "gdn_out", "attn_qkv", "attn_prep",
                                     "attn_split", "attn_out", "hc_down_ffn", "hc_up_ffn", "router", "topk+gate_up", "down", "head_hc_down",
-                                    "head_hc_up", "output"};
+                                    "head_hc_up", "output", "", "D in+fc", "D inj_kv", "D inj_store", "D attn_in", "D qkv", "D qk", "D attn",
+                                    "D amerge", "D wo", "D ffn_in", "D gate_up", "D down", "D head", "D topk", "D topk_merge"};
         double tot = 0; for (int i = 0; i < 19; ++i) tot += tr_sum[i];
         fprintf(stderr, "ae trace (%d steps, %.3f ms/step):\n", tr_steps, tot / tr_steps / 1000);
         for (int i = 0; i < 19; ++i) if (tr_n[i]) fprintf(stderr, "  %-14s %7.3f ms/step %5.1f%%  %6.2f us/phase\n", nm[i], tr_sum[i] / tr_steps / 1000,
                                                        100 * tr_sum[i] / tot, tr_sum[i] / tr_n[i]);
+        if (df_launches) {
+            double dt = 0; for (int i = 20; i < 35; ++i) dt += tr_sum[i];
+            fprintf(stderr, "  draft kernel: %.3f ms/launch in traced phases (%ld launches)\n", dt / df_launches / 1000, df_launches);
+            for (int i = 20; i < 35; ++i) if (tr_n[i]) fprintf(stderr, "  %-14s %7.3f ms/launch %6.2f us/phase\n", nm[i], tr_sum[i] / df_launches / 1000, tr_sum[i] / tr_n[i]);
+        }
         fprintf(stderr, "  block arrival after phase start (us): min / mean / max\n");
         for (int i = 0; i < 19; ++i) if (tr_n[i]) fprintf(stderr, "  %-14s %7.2f %7.2f %7.2f\n", nm[i], tr_amin[i] / tr_n[i], tr_amean[i] / tr_n[i], tr_amax[i] / tr_n[i]);
         for (int p = 0; p < 2; ++p) {
@@ -289,6 +351,25 @@ struct ae_engine {
         for (int b = 0; b < 256; ++b) if (tr_last[b]) fprintf(stderr, " %d:%ld", b, tr_last[b]);
         fprintf(stderr, "\n");
     }
+    // DFlash2 block drafter (AE_DFLASH2=draft.gguf): the target captures the attention-mix output of the tapped layers
+    // into a feature ring; a draft launch injects the new positions into the draft's KV ring, runs the block
+    // [anchor, mask x n_max] and leaves the selector lattice, which draft() walks greedily
+    bool df_on = false; int df_vocab = 0;
+    float df_conf = 0.4f;   // the draft stops where the walk's confidence (product of its steps' local probabilities) drops below
+    gguf::File dff;
+    mk::DGlob dg{};
+    mk::DInputs * din = nullptr, * din_d = nullptr;
+    std::vector<int> df_taps;
+    std::vector<float> df_mask_emb;
+    int df_mask = 0, df_done = 0;   // positions below df_done are in the draft KV
+    float df_eps = 1e-6f, df_base = 1e7f;
+    Mat df_fc, df_injkv;            // for the batched injection (prefill)
+    float * df_encn = nullptr; float * df_kn[mk::df::NL] = {}; __half * df_kc[mk::df::NL] = {}, * df_vc[mk::df::NL] = {};
+    double df_ms = 0; long df_launches = 0;
+    void load_draft(const std::string & path);
+    void draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor);
+    int draft(int anchor, int n_max, int * out);
+    void wait_kernel(const char * what);
     void set_inputs(int tok);
     int step(int tok, bool head);
     void launch(const int * toks, int nt, bool head);
@@ -320,6 +401,179 @@ std::string ae_engine::counts_path() const {
     return std::string(home ? home : ".") + "/.cache/ampere/engine-" + b + "-counts.bin";
 }
 
+// ------------------------------------------------------------------ load-time re-quantization (lossy; AE_REQUANT=off)
+// The trunk's dense weights and the lm_head are read in full by every launch, so fewer bits make every step faster and
+// the freed VRAM holds more experts. Default (with the model's importance matrix, ~/models-ampere/<model>.imatrix.gguf
+// or AE_IMATRIX): Q4_K for the lm_head and the attention / DeltaNet projections; the hyper-connection mixers and the
+// shared expert stay as in the file, as they cost the most quality per byte saved. Measured against the file's weights
+// on teacher-forced text [verified 2026-12-21]: KL 0.074 / 0.050 / 0.090 (prose / code / German), top-1 agreement
+// 87-92%, verify launches of 1-4 tokens 10.4-17.6 ms against 12.0-19.5 ms. For scale, two exact builds that differ only
+// in summation order already differ by KL 0.02-0.03. AE_REQUANT_SKIP= (empty) converts those two groups too (KL 0.096 /
+// 0.060 / 0.105, ~0.7 ms faster per launch); AE_REQUANT_TYPE=q5_K converts everything to 5.5 bits (KL 0.075 / 0.057 /
+// 0.079); AE_REQUANT=off keeps the file's weights. Without an imatrix nothing is converted unless AE_REQUANT names the
+// groups ("dense", "output", "dense,output"). hq::quant_q4_k_row's imatrix-weighted error is within 0-4% of
+// llama-quantize's on these tensors. The converted tensors are cached in ~/.cache/ampere (keyed by model, imatrix and
+// settings) and mapped from there.
+static std::string model_stem(const std::string & path) {
+    std::string b = path.substr(path.find_last_of('/') + 1);
+    const auto sp = b.find("-00001-of-");
+    if (sp != std::string::npos) return b.substr(0, sp);
+    return b.size() > 5 && b.substr(b.size() - 5) == ".gguf" ? b.substr(0, b.size() - 5) : b;
+}
+static bool file_id(const std::string & p, uint64_t & h) {   // mixes size and mtime of p into h (FNV-1a)
+    struct stat st; if (stat(p.c_str(), &st) != 0) return false;
+    auto mix = [&](const void * d, size_t n) { for (size_t i = 0; i < n; ++i) { h ^= ((const uint8_t *) d)[i]; h *= 1099511628211ull; } };
+    mix(p.data(), p.size()); mix(&st.st_size, sizeof st.st_size); mix(&st.st_mtim.tv_sec, sizeof st.st_mtim.tv_sec);
+    return true;
+}
+void ae_engine::requant(const std::string & path) {
+    const char * ev = getenv("AE_REQUANT");
+    const std::string mode = ev && *ev ? ev : "auto";
+    if (mode == "off" || mode == "0" || mode == "none") return;
+    const bool explicit_groups = mode != "auto";
+    const bool g_dense = !explicit_groups || mode.find("dense") != std::string::npos;
+    const bool g_out = !explicit_groups || mode.find("output") != std::string::npos;
+    const char * home = getenv("HOME");
+    const std::string stem = model_stem(path);
+    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : std::string(home ? home : ".") + "/models-ampere/" + stem + ".imatrix.gguf";
+    struct stat ist;
+    const bool have_im = stat(im.c_str(), &ist) == 0;
+    if (!have_im && !explicit_groups) {
+        fprintf(stderr, "ae: no importance matrix (%s): the weights stay as they are (AE_REQUANT=dense,output converts "
+                        "without one, at about 5x the quality loss)\n", im.c_str());
+        return;
+    }
+    // target: Q4_K (default) or Q5_K (AE_REQUANT_TYPE=q5_K); AE_REQUANT_SKIP: comma list of name parts to leave alone
+    // (default with Q4_K: the hyper-connection mixers and the shared expert; set it empty to convert those as well)
+    const char * tv = getenv("AE_REQUANT_TYPE");
+    const bool q4 = !(tv && (!strcmp(tv, "q5_K") || !strcmp(tv, "q5_k") || !strcmp(tv, "q5")));
+    const int tgt = q4 ? 12 : 13, tbb = q4 ? 144 : 176;
+    std::vector<std::string> skips;
+    const char * skv = getenv("AE_REQUANT_SKIP");
+    if (const char * sk = skv ? skv : q4 ? "hc_,shexp" : "")
+        for (std::string x = sk; !x.empty();) {
+            const auto c = x.find(','); const std::string p = x.substr(0, c);
+            if (!p.empty()) skips.push_back(p);
+            x = c == std::string::npos ? "" : x.substr(c + 1);
+        }
+    // what to convert (ampere/quantize.py group_of + plan)
+    static const char * never[] = {"per_layer_token_embd", "token_embd", "_norm", "ffn_gate_inp", "indexer", "ssm_conv1d", "ple_"};
+    std::vector<gguf::Tensor *> todo;
+    size_t before = 0, after = 0;
+    for (auto & [name, t] : f.tensors) {
+        bool skip = false;
+        for (const char * x : never) skip = skip || name.find(x) != std::string::npos;
+        for (const auto & x : skips) skip = skip || name.find(x) != std::string::npos;
+        if (skip) continue;
+        bool want = false;
+        if (name == "output.weight") want = g_out;
+        else if (name.rfind("blk.", 0) == 0) {
+            const int il = atoi(name.c_str() + 4);
+            const bool exps = name.find("_exps.weight") != std::string::npos;
+            want = g_dense && il < n_layer && !exps;
+        }
+        if (!want || t.type == gguf::F32 || t.ne[0] % 256 != 0 || t.nrows() < 2 || t.ne[2] != 1) continue;
+        if (t.type != 8 && t.type != 14 && !(q4 && t.type == 13)) continue;   // more bits than the target only
+        todo.push_back(&t);
+        before += t.nbytes; after += (size_t) t.nrows() * (t.ne[0] / 256) * tbb;
+    }
+    if (todo.empty()) return;
+    uint64_t key = 1469598103934665603ull;
+    file_id(path, key);
+    if (have_im) file_id(im, key);
+    std::string ver = "qk-v2|" + mode + "|" + std::to_string(tgt) + "|" + std::to_string(todo.size());
+    for (const auto & x : skips) ver += "|" + x;
+    for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
+    char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
+    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere", cpath = dir + "/" + stem + (q4 ? "-q4k-" : "-q5k-") + kh + ".bin";
+    // layout: "AERQ", u32 version, u64 key, u32 n, then per tensor u64 offset, u64 bytes; data at 4096-aligned offsets
+    std::vector<uint64_t> off(todo.size()), len(todo.size());
+    uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
+    for (size_t i = 0; i < todo.size(); ++i) {
+        len[i] = (uint64_t) todo[i]->nrows() * (todo[i]->ne[0] / 256) * tbb;
+        off[i] = pos; pos = (pos + len[i] + 4095) / 4096 * 4096;
+    }
+    const uint64_t total = pos;
+    auto map_cache = [&]() -> const uint8_t * {
+        const int fd = ::open(cpath.c_str(), O_RDONLY);
+        if (fd < 0) return nullptr;
+        struct stat st; fstat(fd, &st);
+        if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
+        void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) return nullptr;
+        const uint8_t * b = (const uint8_t *) p;
+        uint32_t ver_, n_; uint64_t key_;
+        memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
+        bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
+        for (size_t i = 0; ok && i < todo.size(); ++i) {
+            uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
+            ok = o == off[i] && l == len[i];
+        }
+        if (!ok) { munmap(p, total); return nullptr; }
+        f.maps.push_back({p, total});
+        return b;
+    };
+    const double t0 = now();
+    const uint8_t * cb = map_cache();
+    const bool cached = cb != nullptr;
+    if (!cached) {
+        gguf::File I;
+        if (have_im) I.open_split(im);
+        mkdir(dir.c_str(), 0755);
+        const std::string tmp = cpath + ".tmp";
+        FILE * fo = fopen(tmp.c_str(), "wb");
+        if (!fo) throw std::runtime_error("re-quantization: cannot write " + tmp);
+        std::vector<uint8_t> hdr(off[0], 0);
+        memcpy(hdr.data(), "AERQ", 4); const uint32_t v1 = 1, n = (uint32_t) todo.size();
+        memcpy(hdr.data() + 4, &v1, 4); memcpy(hdr.data() + 8, &key, 8); memcpy(hdr.data() + 16, &n, 4);
+        for (size_t i = 0; i < todo.size(); ++i) { memcpy(hdr.data() + 24 + 16 * i, &off[i], 8); memcpy(hdr.data() + 32 + 16 * i, &len[i], 8); }
+        bool ok = fwrite(hdr.data(), 1, hdr.size(), fo) == hdr.size();
+        const int nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        int n_imp = 0;
+        for (size_t i = 0; ok && i < todo.size(); ++i) {
+            const gguf::Tensor & t = *todo[i];
+            const int K = (int) t.ne[0]; const int64_t R = t.nrows();
+            const size_t rbs = gguf::row_bytes(t.type, K), rbd = (size_t) K / 256 * tbb;
+            std::vector<float> imp;
+            if (have_im)
+                if (const gguf::Tensor * s2 = I.get(t.name + ".in_sum2"); s2 && s2->type == gguf::F32 && s2->ne[0] == K)
+                    if (const gguf::Tensor * c = I.get(t.name + ".counts"); c && c->type == gguf::F32) {
+                        const float cnt = std::max(((const float *) c->data)[0], 1.f);
+                        imp.resize(K);
+                        for (int k = 0; k < K; ++k) imp[k] = ((const float *) s2->data)[k] / cnt;
+                        ++n_imp;
+                    }
+            std::vector<uint8_t> out((size_t) R * rbd);
+            std::atomic<int64_t> next{0};
+            auto work = [&]() {
+                std::vector<float> x(K);
+                for (int64_t r0; (r0 = next.fetch_add(64)) < R;)
+                    for (int64_t r = r0; r < std::min(R, r0 + 64); ++r) {
+                        hq::deq_row(t.type, t.data + r * rbs, x.data(), K);
+                        (q4 ? hq::quant_q4_k_row : hq::quant_q5_k_row)(x.data(), imp.empty() ? nullptr : imp.data(), out.data() + r * rbd, K);
+                    }
+            };
+            std::vector<std::thread> th;
+            for (int k = 0; k < nth; ++k) th.emplace_back(work);
+            for (auto & x : th) x.join();
+            const long pad = (long) (i + 1 < todo.size() ? off[i + 1] : total) - (long) (off[i] + len[i]);
+            ok = fwrite(out.data(), 1, out.size(), fo) == out.size();
+            if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
+        }
+        ok = (fclose(fo) == 0) && ok;
+        if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("re-quantization: writing " + cpath + " failed (disk full?)"); }
+        fprintf(stderr, "ae: re-quantized %zu tensors to %s (%d with importance weights from %s) in %.1fs\n",
+                todo.size(), q4 ? "Q4_K" : "Q5_K", n_imp, have_im ? im.c_str() : "nowhere", now() - t0);
+        cb = map_cache();
+        if (!cb) throw std::runtime_error("re-quantization: cannot map " + cpath);
+    }
+    for (size_t i = 0; i < todo.size(); ++i) { todo[i]->type = (uint32_t) tgt; todo[i]->data = cb + off[i]; todo[i]->nbytes = len[i]; }
+    fprintf(stderr, "ae: dense%s weights as %s: %zu tensors, %.2f -> %.2f GiB%s (AE_REQUANT=off keeps them as in the file)\n",
+            g_out ? " + lm_head" : "", q4 ? "Q4_K" : "Q5_K", todo.size(), before / 1073741824.0, after / 1073741824.0,
+            cached ? ", from the cache" : "");
+}
+
 void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     model_path = path;
     const double t0 = now();
@@ -347,6 +601,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     const auto & recr = f.getv(a + "attention.recurrent_layers")->ai;
     if (n_embd != 2048 || hc != 4 || ssm_dk != 128 || head_dim != 256 || n_ff_exp != 512 || ple_heads * ple_dim != n_embd)
         throw std::runtime_error("unexpected qwen4exp shape: the engine is specialised for Qwen4-35B-A3B");
+    requant(path);
     ctx = ctx_;
     auto kvt = [](const char * env) {
         const char * v = getenv(env);
@@ -425,6 +680,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
         const int ub = getenv("AE_UBATCH") ? atoi(getenv("AE_UBATCH")) : 1024;   // 1024: ~1000 t/s prefill, ~0.25 GiB of expert bank
         if (ub > 0) alloc_batch(ub);
     }
+    if (const char * dp = getenv("AE_DFLASH2"); dp && *dp) load_draft(dp);   // before the expert bank takes the rest
     place_experts(reserve_gib);
     validate_types();
     fprintf(stderr, "ae: dense %.2f GiB in %.1fs, experts %d in VRAM (%.2f GiB) + %d pinned (%.2f GiB) in %.1fs\n",
@@ -457,7 +713,7 @@ void ae_engine::validate_types() {
         chk("ffn_down_exps", il, l.te_d, {k::Q4_K, k::Q5_K, k::IQ4_XS});
         chk("ffn_gate_shexp", il, l.sh_gate.type, dense);
         if (l.sh_up.type != l.sh_gate.type) bad += " ffn_up_shexp/ffn_gate_shexp types differ@" + std::to_string(il);
-        chk("ffn_down_shexp", il, l.sh_down.type, {k::Q8_0R, k::Q5_K, k::Q6_KR});
+        chk("ffn_down_shexp", il, l.sh_down.type, {k::Q8_0R, k::Q5_K, k::Q6_KR, k::Q4_K});
         if (l.ple) chk("ple_kv", il, l.ple_kv.type, dense);
     }
     chk("output_hc_down", -1, head_down.type, dense);
@@ -606,6 +862,19 @@ void ae_engine::cache_step(int nt) {
     in->n_upd = 0;
     for (auto & s : x_score) s *= x_decay;
     std::vector<int> cold_used;
+    if (nt >= 1 && nt <= 8) {
+        for (int il = 0; il < n_layer; ++il) {
+            int u[64]; int nu = 0;
+            for (int tt = 0; tt < nt; ++tt)
+                for (int j = 0; j < n_used; ++j) {
+                    const int e = in->ids[tt][il * 8 + j]; bool seen = false;
+                    for (int q = 0; q < nu; ++q) seen = seen || u[q] == e;
+                    if (!seen && nu < 64) u[nu++] = e;
+                }
+            x_uni[nt - 1] += nu;
+        }
+        x_unin[nt - 1] += n_layer;
+    }
     for (int tt = 0; tt < nt; ++tt)
     for (int il = 0; il < n_layer; ++il)
         for (int j = 0; j < n_used; ++j) {
@@ -685,6 +954,8 @@ void ae_engine::build_mega() {
         d.e_sg = (unsigned) (f.need("blk." + std::to_string(il) + ".ffn_gate_exps.weight").nbytes / n_expert);
         d.gtab = l.gtab; d.utab = l.utab; d.dtab = l.dtab;
         d.ple_kv = md(l.ple_kv); d.ple_nk = l.ple_nk; d.ple_nq = l.ple_nq; d.ple_nc = l.ple_nc; d.ple_cw = l.ple_cw; d.ple_hist = l.ple_hist;
+        d.cap = -1;
+        for (size_t k = 0; k < df_taps.size(); ++k) if (df_taps[k] == il) d.cap = (int) k;
     }
     Ld = (mk::LayerD *) dupload(ld.data(), ld.size() * sizeof(mk::LayerD));
     res1 = dalloc<float>(hc * n_embd); ple_kv = dalloc<float>(hc * n_embd + n_embd);
@@ -716,6 +987,15 @@ void ae_engine::build_mega() {
     }
     g.exp_sg = (unsigned) x_sg;
     g.counts = counts; g.bar = bar; g.in = in_d;
+    g.feat = df_on ? dg.feat : nullptr;
+    {   // hc_down runs split-K over 8 slices of 1024 values: rows of 256-value blocks that stand alone (not Q6_KR)
+        auto hcd_ok = [&](const mk::MatD & m) { return m.K == hc * n_embd && m.rows >= 256 && m.rows <= mk::HC_MAXR && m.type != k::Q6_KR; };
+        bool ok = hcd_ok(g.head_down);
+        for (int il = 0; il < n_layer; ++il) ok = ok && hcd_ok(ld[il].hc_attn_di) && hcd_ok(ld[il].hc_ffn_di);
+        if (!ok) throw std::runtime_error("hc_down matrices: unsupported shape or type for the split-K mixer");
+        g.hcp = dalloc<float>((size_t) 8 * mk::HC_MAXR * mk::TMAX); g.hcss = dalloc<float>((size_t) 8 * mk::TMAX);
+        HC(hipMemset(g.hcp, 0, (size_t) 8 * mk::HC_MAXR * mk::TMAX * 4)); HC(hipMemset(g.hcss, 0, (size_t) 8 * mk::TMAX * 4));
+    }
     g.deadline = (unsigned long long) (getenv("AE_DEADLINE_MS") ? atof(getenv("AE_DEADLINE_MS")) : 2000.0) * 100000ull;   // 100 MHz clock
     hipDeviceProp_t pr; HC(hipGetDeviceProperties(&pr, 0));
     const int per_cu = mk::max_blocks_per_cu();
@@ -723,8 +1003,12 @@ void ae_engine::build_mega() {
     // measured on the RX 9060 XT (16 WGPs, 4 fit): 32 -> 84, 40 -> 86.5, 48 -> 84.5 t/s; 56+ were not all co-resident with the desktop
     int want = getenv("AE_BLOCKS") ? atoi(getenv("AE_BLOCKS")) : pr.multiProcessorCount * std::clamp(2 * per_cu - 3, 2, 5) / 2;
     mega_blocks = std::max(1, std::min(want, pr.multiProcessorCount * per_cu));
+    // prefetch blocks (mk::prefetcher): beside the compute blocks, within what fits next to the desktop (see above)
+    g.xexp = getenv("AE_XEXP") ? atoi(getenv("AE_XEXP")) : 0;
+    g.pfcap = getenv("AE_PFCAP") ? (unsigned) atoi(getenv("AE_PFCAP")) : 49152u;
+    g.npf = std::clamp(getenv("AE_PFB") ? atoi(getenv("AE_PFB")) : 0, 0, std::max(0, std::min(16, pr.multiProcessorCount * per_cu - mega_blocks)));
     if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
-    fprintf(stderr, "ae: megakernel %d blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, pr.multiProcessorCount, per_cu);
+    fprintf(stderr, "ae: megakernel %d blocks + %d prefetch blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, g.npf, pr.multiProcessorCount, per_cu);
 }
 
 // the PLE table rows of token tok after hist[0..n_hist) (ctx[0] = tok, ctx[s] = s-th predecessor; an EOS or the
@@ -761,16 +1045,19 @@ void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple)
     std::vector<int> nr(n);
     for (int i = 0; i < n; ++i) nr[i] = ple_row_ids(toks[i], h.data(), h0 + i, rows.data() + (size_t) i * 64);
     // the table (11+ GiB) is mostly not in the page cache: start all the reads at once instead of faulting them in one by one
+    const double g0 = now();
     for (int i = 0; i < n; ++i)
         for (int j = 0; j < nr[i]; ++j) {
             const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
             madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
         }
+    const double g1 = now();
     for (int i = 0; i < n; ++i) {
         hq::deq_row(t_embd->type, t_embd->data + (size_t) toks[i] * erb, emb + (size_t) i * n_embd, n_embd);
         for (int j = 0; j < nr[i]; ++j)
             hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb, ple + (size_t) i * ple_heads * ple_dim + j * ple_dim, ple_dim);
     }
+    gi_t[0] += g1 - g0; gi_t[1] += now() - g1; ++gi_n;
 }
 
 // one megakernel launch over toks[0..nt) (nt <= mk::TMAX) from the current slot; the history and slot are advanced by
@@ -785,20 +1072,7 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     const double ts1 = now();
     mk::launch_decode(st, mg, mega_blocks);
     const double ts2 = now();
-    {
-        const double t0 = now();
-        while (hipStreamQuery(st) == hipErrorNotReady) {
-            if (now() - t0 > 5.0) {
-                fprintf(stderr, "ae: step stuck (err=%d), last barrier per block:", in->err);
-                for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
-                fprintf(stderr, "\n");
-                abort();
-            }
-        }
-    }
-    HC(hipStreamSynchronize(st));
-    if (in->err == 2) { in->err = 0; throw std::runtime_error("megakernel launch passed its deadline (AE_DEADLINE_MS) and was abandoned"); }
-    if (in->err) throw std::runtime_error("megakernel barrier timeout (blocks not co-resident?)");
+    wait_kernel("step");
     const double ts3 = now();
     cache_step(nt);
     const double ts4 = now();
@@ -809,6 +1083,22 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
         if (tnt == 0 || tnt == nt) trace_collect(); else HC(hipMemset(mg.trace, 0, TRN * 8));
     }
     lsel = logits;
+}
+
+// wait for a megakernel launch (decode or draft) on st; a launch that does not finish is reported, not waited on
+void ae_engine::wait_kernel(const char * what) {
+    const double t0 = now();
+    while (hipStreamQuery(st) == hipErrorNotReady) {
+        if (now() - t0 > 5.0) {
+            fprintf(stderr, "ae: %s stuck (err=%d), last barrier per block:", what, in->err);
+            for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
+            fprintf(stderr, "\n");
+            abort();
+        }
+    }
+    HC(hipStreamSynchronize(st));
+    if (in->err == 2) { in->err = 0; throw std::runtime_error(std::string(what) + ": megakernel launch passed its deadline (AE_DEADLINE_MS) and was abandoned"); }
+    if (in->err) { in->err = 0; throw std::runtime_error(std::string(what) + ": megakernel barrier timeout (blocks not co-resident?)"); }
 }
 
 int ae_engine::step(int tok, bool head) {
@@ -835,6 +1125,164 @@ void ae_engine::accept(int m) {
     last_nt = 0;
 }
 
+// ------------------------------------------------------------------ DFlash2 drafter
+
+void ae_engine::load_draft(const std::string & path) {
+    namespace D = mk::df;
+    const double t0 = now();
+    dff.open(path);
+    const gguf::File & F = dff;
+    if (!F.getv("general.architecture") || F.getv("general.architecture")->s != "dflash") throw std::runtime_error(path + ": not a DFlash draft");
+    const std::string a = "dflash.";
+    auto need_i = [&](const std::string & k, int64_t want) {
+        const int64_t v = F.geti(a + k, -12345);
+        if (v != want) throw std::runtime_error("DFlash2 draft: " + k + " = " + std::to_string(v) + ", the engine needs " + std::to_string(want));
+    };
+    need_i("block_count", D::NL); need_i("embedding_length", n_embd); need_i("feed_forward_length", D::FF);
+    need_i("attention.head_count", D::NH); need_i("attention.head_count_kv", D::NKV); need_i("attention.key_length", D::HD);
+    need_i("selector_rank", D::RANK); need_i("selector_top_k", D::TOPK); need_i("conv_kernel_size", 2); need_i("conv_group_size", 16);
+    need_i("attention.sliding_window", D::WIN); need_i("rope.dimension_count", D::HD);
+    if (F.geti(a + "attention.causal", 0) != 1) throw std::runtime_error("DFlash2 draft: the engine needs causal block attention");
+    if (F.geti(a + "block_size", 0) < mk::TMAX) throw std::runtime_error("DFlash2 draft: block size below the engine's block");
+    if (const auto * sec = F.getv(a + "rope.dimension_sections"); sec && !(sec->ai.size() >= 1 && sec->ai[0] == D::HD / 2))
+        throw std::runtime_error("DFlash2 draft: rope sections other than [64, 0, 0, 0] (plain NEOX over the head)");
+    const auto * tl = F.getv(a + "target_layers");
+    if (!tl || (int) tl->ai.size() != D::NTAP) throw std::runtime_error("DFlash2 draft: needs 5 target layers");
+    df_taps.clear();
+    for (auto v : tl->ai) {
+        if (v < 0 || v >= n_layer) throw std::runtime_error("DFlash2 draft: target layer out of range");
+        df_taps.push_back((int) v);
+    }
+    df_base = (float) F.getf(a + "rope.freq_base"); df_eps = (float) F.getf(a + "attention.layer_norm_rms_epsilon");
+    df_mask = (int) F.geti("tokenizer.ggml.mask_token_id", -1);
+    if (df_mask < 0 || df_mask >= n_vocab) throw std::runtime_error("DFlash2 draft: no mask token");
+    if (F.need("selector_successor.weight").ne[1] != n_vocab) throw std::runtime_error("DFlash2 draft: vocabulary differs from the target's");
+    // a draft matrix in the kernels' layout (K = 2048 everywhere; Q8_0R so column chunks are plain offsets)
+    auto dm = [&](std::initializer_list<std::string> names) {
+        Mat m = mat(names, &F);
+        if (m.type != k::Q8_0R) throw std::runtime_error("DFlash2 draft: matrix " + *names.begin() + " is not Q8_0/F32/BF16");
+        return m;
+    };
+    auto view = [](const Mat & m, int k) { Mat v = m; v.d = m.d + (size_t) k * 2048 / 256 * 272; v.K = 2048; return v; };
+    mk::DGlob & d = dg;
+    d = mk::DGlob{};
+    for (int l = 0; l < D::NL; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        mk::DLayer & L = d.L[l];
+        L.conv_a = md(dm({p + "attn_conv_proj.weight"})); L.wqkv = md(dm({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}));
+        L.wo = md(dm({p + "attn_output.weight"})); L.conv_f = md(dm({p + "ffn_conv_proj.weight"}));
+        L.wgu = md(dm({p + "ffn_gate.weight", p + "ffn_up.weight"}));
+        const Mat dn = dm({p + "ffn_down.weight"});
+        if (dn.K != 3 * 2048) throw std::runtime_error("DFlash2 draft: ffn_down shape");
+        for (int k = 0; k < 3; ++k) L.down[k] = md(view(dn, k));
+        if (L.conv_a.rows != D::DYN || L.conv_f.rows != D::DYN || L.wqkv.rows != D::QKV || L.wgu.rows != 2 * D::FF || L.wo.rows != n_embd)
+            throw std::runtime_error("DFlash2 draft: layer shapes");
+        L.attn_norm = f32(p + "attn_norm.weight", &F); L.ffn_norm = f32(p + "ffn_norm.weight", &F);
+        L.q_norm = f32(p + "attn_q_norm.weight", &F); L.k_norm = df_kn[l] = f32(p + "attn_k_norm.weight", &F);
+        L.conv_a_base = f32(p + "attn_conv_base", &F); L.conv_f_base = f32(p + "ffn_conv_base", &F);
+        L.kc = df_kc[l] = dalloc<__half>((size_t) D::RING * D::NKV * D::HD); L.vc = df_vc[l] = dalloc<__half>((size_t) D::RING * D::NKV * D::HD);
+    }
+    df_fc = dm({"fc.weight"});
+    if (df_fc.K != D::NTAP * 2048 || df_fc.rows != n_embd) throw std::runtime_error("DFlash2 draft: fc shape");
+    for (int k = 0; k < D::NTAP; ++k) d.fc[k] = md(view(df_fc, k));
+    {
+        std::vector<const gguf::Tensor *> ts;
+        for (int l = 0; l < D::NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            ts.push_back(&F.need(p + "attn_k.weight")); ts.push_back(&F.need(p + "attn_v.weight"));
+        }
+        df_injkv.type = ts[0]->type; df_injkv.K = (int) ts[0]->ne[0]; df_injkv.rows = 0;
+        for (auto * t : ts) { if ((int) t->type != df_injkv.type || t->ne[0] != df_injkv.K) throw std::runtime_error("DFlash2 draft: k / v types differ"); df_injkv.rows += (int) t->nrows(); }
+        upload(df_injkv, ts);
+        d.inj_kv = md(df_injkv);
+    }
+    d.sel_hidden = md(dm({"selector_hidden.weight"}));
+    d.output = md(output);
+    if (d.output.K != 2048 || d.sel_hidden.rows != D::RANK) throw std::runtime_error("DFlash2 draft: head shapes");
+    for (const char * nm : {"selector_predecessor.weight", "selector_successor.weight"}) {
+        const auto & t = F.need(nm);
+        if (t.type != gguf::Q8_0 || t.ne[0] != D::RANK) throw std::runtime_error(std::string("DFlash2 draft: ") + nm + " is not Q8_0 rows of 256");
+        (nm[9] == 'p' ? d.sel_prev : d.sel_next) = (const uint8_t *) dupload(t.data, t.nbytes);
+    }
+    d.enc_norm = df_encn = f32("enc.output_norm.weight", &F); d.out_norm = f32("output_norm.weight", &F);
+    d.feat = dalloc<float>((size_t) D::FR * D::NTAP * n_embd);
+    const size_t T = mk::TMAX, E = n_embd;
+    d.x0 = dalloc<float>(T * E); d.ginj = dalloc<float>(T * E); d.kvraw = dalloc<float>(T * D::NL * 4 * D::HD);
+    d.x = dalloc<float>(T * E); d.xn = dalloc<float>(T * E); d.dyn = dalloc<float>(T * D::DYN); d.dyn2 = dalloc<float>(T * D::DYN);
+    d.qkv = dalloc<float>(T * D::QKV); d.q = dalloc<float>(T * D::NH * D::HD);
+    d.part = dalloc<float>(T * D::NH * D::NS * (D::HD + 4)); d.att = dalloc<float>(T * E); d.cur = dalloc<float>(T * E);
+    d.finp = dalloc<float>(T * E); d.gu = dalloc<float>(T * 2 * D::FF); d.fo = dalloc<float>(T * E);
+    d.logits = dalloc<float>(T * n_vocab); d.gate = dalloc<float>(T * D::RANK);
+    d.tkv = dalloc<float>(T * D::TKS * D::TOPK); d.tki = dalloc<int>(T * D::TKS * D::TOPK);
+    d.cand_v = dalloc<float>(T * D::TOPK); d.cand_i = dalloc<int>(T * D::TOPK);
+    HC(hipHostMalloc((void **) &din, sizeof(mk::DInputs), hipHostMallocMapped)); memset(din, 0, sizeof(mk::DInputs)); host_allocs.push_back(din);
+    HC(hipHostGetDevicePointer((void **) &din_d, din, 0));
+    d.in = din_d; d.n_vocab = n_vocab; d.eps = df_eps; d.rope_base = df_base;
+    {   // the draft head scores the first df_vocab token ids only (BPE ids run roughly by frequency): its lm_head pass is
+        // most of a draft launch, and verification still covers the whole vocabulary (AE_DF_VOCAB, 0 = all)
+        df_conf = getenv("AE_DF_CONF") ? (float) atof(getenv("AE_DF_CONF")) : 0.4f;
+        const int want = getenv("AE_DF_VOCAB") ? atoi(getenv("AE_DF_VOCAB")) : 65536;
+        df_vocab = want <= 0 ? n_vocab : std::clamp(want, 4096, n_vocab);
+        d.n_vocab = df_vocab; d.output.rows = df_vocab;
+    }
+    df_mask_emb.resize(n_embd);
+    hq::deq_row(t_embd->type, t_embd->data + (size_t) df_mask * gguf::row_bytes(t_embd->type, n_embd), df_mask_emb.data(), n_embd);
+    df_on = true; df_done = 0;
+    fprintf(stderr, "ae: DFlash2 draft %s: taps", path.c_str());
+    for (int v : df_taps) fprintf(stderr, " %d", v);
+    fprintf(stderr, ", mask %d, rope base %g, draft vocabulary %d, loaded in %.1fs\n", df_mask, df_base, df_vocab, now() - t0);
+}
+
+void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor) {
+    if (n_inj <= 0 && nb <= 0) return;
+    din->n_inj = n_inj; din->inj_pos = inj_pos; din->nb = nb; din->pos = pos; din->anchor = anchor;
+    if (nb > 0) {
+        if (anchor < 0 || anchor >= n_vocab) throw std::runtime_error("draft: anchor token out of range");
+        hq::deq_row(t_embd->type, t_embd->data + (size_t) anchor * gguf::row_bytes(t_embd->type, n_embd), din->emb[0], n_embd);
+        for (int i = 1; i < nb; ++i) memcpy(din->emb[i], df_mask_emb.data(), sizeof(float) * n_embd);
+    }
+    const double t0 = now();
+    mk::launch_draft(st, mg, dg, mega_blocks);
+    wait_kernel("draft");
+    df_ms += 1e3 * (now() - t0); ++df_launches;
+    if (mg.trace) trace_collect(true);
+}
+
+// n_max (<= TMAX - 1) draft tokens after anchor, the token at position history.size() (not consumed yet); returns how
+// many were written to out. n_max = 0: only bring the draft KV up to date.
+int ae_engine::draft(int anchor, int n_max, int * out) {
+    namespace D = mk::df;
+    if (!df_on) throw std::runtime_error("draft: no DFlash2 draft loaded (AE_DFLASH2)");
+    const int H = (int) history.size();
+    n_max = std::clamp(n_max, 0, mk::TMAX - 1);
+    // the target features of positions [df_done, H) are still in the ring (the last FR - TMAX positions at most)
+    int p0 = std::max(df_done, H - (D::FR - mk::TMAX));
+    while (H - p0 > mk::TMAX) { draft_launch(mk::TMAX, p0, 0, 0, 0); p0 += mk::TMAX; }
+    const int nb = n_max > 0 ? n_max + 1 : 0;
+    draft_launch(H - p0, p0, nb, H, anchor);
+    df_done = H;
+    if (nb == 0) return 0;
+    // greedy walk of the lattice (llama.cpp common_speculative_impl_draft_dflash2::draft), cut where it gets unsure: a
+    // draft token costs a verification row (about an eighth of a step: its experts) whether it is accepted or not. The
+    // step's confidence is the chosen candidate's softmax over the 16 candidates; measured on 667 launches (code, prose,
+    // math, German, chat, lists), its running product predicts acceptance well (>= 0.9: 92-95% accepted, < 0.4: < 35%)
+    // and a cut at 0.4 gave 8% more tokens per second overall, 10-20% on prose and German (0 drafts: a plain step).
+    int pred = 0, n = 0;
+    float conf = 1.f;
+    for (int t = 0; t < n_max; ++t) {
+        const float * row = din->lat[t], * sc = row + D::TOPK + pred * D::TOPK;
+        int best = 0;
+        for (int j = 1; j < D::TOPK; ++j) if (sc[j] > sc[best]) best = j;
+        float z = 0.f;
+        for (int j = 0; j < D::TOPK; ++j) z += expf(sc[j] - sc[best]);
+        conf /= z;
+        if (conf < df_conf) break;
+        pred = best;
+        out[n++] = (int) row[best];
+    }
+    return n;
+}
+
 void ae_engine::save_counts() {
     if (getenv("AE_LEARN") == nullptr) return;   // only learn the expert ranking when asked (benchmarks stay comparable)
     std::vector<uint32_t> c((size_t) n_layer * n_expert);
@@ -859,6 +1307,7 @@ void ae_engine::alloc_batch(int n) {
     const int HCE = hc * n_embd, nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk, nffe = n_ff_exp;
     ldli = (hc_lo + hc + 3) / 4 * 4;
     ldb = std::max(nch + ssm_nv * ssm_dk + 2 * ssm_nv, n_head * 2 * head_dim + 2 * n_kv * head_dim);
+    ldb = std::max(ldb, mk::df::NL * 4 * mk::df::HD);   // DFlash2 injection rows (b_big)
     ldb = (ldb + 3) / 4 * 4;
     ldkv = hc * n_embd + n_embd;
     const size_t N = (size_t) n, NE = N * n_used;
@@ -934,6 +1383,9 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
     int cur = 0;
     const float * add = nullptr, * inj = nullptr;
     const int maxper = n * n_used / n_expert;   // the average: picks the token tile of the expert GEMMs
+    // DFlash2: the draft sees the last WIN positions only, so only the batch's last ncap tokens are injected; their fc
+    // projection accumulates tap by tap in b_ple (free once the PLE projections above are done)
+    const int ncap = df_on ? std::min(n, mk::df::WIN) : 0, c0 = n - ncap;
     for (int il = 0; il < n_layer; ++il) {
         Layer & l = L[il];
         if (l.ple) {
@@ -948,6 +1400,14 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
         bk::silu_rows(st, b_lia, ldli, b_lis, hc_lo, hc_lo, n);
         G(l.hc_attn_up, b_lis, hc_lo, b_gate, HCE, n);
         bk::hc_mix(st, b_xn, b_gate, b_xm, n, E, hc);
+        if (ncap) {
+            const auto t = std::find(df_taps.begin(), df_taps.end(), il);
+            if (t != df_taps.end()) {
+                const int k = (int) (t - df_taps.begin());
+                bk::gemm(st, df_fc.type, df_fc.d + (size_t) k * 2048 / 256 * 272, df_fc.rb, 2048, n_embd, b_xm + (size_t) c0 * E, E, b_ple, E, ncap,
+                         1.f, k ? 1.f : 0.f);
+            }
+        }
         if (l.recr) {
             int off = 0;
             for (int i = 0; i < l.qkvz_ba.n; ++i) { G(l.qkvz_ba.m[i], b_xm, E, b_big + off, ldb, n); off += l.qkvz_ba.m[i].rows; }
@@ -977,6 +1437,7 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
         G(l.router, b_xm, E, b_rl, ldli, n);
         P(4);
         bk::topk(st, b_rl, ldli, n_expert, n_used, b_ids, b_w, counts + (size_t) il * n_expert, n);
+        if (wstat_on) wstat_add(il, n);
         bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
         P(5);
         bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper);
@@ -1008,6 +1469,14 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
         for (size_t i = 0; i < v.size() && i < 12; ++i) fprintf(stderr, "  gemm %s: %.2f ms\n", v[i].second.c_str(), v[i].first);
     }
     if (prof) { fprintf(stderr, "ae batch %d:", n); for (int c = 0; c < 8; ++c) fprintf(stderr, " %s %.1f", pn[c], pt[c]); fprintf(stderr, " ms\n"); }
+    if (ncap) {   // draft injection: g = rmsnorm(fc . features) * enc_norm, then per draft layer k / v into the KV ring
+        bk::rms_rows(st, b_ple, E, df_encn, b_emb, E, ncap, E, df_eps);
+        bk::gemm(st, df_injkv.type, df_injkv.d, df_injkv.rb, df_injkv.K, df_injkv.rows, b_emb, E, b_big, ldb, ncap);
+        bk::DfKV kp{};
+        for (int l = 0; l < mk::df::NL; ++l) { kp.kn[l] = df_kn[l]; kp.kc[l] = df_kc[l]; kp.vc[l] = df_vc[l]; }
+        bk::df_kv_store(st, b_big, ldb, ncap, pos0 + c0, kp, df_eps, df_base, mk::df::RING);
+        df_done = pos0 + n;
+    }
     history.insert(history.end(), toks, toks + n);
     sslot = (sslot + 1) % mk::NSL; last_nt = 0; lsel = logits;
     b_last_out = n_out;
@@ -1047,7 +1516,7 @@ const float * ae_logits(ae_engine * e) {
 int ae_n_vocab(ae_engine * e) { return e->n_vocab; }
 int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
 void ae_reset(ae_engine * e) {
-    e->history.clear(); e->sslot = 0; e->last_nt = 0;
+    e->history.clear(); e->sslot = 0; e->last_nt = 0; e->df_done = 0;
     for (auto & l : e->L) {
         if (l.recr) {
             HC(hipMemset(l.conv_state, 0, sizeof(float) * mk::NSL * (e->conv_k - 1) * (2 * e->ssm_nk * e->ssm_dk + e->ssm_nv * e->ssm_dk)));
@@ -1120,9 +1589,23 @@ int ae_state_load(ae_engine * e, int slot) {
     HC(hipStreamSynchronize(e->st));
     for (size_t i = 0; i < bufs.size(); ++i) HC(hipMemcpy(bufs[i].first, c.bufs[i].data(), bufs[i].second, hipMemcpyHostToDevice));
     e->history = c.history;
+    e->df_done = (int) e->history.size();   // the draft KV of earlier positions is still valid (see draft())
     return (int) e->history.size();
 }
 int ae_n_ctx(ae_engine * e) { return e->ctx; }
+int ae_draft(ae_engine * e, int anchor, int n_max, int * out) {
+    try { return e->draft(anchor, n_max, out); }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_draft: %s\n", ex.what()); return -2; }
+}
+int ae_draft_max(ae_engine * e) { return e->df_on ? mk::TMAX - 1 : 0; }
+// draft timing: launches, total ms; and the last lattice (block positions 1 .. n, [16 ids | 16 x 16 scores] each)
+void ae_draft_stats(ae_engine * e, double * out) { out[0] = (double) e->df_launches; out[1] = e->df_ms; }
+int ae_draft_lattice(ae_engine * e, float * out, int n) {
+    if (!e->df_on) return -1;
+    const int m = std::min(n, mk::TMAX);
+    for (int t = 0; t < m; ++t) memcpy(out + (size_t) t * mk::df::LAT, e->din->lat[t], sizeof(float) * mk::df::LAT);
+    return m;
+}
 int ae_batch(ae_engine * e, const int * toks, int n, int n_out) {
     try { return e->batch(toks, n, n_out); }
     catch (const std::exception & ex) { fprintf(stderr, "ae_batch: %s\n", ex.what()); return -2; }

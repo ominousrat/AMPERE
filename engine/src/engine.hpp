@@ -35,6 +35,13 @@ int           ae_verify_select(ae_engine * e, int i);
 void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
 int           ae_timing(ae_engine * e, double * out, int n);   // launch timing in ms, see engine.hip
 int           ae_pci_bus_id(ae_engine * e, char * buf, int n);  // "0000:03:00.0"
+// DFlash2 drafts (AE_DFLASH2=draft.gguf at ae_load): up to n_max (<= ae_draft_max) tokens after anchor, the sampled
+// token at position ae_n_past (not consumed yet). Returns how many were written to out (n_max = 0: only update the
+// draft's KV with the positions consumed since the last call), -2 on error.
+int           ae_draft(ae_engine * e, int anchor, int n_max, int * out);
+int           ae_draft_max(ae_engine * e);                        // 0 without a draft
+void          ae_draft_stats(ae_engine * e, double * out);       // draft launches, their total ms
+int           ae_draft_lattice(ae_engine * e, float * out, int n);   // the last lattice rows (debug)
 #ifdef __cplusplus
 }
 #endif
