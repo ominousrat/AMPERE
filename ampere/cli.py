@@ -8,6 +8,7 @@ from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, def
 def run_native(o, prof, kv):
     """plan/run on the native engine (engine/, no llama.cpp)"""
     from ampere.native.__main__ import SUPPORTED_ARCH, main as native_main
+    from ampere.native.draft import DFLASH2_N_MAX
     arch = kv.get("general.architecture")
     if arch not in SUPPORTED_ARCH:
         print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
@@ -30,7 +31,7 @@ def run_native(o, prof, kv):
         bad = check_draft(prof, draft)
         if bad:
             print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
-    n_max = o.dflash2_n_max or 3
+    n_max = o.dflash2_n_max or DFLASH2_N_MAX
     if draft and not 1 <= n_max <= 7:
         print(f"WARNING: the native engine drafts at most 7 tokens per step (--dflash2-n-max {n_max} -> 7)"); n_max = min(max(n_max, 1), 7)
     kv_k = o.kv_type_k or o.kv_type_v; kv_v = o.kv_type_v or o.kv_type_k
@@ -98,7 +99,7 @@ def main():
                        help="n-gram self-speculation tried before MTP (profile default; helps when output copies the prompt)")
         s.add_argument("--dflash2", nargs="?", const="auto", default=None, metavar="DRAFT_GGUF",
                        help="DFlash2 block drafts instead of MTP (faster on code/math, slower on prose); draft from ./ampere.sh dflash2")
-        s.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (1..7, profile default 4)")
+        s.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (native engine: 1..7, default 7; llama.cpp backends: the profile's default, 4)")
         s.add_argument("--kv-type-k", default=None, choices=["f16", "q8_0", "q4_0"],
                        help="K cache type (-ctk, default q8_0); given alone, it sets V too")
         s.add_argument("--kv-type-v", default=None, choices=["f16", "q8_0", "q4_0"],

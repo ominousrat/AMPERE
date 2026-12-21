@@ -32,6 +32,9 @@ host are in *what* is launched, not in host time.
    around every launch), so the server still queues its expert copies *before* the draft kernel starts. Leaving them for
    `draft_kernel` to overlap would save about 0.1 ms per launch, but see the stalls under Open.
 7. **No history copies per sampled token** (0.2 ms each at 60k tokens, about 10 per launch).
+8. **`--dflash2-n-max` defaults to 7** on the native engine (was 3; the llama.cpp backends keep their profile default of
+   4). Owner decision, for code. Against 3, over 39 paired runs on 36 texts: code +1.6%, edits +2.7%, prose -1.6%,
+   German -0.6%, all +0.2%. This is a preference for code, not a general speedup.
 
 ## Results
 
@@ -53,7 +56,7 @@ Old and new build forced through **identical tokens** (`tools/bench_forced.py` m
 - The uncalibrated baseline moved by 2% between those two rounds, with the same tokens and the same settings. Differences
   of 1 to 2% on a single run are not evidence.
 - Batched top-k matches the full logits on 84 of 84 rows (single step, megakernel, `decode8`, tree, wide 32).
-- Unit tests: 99 of 99. Two concurrent users with `/stats` polled over HTTP during generation: clean.
+- Unit tests: 100 of 100. Two concurrent users with `/stats` polled over HTTP during generation: clean.
 
 ## Method notes
 
@@ -62,7 +65,9 @@ Old and new build forced through **identical tokens** (`tools/bench_forced.py` m
   `tools/bench_forced.py` forces a stored reply.
 - **Do not score a policy on states another policy visited.** That estimate promised +2 to +6% on prose and German for a
   fixed calibration that measured about 0 on the first held-out texts. Replaying each policy along its own path, from a
-  lattice at every position, was much closer.
+  lattice at every position, was closer, but still about 2% too kind to `n_max` 7.
+- **Simulate the whole policy.** The +30% first estimated for `n_max` 7 on edits scored the DFlash2 launches only. 75 to
+  84% of the tokens in those edits come from n-gram copies, where `n_max` plays no part; measured on the GPU: +2.7%.
 
 ## Rejected
 

@@ -303,6 +303,11 @@ class AdaptiveDraft:
         self.p[n] = p + self.alpha * (obs - p)
 
 
+# DFlash2 draft tokens per step unless --dflash2-n-max says otherwise: the draft's whole block. Against 3, on identical
+# tokens: code +1.6%, edits +2.7%, prose -1.6% (docs/decisions/ADR-0007).
+DFLASH2_N_MAX = 7
+
+
 class DraftTree:
     """Topologically sorted speculative draft tree rooted at anchor (toks[0] == anchor, parents[0] == -1)."""
     __slots__ = ("toks", "parents")
@@ -321,7 +326,7 @@ class DFlash2Draft:
     through the 5 draft layers and walks the selector lattice (or builds a best-first DDTree when n_max >= 4 and tree
     verification is available). The drafts are verified by the target, so output is lossless."""
 
-    def __init__(self, eng, n_max=3, tree=None):
+    def __init__(self, eng, n_max=DFLASH2_N_MAX, tree=None):
         if not getattr(eng, "draft_max", 0):
             raise ValueError("the engine has no DFlash2 draft loaded (AE_DFLASH2)")
         self.eng = eng

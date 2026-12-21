@@ -2,6 +2,7 @@
    python3 -m ampere.native chat  MODEL.gguf "prompt"     one chat turn on the terminal (streams)"""
 import argparse, json, os, sys
 
+from ampere.native.draft import DFLASH2_N_MAX
 from ampere.splits import resolve_split, model_in_dir
 
 SUPPORTED_ARCH = {"qwen4exp"}
@@ -27,7 +28,7 @@ def add_args(s):
     s.add_argument("--spec-ngram", default="on", choices=["on", "off"],
                    help="speculative decoding with prompt-lookup drafts (default on; output is unchanged, only faster on repetitive text)")
     s.add_argument("--dflash2", default=None, metavar="DRAFT_GGUF", help="DFlash2 block drafts from this draft model (replaces the n-gram drafts)")
-    s.add_argument("--dflash2-n-max", type=int, default=3, help="DFlash2 draft tokens per step (1..7)")
+    s.add_argument("--dflash2-n-max", type=int, default=DFLASH2_N_MAX, help=f"DFlash2 draft tokens per step (1..7, default {DFLASH2_N_MAX})")
     s.add_argument("--kv-type-k", default=None, choices=["f16", "q8_0", "q4_0"], help="K cache type (default f16)")
     s.add_argument("--kv-type-v", default=None, choices=["f16", "q8_0", "q4_0"], help="V cache type (default f16)")
     s.add_argument("--ubatch", type=int, default=0, help="prompt tokens per batched pass (default 1024); larger = faster long prompts, less expert VRAM")

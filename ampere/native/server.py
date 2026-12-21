@@ -8,7 +8,7 @@ import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
+from ampere.native.draft import DFLASH2_N_MAX, AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator, Result
 from ampere.native.gpumon import GpuMonitor
@@ -364,7 +364,7 @@ class Scheduler:
 
 class Model:
     def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
-                 dflash2_n_max=3, users=1, n_ckpt=4):
+                 dflash2_n_max=DFLASH2_N_MAX, users=1, n_ckpt=4):
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)

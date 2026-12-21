@@ -911,6 +911,18 @@ class TestSamplerHistory(unittest.TestCase):
         self.assertTrue(Sampler(SamplingParams(frequency_penalty=0.2)).needs_history)
 
 
+class TestDFlash2Default(unittest.TestCase):
+    def test_default_is_the_whole_block_within_what_the_engine_verifies(self):
+        from ampere.native.draft import DFLASH2_N_MAX, DFlash2Draft
+
+        class Eng:
+            _tree = True
+            def __init__(self, m): self.draft_max = m
+        self.assertEqual(DFLASH2_N_MAX, 7)
+        d = DFlash2Draft(Eng(7)); self.assertEqual((d.n_max, d.use_tree), (7, True))
+        d = DFlash2Draft(Eng(3)); self.assertEqual((d.n_max, d.use_tree), (3, False))   # no decode8 (AE_MEGA8=0) and no wide verify
+
+
 class TestLaunchCostNoSingle(unittest.TestCase):
     def test_scales_without_single_token_launches(self):
         from ampere.native.draft import LaunchCost, default_cost

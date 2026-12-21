@@ -67,7 +67,7 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 # Single-user recommended run (native HIP engine)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ubatch 2048 --vram-reserve 1.5 --ctx 8192 \
-  --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0
+  --dflash2 --kv-type-k q8_0 --kv-type-v q4_0
 
 # Fastest for coding / editing (Block-8 DFlash2 + DDTree + SAM + wide verify 32 + QSA)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -78,7 +78,7 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 # Multi-user run (4 concurrent slots, ~0.59 GiB extra VRAM at ctx 8192)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --users 4 --ubatch 1024 --vram-reserve 1.5 --ctx 8192 \
-  --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0
+  --dflash2 --kv-type-k q8_0 --kv-type-v q4_0
 ```
 
 Open `http://localhost:8080` on this PC (or `http://<LAN-IP>:8080` from your local network; pass `--host 127.0.0.1` for localhost only).
@@ -124,7 +124,7 @@ Common `ampere run` flags:
 - `--users N` — concurrent conversations (default `1`; up to `16` on native).
 - `--kv-type-k`, `--kv-type-v` (`f16|q8_0|q4_0`) — KV cache types (setting only one sets both). Mixed `K=q8_0 / V=q4_0` keeps most of `q8_0` quality at smaller VRAM.
 - `--ubatch N` — prefill batch size (default `1024`; larger = faster long prompts, smaller expert bank).
-- `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..7`, default `3`; `4..7` automatically activates `decode8` + `DDTree` + `TreeWY`).
+- `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..7`, default `7`; `4..7` automatically activates `decode8` + `DDTree` + `TreeWY`). `3` is 1–2% faster on prose and slower on code.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (uses online $O(1)$ `SamDraft` suffix automaton in native; combine with `--dflash2` for code edits).
 - `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off).
 - `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
