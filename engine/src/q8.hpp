@@ -13,7 +13,7 @@ namespace k {
 //   Q6_KR: per row: ql[K/2] | qh[K/4] | sc[K/16] (int8, per 16 values) | d[K/256] (f16), padded to 16 bytes.
 //          chunk c (values 64c .. 64c+63, u = 6-bit value + 32 offset as in Q6_K):
 //          ql byte i (i < 32) = u[i] & 15 | (u[32 + i] & 15) << 4;  qh byte i (i < 16) = sum_g (u[16g + i] >> 4) << 2g
-enum { Q8_0R = 108, Q6_KR = 114 };
+enum { Q8_0R = 108, Q6_KR = 114, HQ3 = 123 };
 
 __host__ __device__ inline size_t q6kr_row_bytes(int K) { return ((size_t) K / 256 * 210 + 15) / 16 * 16; }
 
@@ -119,6 +119,32 @@ __device__ __forceinline__ void k4_scales(int p, uint32_t S0, uint32_t S1, uint3
     const bool hi = p >= 2;
     sc0 = (float) (hi ? hsc0 : lsc0); sc1 = (float) (hi ? hsc1 : lsc1);
     m0 = (float) (hi ? hm0 : lm0); m1 = (float) (hi ? hm1 : lm1);
+}
+
+// 32-element Walsh-Hadamard Transform across 8 aligned lanes (4 values/lane), unnormalized (caller folds 1/sqrt(32))
+template <int M> __device__ __forceinline__ void wht_b(float & v, bool up) {
+    const float o = xsh<M>(v);
+    v = up ? (o - v) : (v + o);
+}
+__device__ __forceinline__ void wht32_8(float & v0, float & v1, float & v2, float & v3, int sub) {
+    const float t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
+    v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
+    const bool u1 = (sub & 1) != 0, u2 = (sub & 2) != 0, u4 = (sub & 4) != 0;
+    wht_b<1>(v0, u1); wht_b<1>(v1, u1); wht_b<1>(v2, u1); wht_b<1>(v3, u1);
+    wht_b<2>(v0, u2); wht_b<2>(v1, u2); wht_b<2>(v2, u2); wht_b<2>(v3, u2);
+    wht_b<4>(v0, u4); wht_b<4>(v1, u4); wht_b<4>(v2, u4); wht_b<4>(v3, u4);
+}
+// HQ3: 32 3-bit Lloyd-Max centroids {-127,-79,-45,-14,14,45,79,127} from 3 packed uint32_t -> 8 int8x4 words
+__device__ __forceinline__ void hq3_unpack32(uint32_t a, uint32_t b, uint32_t c, int * o) {
+    constexpr uint32_t T0 = 0xf2d3b181u, T1 = 0x7f4f2d0eu;
+    o[0] = (int) __builtin_amdgcn_perm(T1, T0, a & 0x07070707u);
+    o[1] = (int) __builtin_amdgcn_perm(T1, T0, (a >> 3) & 0x07070707u);
+    o[2] = (int) __builtin_amdgcn_perm(T1, T0, b & 0x07070707u);
+    o[3] = (int) __builtin_amdgcn_perm(T1, T0, (b >> 3) & 0x07070707u);
+    o[4] = (int) __builtin_amdgcn_perm(T1, T0, c & 0x07070707u);
+    o[5] = (int) __builtin_amdgcn_perm(T1, T0, (c >> 3) & 0x07070707u);
+    o[6] = (int) __builtin_amdgcn_perm(T1, T0, ((a >> 6) & 0x03030303u) | ((c >> 4) & 0x04040404u));
+    o[7] = (int) __builtin_amdgcn_perm(T1, T0, ((b >> 6) & 0x03030303u) | ((c >> 5) & 0x04040404u));
 }
 
 // iq4_nl table lookup of 8 nibbles (llama.cpp's get_int_from_table_16 idea: two 8-entry perms + a perm select)
@@ -227,6 +253,26 @@ template <> struct D8<IQ4_XS> : D8f<IQ4_XS> {
     }
 };
 
+template <> struct D8<HQ3> : D8f<HQ3> {
+    static __device__ __forceinline__ void ld(const uint8_t * row, int, int c, WC & o) {
+        G8 * b = (G8 *) row + (c >> 2) * 104; const int p = c & 3;
+        const uint32_t dsh = *(G32 *) b, sl = *(G32 *) (b + 4);
+        G2 * qp = (G2 *) (b + 8 + 24 * p);
+        const uint2 u0 = qp[0], u1 = qp[1], u2 = qp[2];
+        const uint32_t sh = dsh >> 16, slb = sl >> (8 * p);
+        const int ls0 = (int) ((slb & 0xFu) | (((sh >> (4 * p)) & 3u) << 4));
+        const int ls1 = (int) (((slb >> 4) & 0xFu) | (((sh >> (4 * p + 2)) & 3u) << 4));
+        const float d = lo_h(dsh);
+        o.a0 = d * (float) ls0; o.a1 = d * (float) ls1; o.a2 = o.a3 = 0.f;
+        hq3_unpack32(u0.x, u0.y, u1.x, o.w);
+        hq3_unpack32(u1.y, u2.x, u2.y, o.w + 8);
+    }
+    static __device__ __forceinline__ float dot(const WC & w, const XQ & x) {
+        int a0, a1; dot2<false>(w, x, a0, a1);
+        return w.a0 * x.d0 * (float) a0 + w.a1 * x.d1 * (float) a1;
+    }
+};
+
 template <> struct D8<Q8_0R> : D8f<Q8_0R> {
     static __device__ __forceinline__ void ld(const uint8_t * row, int, int c, WC & o) {
         G8 * sb = (G8 *) row + (c >> 2) * 272; const int p = c & 3;
@@ -279,6 +325,23 @@ template <> struct D8<Q6_KR> : D8f<Q6_KR> {
 
 // ---------------------------------------------------------------- batched-path dequantization of the repacked layouts
 // (16 values from e0, e0 % 16 == 0; K = row length)
+template <> struct Deq<HQ3> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
+    G8 * b = (G8 *) row + (e0 >> 8) * 104;
+    const int sub = (e0 >> 5) & 7, hi16 = (e0 >> 4) & 1;
+    const uint32_t dsh = *(G32 *) b, sl = *(G32 *) (b + 4);
+    const uint32_t ls = ((sl >> (4 * sub)) & 0xfu) | ((((dsh >> 16) >> (2 * sub)) & 3u) << 4);
+    const float sc = lo_h(dsh) * (float) ls;
+    G32 * qp = (G32 *) (b + 8 + 12 * sub);
+    int w[8];
+    hq3_unpack32(qp[0], qp[1], qp[2], w);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = (uint32_t) w[4 * hi16 + i];
+        o[4 * i + 0] = sc * (float) (int8_t) (v & 0xffu);
+        o[4 * i + 1] = sc * (float) (int8_t) ((v >> 8) & 0xffu);
+        o[4 * i + 2] = sc * (float) (int8_t) ((v >> 16) & 0xffu);
+        o[4 * i + 3] = sc * (float) (int8_t) (v >> 24);
+    } } };
 template <> struct Deq<Q8_0R> { static __device__ __forceinline__ void f(const uint8_t * row, int e0, float * o, int = 0) {
     const uint8_t * sb = row + (e0 >> 8) * 272; const int r = e0 & 255;
     const float d = __half2float(*(const __half *) (sb + 2 * (r >> 5)));

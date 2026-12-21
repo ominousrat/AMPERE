@@ -227,6 +227,24 @@ template <class XPF> __device__ __forceinline__ void stage8(XPF && xp, int K, in
     }
     __syncthreads();
 }
+// orthonormal H32-rotated int8 input staging: 8 threads cooperate per 32-value block (coalesced float4 loads)
+template <class XPF> __device__ __forceinline__ void stage8_wht(XPF && xp, int K, int nt) {
+    const int nb = K >> 5;
+    const int tot = nt * nb * 8;
+    constexpr float inv = 0.1767766952966369f;   // 1 / sqrt(32)
+    for (int i = tid(); i < tot; i += NT) {
+        const int sub = i & 7, blk = i >> 3, n = blk / nb, b = blk - n * nb;
+        const float4 f = ((AE_GL const float4 *) (xp(n) + 32 * b))[sub];
+        float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+        wht32_8(v0, v1, v2, v3, sub);
+        const float am = dmax<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+        const float sm = dsum<8>((v0 + v1) + (v2 + v3));
+        const float id = am > 0.f ? 127.0f / am : 0.f;
+        ((int *) (s.xq + n * K + 32 * b))[sub] = pack4(v0 * id, v1 * id, v2 * id, v3 * id);
+        if (sub == 0) s.xds[n * nb + b] = make_float2(am * (inv / 127.0f), sm * inv);
+    }
+    __syncthreads();
+}
 // chunk c (64 values) of the staged vector at byte offset qoff / (scale, sum) offset doff
 __device__ __forceinline__ void ldx_at(int qoff, int doff, int c, XQ & x) {
     const int4 * p = (const int4 *) (s.xq + qoff + 64 * c);
@@ -980,6 +998,7 @@ __device__ AE_PH void gate_up(int nt, const LayerD & l) {
     // an expert's rows are dotted only with the tokens routed to it (1.6 of 4 on average); a row is one wave's
     auto tm = [&](int r) { return (unsigned) __builtin_amdgcn_readfirstlane(s.umask[r >> 10]); };
     switch (uni(l.te_gu)) {
+        case HQ3: mv8_r<HQ3, 32, N>(nr, E, x, rp, out, tm); break;
         case IQ4_XS: mv8_r<IQ4_XS, 32, N>(nr, E, x, rp, out, tm); break;
         case Q4_K: mv8_r<Q4_K, 32, N>(nr, E, x, rp, out, tm); break;
         case Q5_K: mv8_r<Q5_K, 32, N>(nr, E, x, rp, out, tm); break;
@@ -1009,12 +1028,16 @@ __device__ AE_PH void down_t(int nt, const LayerD & l) {
         const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / ns, sl = pr % ns;
         const float * hp = TN(g.h, n) + sl * 2 * NFF + 32 * b;
         const float4 gv = ((const float4 *) hp)[sub], uv = ((const float4 *) (hp + NFF))[sub];
-        const float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
+        float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
+        if constexpr (TE == HQ3) wht32_8(v0, v1, v2, v3, sub);
         const float am = dmax<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
         const float sm = dsum<8>((v0 + v1) + (v2 + v3));
         const float id = am > 0.f ? 127.0f / am : 0.f;
         ((int *) (s.xq + pr * NFF + 32 * b))[sub] = pack4(v0 * id, v1 * id, v2 * id, v3 * id);
-        if (sub == 0) s.xds[pr * NB + b] = make_float2(am * (1.0f / 127.0f), sm);
+        if (sub == 0) {
+            constexpr float inv = TE == HQ3 ? 0.1767766952966369f : 1.0f;
+            s.xds[pr * NB + b] = make_float2(am * (inv / 127.0f), sm * inv);
+        }
     }
     __syncthreads();
     const int c = tid() & 7, rs = tid() >> 3, lane = tid() & 31;
@@ -1067,6 +1090,7 @@ template <int N>
 __device__ __forceinline__ void moe_down(int nt, const LayerD & l) {
     const int te = uni(l.te_d), ts = uni(l.sh_down.type);
     switch (te) {
+        case HQ3: AE_DOWN_TS(HQ3) break;
         case Q4_K: AE_DOWN_TS(Q4_K) break;
         case Q5_K: AE_DOWN_TS(Q5_K) break;
         case IQ4_XS: AE_DOWN_TS(IQ4_XS) break;
@@ -1244,7 +1268,8 @@ __device__ __forceinline__ void run(int nt, int want_head) {
         mv8_plain<32, N>(nt, l.router, [&](int n) { return TN(g.xm, n); },
                          [&](int n, int r, float v, int) { if (n < nt) TN(g.logits_r, n)[r] = v; });
         gsync(target, PH_ROUTER);
-        stage8([&](int n) { return TN(g.xm, n); }, E, nt);
+        if (uni(l.te_gu) == HQ3) stage8_wht([&](int n) { return TN(g.xm, n); }, E, nt);
+        else stage8([&](int n) { return TN(g.xm, n); }, E, nt);
         route(nt, il, l);
         gate_up<N>(nt, l);
         gsync(target, PH_GATEUP);

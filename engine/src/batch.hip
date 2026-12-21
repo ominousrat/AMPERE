@@ -209,7 +209,7 @@ __global__ void split_sum_k(const float * __restrict__ part, int sp, int n, int 
 }
 static float * g_part = nullptr; static size_t g_part_n = 0;
 
-#define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(Q8_0R) X(Q6_KR)
+#define BK_TYPES(X) X(F32) X(F16) X(BF16) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(Q8_0R) X(Q6_KR) X(HQ3)
 
 void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int rows, const float * X, int ldx, float * Y, int ldy, int n, float alpha,
           float beta) {
@@ -611,6 +611,24 @@ __global__ __launch_bounds__(1024) void argmax_rows_k(const float * __restrict__
 }
 void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, int n) { argmax_rows_k<<<n, 1024, 0, st>>>(x, ld, cols, out); }
 
+
+__global__ __launch_bounds__(256) void wht32_k(float * __restrict__ X, size_t nblk) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= nblk * 8) return;
+    const int sub = (int) (i & 7);
+    float4 * p = (float4 *) X + i;
+    float4 v = *p;
+    float a = v.x, b = v.y, c = v.z, d = v.w;
+    wht32_8(a, b, c, d, sub);
+    constexpr float inv = 0.1767766952966369f;   // 1 / sqrt(32)
+    *p = make_float4(a * inv, b * inv, c * inv, d * inv);
+}
+void wht32(hipStream_t st, float * X, int K, int n) {
+    if (n <= 0 || K <= 0) return;
+    const size_t nblk = (size_t) n * (size_t) (K >> 5);
+    const size_t nt = nblk * 8;
+    wht32_k<<<(unsigned) ((nt + 255) / 256), 256, 0, st>>>(X, nblk);
+}
 
 // ---------------------------------------------------------------- DFlash2 injection (prefill)
 __global__ __launch_bounds__(256) void rms_rows_k(const float * __restrict__ x, int ldx, const float * __restrict__ w, float * __restrict__ y,

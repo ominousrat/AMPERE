@@ -56,6 +56,8 @@ void argmax_rows(hipStream_t st, const float * x, int ld, int cols, int * out, i
 
 // y[t] = x[t] / rms(x[t]) * w   (n rows of E values)
 void rms_rows(hipStream_t st, const float * x, int ldx, const float * w, float * y, int ldy, int n, int E, float eps);
+// in-place orthonormal Walsh-Hadamard transform on every 32-element block of X[n][K]
+void wht32(hipStream_t st, float * X, int K, int n);
 // DFlash2 injection of n positions from pos0: per draft layer l, the k rows (rms norm per head, kn[l], NEOX rope over
 // the 128-value head) and v rows at kv[t][l * 512: k heads, then v heads] into the f16 rings kc[l] / vc[l] [ring][2][128]
 struct DfKV { const float * kn[5]; __half * kc[5], * vc[5]; };

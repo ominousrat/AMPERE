@@ -111,6 +111,7 @@ inline void deq_iq4_xs(const uint8_t * b, float * y, int n) {
     }
 }
 
+inline void deq_hq3(const uint8_t * b, float * y, int n);
 // one row of n values of GGUF type t
 inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
     switch (t) {
@@ -123,6 +124,7 @@ inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
         case 14: deq_q6_k(src, y, n); return;
         case 20: deq_iq4_nl(src, y, n); return;
         case 23: deq_iq4_xs(src, y, n); return;
+        case 123: deq_hq3(src, y, n); return;
         default: throw std::runtime_error("host dequant: unsupported ggml type " + std::to_string(t));
     }
 }
@@ -143,8 +145,128 @@ inline uint16_t f32_to_fp16(float f) {
     if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) ++out;
     return (uint16_t) out;
 }
-constexpr int Q8_0R = 108, Q6_KR = 114;
+constexpr int Q8_0R = 108, Q6_KR = 114, HQ3 = 123;
 inline size_t q6kr_row_bytes(int K) { return ((size_t) K / 256 * 210 + 15) / 16 * 16; }
+
+// Exact 3-bit Gaussian Lloyd-Max centroids scaled to int8 [-127..127]
+inline const int8_t * hq3_levels() {
+    static const int8_t t[8] = {-127, -79, -45, -14, 14, 45, 79, 127};
+    return t;
+}
+inline void wht32_inplace(float * a) {
+    for (int h = 1; h < 32; h <<= 1) {
+        for (int i = 0; i < 32; i += 2 * h) {
+            for (int j = i; j < i + h; ++j) {
+                const float u = a[j], v = a[j + h];
+                a[j] = u + v;
+                a[j + h] = u - v;
+            }
+        }
+    }
+    constexpr float inv = 0.1767766952966369f;   // 1 / sqrt(32)
+    for (int i = 0; i < 32; ++i) a[i] *= inv;
+}
+inline void wht32_row(float * x, int K) {
+    for (int i = 0; i < K; i += 32) wht32_inplace(x + i);
+}
+// HQ3: 104 bytes per 256 values (3.25 bpw) — orthonormal H32 rotation + 3-bit Lloyd-Max + 6-bit unsigned sub-scales
+inline void quant_hq3_row(const float * x, uint8_t * dst, int K) {
+    const int8_t * lev = hq3_levels();
+    static constexpr float lf[8] = {-127.f, -79.f, -45.f, -14.f, 14.f, 45.f, 79.f, 127.f};
+    auto pick = [](float v, float s) -> uint8_t {
+        const float t0 = 29.5f * s, t1 = 62.0f * s, t2 = 103.0f * s;
+        const float av = std::fabs(v);
+        int mag = (av >= t0) + (av >= t1) + (av >= t2);   // 0..3
+        return (uint8_t) (v < 0.f ? (3 - mag) : (4 + mag));
+    };
+    for (int sb = 0; sb < K / 256; ++sb, x += 256, dst += 104) {
+        float b[256], sc[8];
+        uint8_t q[256];
+        for (int j = 0; j < 8; ++j) {
+            float * bj = b + 32 * j;
+            memcpy(bj, x + 32 * j, 32 * sizeof(float));
+            wht32_inplace(bj);
+            float ss = 0.f;
+            for (int i = 0; i < 32; ++i) ss += bj[i] * bj[i];
+            float s = std::sqrt(ss * (1.0f / 32.0f) + 1e-24f) * (2.1519f / 127.0f);
+            for (int it = 0; it < 2; ++it) {
+                float num = 0.f, den = 0.f;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t c = pick(bj[i], s);
+                    const float l = lf[c];
+                    num += bj[i] * l;
+                    den += l * l;
+                }
+                s = den > 0.f ? std::max(0.f, num / den) : 0.f;
+            }
+            sc[j] = s;
+        }
+        float mx = 0.f;
+        for (int j = 0; j < 8; ++j) mx = std::max(mx, sc[j]);
+        const uint16_t dh = f32_to_fp16(mx * (1.0f / 63.0f));
+        const float df = fp16_to_f32(dh), idf = df > 0.f ? 1.0f / df : 0.f;
+        uint16_t sh = 0;
+        uint32_t sl = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t ls = (uint32_t) std::max(0, std::min(63, (int) std::lrint(sc[j] * idf)));
+            sl |= (ls & 0xfu) << (4 * j);
+            sh |= (uint16_t) (((ls >> 4) & 3u) << (2 * j));
+            const float sj = df * (float) ls;
+            const float * bj = b + 32 * j;
+            uint8_t * qj = q + 32 * j;
+            for (int i = 0; i < 32; ++i) qj[i] = pick(bj[i], sj);
+        }
+        memcpy(dst, &dh, 2);
+        memcpy(dst + 2, &sh, 2);
+        memcpy(dst + 4, &sl, 4);
+        // 8 sub-blocks of 32 -> 4 chunks of 24 bytes (each 32-value half = 3 uint32_t: a, b, c)
+        for (int h = 0; h < 8; ++h) {
+            const uint8_t * qh = q + 32 * h;
+            uint32_t a = 0, bv = 0, c = 0;
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t q0 = qh[0 + j], q1 = qh[4 + j], q2 = qh[8 + j], q3 = qh[12 + j];
+                const uint32_t q4 = qh[16 + j], q5 = qh[20 + j], q6 = qh[24 + j], q7 = qh[28 + j];
+                const int s = 8 * j;
+                a |= (q0 | (q1 << 3) | ((q6 & 3u) << 6)) << s;
+                bv |= (q2 | (q3 << 3) | ((q7 & 3u) << 6)) << s;
+                c |= (q4 | (q5 << 3) | (((q6 >> 2) & 1u) << 6) | (((q7 >> 2) & 1u) << 7)) << s;
+            }
+            memcpy(dst + 8 + 12 * h, &a, 4);
+            memcpy(dst + 12 + 12 * h, &bv, 4);
+            memcpy(dst + 16 + 12 * h, &c, 4);
+        }
+    }
+    (void) lev;
+}
+inline void deq_hq3(const uint8_t * b, float * y, int n) {
+    const int8_t * lev = hq3_levels();
+    for (int sb = 0; sb < n / 256; ++sb, b += 104, y += 256) {
+        const float d = rd16(b);
+        uint16_t sh; uint32_t sl;
+        memcpy(&sh, b + 2, 2); memcpy(&sl, b + 4, 4);
+        for (int h = 0; h < 8; ++h) {
+            const uint32_t ls = ((sl >> (4 * h)) & 0xfu) | (((sh >> (2 * h)) & 3u) << 4);
+            const float sc = d * (float) ls;
+            uint32_t a, bv, c;
+            memcpy(&a, b + 8 + 12 * h, 4);
+            memcpy(&bv, b + 12 + 12 * h, 4);
+            memcpy(&c, b + 16 + 12 * h, 4);
+            float * yh = y + 32 * h;
+            for (int j = 0; j < 4; ++j) {
+                const int s = 8 * j;
+                const uint32_t aj = (a >> s) & 0xffu, bj = (bv >> s) & 0xffu, cj = (c >> s) & 0xffu;
+                yh[0 + j]  = sc * lev[aj & 7u];
+                yh[4 + j]  = sc * lev[(aj >> 3) & 7u];
+                yh[8 + j]  = sc * lev[bj & 7u];
+                yh[12 + j] = sc * lev[(bj >> 3) & 7u];
+                yh[16 + j] = sc * lev[cj & 7u];
+                yh[20 + j] = sc * lev[(cj >> 3) & 7u];
+                yh[24 + j] = sc * lev[((aj >> 6) & 3u) | (((cj >> 6) & 1u) << 2)];
+                yh[28 + j] = sc * lev[((bj >> 6) & 3u) | (((cj >> 7) & 1u) << 2)];
+            }
+        }
+    }
+}
 
 // Q8_0 row -> Q8_0R row (per 256 values: 8 f16 scales, then the 256 int8 values)
 inline void repack_q8_0_row(const uint8_t * src, uint8_t * dst, int K) {
@@ -333,6 +455,147 @@ inline void quant_qk_row(const float * x, const float * imp, uint8_t * dst, int 
 }
 inline void quant_q4_k_row(const float * x, const float * imp, uint8_t * dst, int K) { quant_qk_row<4>(x, imp, dst, K); }
 inline void quant_q5_k_row(const float * x, const float * imp, uint8_t * dst, int K) { quant_qk_row<5>(x, imp, dst, K); }
+
+// Per-32-element Hessian in the H32 domain for LDLQ-HQ3 compression (built once per expert from imatrix).
+struct Hq3BlockH {
+    float He[32][32];
+    float Ur[32][32];   // upper-triangular Cholesky factor rows divided by diagonal (m > k)
+    float inv_h0;
+    float sw;           // sum of raw importance weights in this 32-element block
+};
+inline void hq3_build_hess(const float * db_in, Hq3BlockH & out) {
+    double db[32], sum_raw = 0.0;
+    for (int i = 0; i < 32; ++i) { db[i] = std::max((double) db_in[i], 1e-12); sum_raw += db[i]; }
+    const double inv_mean = 32.0 / sum_raw;
+    double wd[32];
+    for (int i = 0; i < 32; ++i) wd[i] = db[i] * inv_mean;
+    for (int h = 1; h < 32; h <<= 1)
+        for (int i = 0; i < 32; i += 2 * h)
+            for (int j = i; j < i + h; ++j) {
+                const double u = wd[j], v = wd[j + h];
+                wd[j] = u + v; wd[j + h] = u - v;
+            }
+    double Hd[32][32];
+    for (int i = 0; i < 32; ++i) {
+        for (int j = 0; j < 32; ++j) {
+            const double val = wd[i ^ j] * (1.0 / 32.0);
+            out.He[i][j] = (float) val;
+            Hd[i][j] = val;
+        }
+        Hd[i][i] += 1e-3;
+    }
+    double L[32][32] = {};
+    for (int i = 0; i < 32; ++i) {
+        for (int j = 0; j < i; ++j) {
+            double s = Hd[i][j];
+            for (int p = 0; p < j; ++p) s -= L[i][p] * L[j][p];
+            L[i][j] = s / L[j][j];
+        }
+        double s = Hd[i][i];
+        for (int p = 0; p < i; ++p) s -= L[i][p] * L[i][p];
+        L[i][i] = std::sqrt(std::max(s, 1e-12));
+    }
+    for (int k = 0; k < 32; ++k) {
+        const double invd = 1.0 / L[k][k];
+        for (int m = 0; m < 32; ++m) out.Ur[k][m] = m > k ? (float) (L[m][k] * invd) : 0.f;
+    }
+    out.inv_h0 = 1.0f;
+    out.sw = (float) sum_raw;
+}
+
+// HQ3 with per-expert imatrix LDLQ error feedback in H32 domain + 1 coordinate-descent polish pass.
+inline void quant_hq3_row_ldlq(const float * x, const float * imp, const Hq3BlockH * hb, uint8_t * dst, int K) {
+    if (!imp || !hb) { quant_hq3_row(x, dst, K); return; }
+    static constexpr float lf[8] = {-127.f, -79.f, -45.f, -14.f, 14.f, 45.f, 79.f, 127.f};
+    auto pick = [](float v, float s) -> uint8_t {
+        const float t0 = 29.5f * s, t1 = 62.0f * s, t2 = 103.0f * s;
+        const float av = std::fabs(v);
+        int mag = (av >= t0) + (av >= t1) + (av >= t2);
+        return (uint8_t) (v < 0.f ? (3 - mag) : (4 + mag));
+    };
+    for (int sb = 0; sb < K / 256; ++sb, x += 256, imp += 256, hb += 8, dst += 104) {
+        float u_all[256], sc[8], sw[8];
+        uint8_t q[256];
+        // Pass 1: LDLQ per sub-block + db-weighted optimal scale refit
+        for (int j = 0; j < 8; ++j) {
+            const float * wb = x + 32 * j;
+            const float * db = imp + 32 * j;
+            const Hq3BlockH & H = hb[j];
+            float * u = u_all + 32 * j;
+            memcpy(u, wb, 32 * sizeof(float));
+            wht32_inplace(u);
+            float ss = 0.f;
+            for (int i = 0; i < 32; ++i) ss += u[i] * u[i];
+            const float s = std::sqrt(ss * (1.0f / 32.0f) + 1e-24f) * (2.1519f / 127.0f);
+            float e[32], qh[32];
+            for (int k = 31; k >= 0; --k) {
+                float corr = 0.f;
+                for (int m = k + 1; m < 32; ++m) corr += H.Ur[k][m] * e[m];
+                const uint8_t c = pick(u[k] - corr, s);
+                qh[k] = lf[c];
+                e[k] = s * qh[k] - u[k];
+            }
+            wht32_inplace(qh);
+            float num = 0.f, den = 0.f;
+            for (int i = 0; i < 32; ++i) {
+                const float w = std::max(db[i], 1e-12f);
+                num += wb[i] * qh[i] * w;
+                den += qh[i] * qh[i] * w;
+            }
+            sc[j] = den > 0.f ? std::max(0.f, num / den) : 0.f;
+            sw[j] = H.sw;
+        }
+        uint8_t Ls[8];
+        const float d = q4k_detail::fit_pos(sc, sw, 8, 63, Ls);
+        const uint16_t dh = f32_to_fp16(d);
+        const float df = fp16_to_f32(dh);
+        uint16_t sh = 0;
+        uint32_t sl = 0;
+        // Pass 2: LDLQ with quantized scales + 1 coordinate-descent polish pass
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t ls = Ls[j];
+            sl |= (ls & 0xfu) << (4 * j);
+            sh |= (uint16_t) (((ls >> 4) & 3u) << (2 * j));
+            const float sj = df * (float) ls;
+            const float * u = u_all + 32 * j;
+            const Hq3BlockH & H = hb[j];
+            uint8_t * qj = q + 32 * j;
+            float e[32];
+            for (int k = 31; k >= 0; --k) {
+                float corr = 0.f;
+                for (int m = k + 1; m < 32; ++m) corr += H.Ur[k][m] * e[m];
+                const uint8_t c = pick(u[k] - corr, sj);
+                qj[k] = c;
+                e[k] = sj * lf[c] - u[k];
+            }
+            for (int k = 0; k < 32; ++k) {
+                float g = 0.f;
+                for (int m = 0; m < 32; ++m) g += H.He[k][m] * e[m];
+                const uint8_t c = pick((u[k] + e[k]) - g * H.inv_h0, sj);
+                qj[k] = c;
+                e[k] = sj * lf[c] - u[k];
+            }
+        }
+        memcpy(dst, &dh, 2);
+        memcpy(dst + 2, &sh, 2);
+        memcpy(dst + 4, &sl, 4);
+        for (int h = 0; h < 8; ++h) {
+            const uint8_t * qh = q + 32 * h;
+            uint32_t a = 0, bv = 0, c = 0;
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t q0 = qh[0 + j], q1 = qh[4 + j], q2 = qh[8 + j], q3 = qh[12 + j];
+                const uint32_t q4 = qh[16 + j], q5 = qh[20 + j], q6 = qh[24 + j], q7 = qh[28 + j];
+                const int s = 8 * j;
+                a |= (q0 | (q1 << 3) | ((q6 & 3u) << 6)) << s;
+                bv |= (q2 | (q3 << 3) | ((q7 & 3u) << 6)) << s;
+                c |= (q4 | (q5 << 3) | (((q6 >> 2) & 1u) << 6) | (((q7 >> 2) & 1u) << 7)) << s;
+            }
+            memcpy(dst + 8 + 12 * h, &a, 4);
+            memcpy(dst + 12 + 12 * h, &bv, 4);
+            memcpy(dst + 16 + 12 * h, &c, 4);
+        }
+    }
+}
 
 // the layout a dense GGUF matrix gets on the device: Q8_0 -> Q8_0R, Q6_K -> Q6_KR, F32 / BF16 / F16 -> Q8_0R (lossy:
 // int8 per 32 values; the kernels quantize the inputs to int8 anyway); other types unchanged. Returns the new type.

@@ -182,6 +182,24 @@ struct ae_engine {
         HC(hipMalloc(&m.d, out.size())); dev_allocs.push_back(m.d); dev_bytes += out.size();
         HC(hipMemcpy(m.d, out.data(), out.size(), hipMemcpyHostToDevice));
     }
+    // rotate a matrix's rows by orthonormal H32 per 32-value block and upload as Q8_0R (matches HQ3 activation staging)
+    Mat mat_wht32(const std::string & name) {
+        const gguf::Tensor & t = f.need(name);
+        Mat m; m.type = k::Q8_0R; m.K = (int) t.ne[0]; m.rows = (int) t.nrows();
+        if (m.K % 256 != 0) throw std::runtime_error("mat_wht32: K not multiple of 256 for " + name);
+        const size_t rb_src = gguf::row_bytes(t.type, m.K), rb_dst = (size_t) m.K / 256 * 272;
+        m.rb = rb_dst;
+        std::vector<uint8_t> out((size_t) m.rows * rb_dst);
+        std::vector<float> x(m.K);
+        for (int r = 0; r < m.rows; ++r) {
+            hq::deq_row(t.type, t.data + (size_t) r * rb_src, x.data(), m.K);
+            hq::wht32_row(x.data(), m.K);
+            hq::quant_q8_0r_row(x.data(), out.data() + (size_t) r * rb_dst, m.K);
+        }
+        HC(hipMalloc(&m.d, out.size())); dev_allocs.push_back(m.d); dev_bytes += out.size();
+        HC(hipMemcpy(m.d, out.data(), out.size(), hipMemcpyHostToDevice));
+        return m;
+    }
     MatG matg(std::initializer_list<std::string> names) {
         MatG g; std::vector<std::string> run; int rt = -1;
         auto flush = [&]() {
@@ -209,6 +227,7 @@ struct ae_engine {
     void load(const std::string & path, int ctx_, double reserve_gib);
     void validate_types();
     void requant(const std::string & path);
+    void requant_experts(const std::string & path);
     void gtt_check(size_t pin_bytes);
     void place_experts(double reserve_gib);
     // adaptive expert cache (megakernel path): VRAM slots + pinned slots, moves applied between steps
@@ -592,6 +611,155 @@ void ae_engine::requant(const std::string & path) {
             cached ? ", from the cache" : "");
 }
 
+// ------------------------------------------------------------------ load-time HQ3 expert compression (exp/hq3-experts)
+// Orthonormal H32 rotation + 3-bit Gaussian Lloyd-Max + 6-bit unsigned sub-scales (104 B / 256 values = 3.25 bpw).
+// Shrinks UD-IQ4_XS routed experts 16.25 -> 12.19 GiB so all 10,240 experts fit in VRAM with zero PCIe misses.
+// Controlled by AE_EXP_QUANT (default: "hq3"; "off" disables), AE_EXP_SKIP (comma-separated tensor-name substrings,
+// e.g. "down" or "blk.0.,blk.39."), and AE_EXP_NO_IMATRIX=1 (disable per-expert imatrix LDLQ).
+void ae_engine::requant_experts(const std::string & path) {
+    const char * ev = getenv("AE_EXP_QUANT");
+    const std::string mode = ev && *ev ? ev : "hq3";
+    if (mode == "off" || mode == "0" || mode == "none") return;
+    if (mode != "hq3") throw std::runtime_error("AE_EXP_QUANT=" + mode + ": supported values are hq3, off");
+    std::vector<std::string> skips;
+    if (const char * sk = getenv("AE_EXP_SKIP"))
+        for (std::string x = sk; !x.empty();) {
+            const auto c = x.find(','); const std::string p = x.substr(0, c);
+            if (!p.empty()) skips.push_back(p);
+            x = c == std::string::npos ? "" : x.substr(c + 1);
+        }
+    const char * home = getenv("HOME");
+    const std::string stem = model_stem(path);
+    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : std::string(home ? home : ".") + "/models-ampere/" + stem + ".imatrix.gguf";
+    struct stat ist;
+    const bool no_im = getenv("AE_EXP_NO_IMATRIX") && atoi(getenv("AE_EXP_NO_IMATRIX")) != 0;
+    const bool have_im = !no_im && stat(im.c_str(), &ist) == 0;
+    std::vector<gguf::Tensor *> todo;
+    size_t before = 0, after = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        for (const char * kind : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            const std::string nm = p + kind;
+            bool skip = false;
+            for (const auto & x : skips) if (nm.find(x) != std::string::npos) skip = true;
+            if (skip) continue;
+            auto it = f.tensors.find(nm);
+            if (it == f.tensors.end()) continue;
+            gguf::Tensor & t = it->second;
+            if (!hq::deq_supported(t.type) || t.ne[0] % 256 != 0) continue;
+            todo.push_back(&t);
+            before += t.nbytes;
+            after += (size_t) t.nrows() * (t.ne[0] / 256) * 104;
+        }
+    }
+    if (todo.empty()) return;
+    uint64_t key = 1469598103934665603ull;
+    file_id(path, key);
+    if (have_im) file_id(im, key);
+    std::string ver = (have_im ? "hq3-v2-ldlq|" : "hq3-v1|") + std::to_string(todo.size());
+    for (const auto & x : skips) ver += "|" + x;
+    for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
+    char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
+    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere", cpath = dir + "/" + stem + "-exps-hq3-" + kh + ".bin";
+    std::vector<uint64_t> off(todo.size()), len(todo.size());
+    uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
+    for (size_t i = 0; i < todo.size(); ++i) {
+        len[i] = (uint64_t) todo[i]->nrows() * (todo[i]->ne[0] / 256) * 104;
+        off[i] = pos; pos = (pos + len[i] + 4095) / 4096 * 4096;
+    }
+    const uint64_t total = pos;
+    auto map_cache = [&]() -> const uint8_t * {
+        const int fd = ::open(cpath.c_str(), O_RDONLY);
+        if (fd < 0) return nullptr;
+        struct stat st; fstat(fd, &st);
+        if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
+        void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) return nullptr;
+        const uint8_t * b = (const uint8_t *) p;
+        uint32_t ver_, n_; uint64_t key_;
+        memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
+        bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
+        for (size_t i = 0; ok && i < todo.size(); ++i) {
+            uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
+            ok = o == off[i] && l == len[i];
+        }
+        if (!ok) { munmap(p, total); return nullptr; }
+        f.maps.push_back({p, total});
+        return b;
+    };
+    const double t0 = now();
+    const uint8_t * cb = map_cache();
+    const bool cached = cb != nullptr;
+    if (!cached) {
+        gguf::File I;
+        if (have_im) I.open_split(im);
+        mkdir(dir.c_str(), 0755);
+        const std::string tmp = cpath + ".tmp";
+        FILE * fo = fopen(tmp.c_str(), "wb");
+        if (!fo) throw std::runtime_error("HQ3 expert compression: cannot write " + tmp);
+        std::vector<uint8_t> hdr(off[0], 0);
+        memcpy(hdr.data(), "AERQ", 4); const uint32_t v1 = 1, n = (uint32_t) todo.size();
+        memcpy(hdr.data() + 4, &v1, 4); memcpy(hdr.data() + 8, &key, 8); memcpy(hdr.data() + 16, &n, 4);
+        for (size_t i = 0; i < todo.size(); ++i) { memcpy(hdr.data() + 24 + 16 * i, &off[i], 8); memcpy(hdr.data() + 32 + 16 * i, &len[i], 8); }
+        bool ok = fwrite(hdr.data(), 1, hdr.size(), fo) == hdr.size();
+        const int nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        int n_ldlq = 0;
+        for (size_t i = 0; ok && i < todo.size(); ++i) {
+            const gguf::Tensor & t = *todo[i];
+            const int K = (int) t.ne[0];
+            const int64_t R_exp = t.ne[1], n_exp = t.ne[2];
+            const size_t rbs = gguf::row_bytes(t.type, K), rbd = (size_t) K / 256 * 104;
+            const gguf::Tensor * s2 = nullptr, * ct = nullptr;
+            if (have_im && n_exp > 0) {
+                const auto * ts2 = I.get(t.name + ".in_sum2");
+                const auto * tct = I.get(t.name + ".counts");
+                if (ts2 && tct && ts2->type == gguf::F32 && tct->type == gguf::F32 &&
+                    ts2->ne[0] == K && ts2->ne[1] == n_exp && tct->ne[0] * tct->ne[1] == n_exp) {
+                    s2 = ts2; ct = tct; ++n_ldlq;
+                }
+            }
+            std::vector<uint8_t> out((size_t) t.nrows() * rbd);
+            std::atomic<int64_t> next{0};
+            auto work = [&]() {
+                std::vector<float> x(K), imp(K);
+                std::vector<hq::Hq3BlockH> hb(K / 32);
+                for (int64_t e; (e = next.fetch_add(1)) < n_exp;) {
+                    const bool use_im = s2 && ct && ((const float *) ct->data)[e] > 0.f;
+                    if (use_im) {
+                        const float inv_c = 1.0f / ((const float *) ct->data)[e];
+                        const float * s2e = (const float *) s2->data + (size_t) e * K;
+                        for (int k = 0; k < K; ++k) imp[k] = s2e[k] * inv_c;
+                        for (int b = 0; b < K / 32; ++b) hq::hq3_build_hess(imp.data() + 32 * b, hb[b]);
+                    }
+                    const int64_t rbase = e * R_exp;
+                    for (int64_t r = 0; r < R_exp; ++r) {
+                        const int64_t gr = rbase + r;
+                        hq::deq_row(t.type, t.data + gr * rbs, x.data(), K);
+                        if (use_im) hq::quant_hq3_row_ldlq(x.data(), imp.data(), hb.data(), out.data() + gr * rbd, K);
+                        else hq::quant_hq3_row(x.data(), out.data() + gr * rbd, K);
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int k = 0; k < nth; ++k) th.emplace_back(work);
+            for (auto & x : th) x.join();
+            const long pad = (long) (i + 1 < todo.size() ? off[i + 1] : total) - (long) (off[i] + len[i]);
+            ok = fwrite(out.data(), 1, out.size(), fo) == out.size();
+            if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
+        }
+        ok = (fclose(fo) == 0) && ok;
+        if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("HQ3 expert compression: writing " + cpath + " failed"); }
+        fprintf(stderr, "ae: compressed %zu expert tensors to HQ3%s (%d with per-expert imatrix LDLQ) in %.1fs\n",
+                todo.size(), have_im ? "-LDLQ" : "", n_ldlq, now() - t0);
+        cb = map_cache();
+        if (!cb) throw std::runtime_error("HQ3 expert compression: cannot map " + cpath);
+    }
+    for (size_t i = 0; i < todo.size(); ++i) { todo[i]->type = (uint32_t) hq::HQ3; todo[i]->data = cb + off[i]; todo[i]->nbytes = len[i]; }
+    fprintf(stderr, "ae: routed experts as HQ3%s (H32 + 3-bit Lloyd-Max): %zu tensors, %.2f -> %.2f GiB%s (AE_EXP_QUANT=off disables)\n",
+            have_im ? "-LDLQ" : "", todo.size(), before / 1073741824.0, after / 1073741824.0, cached ? ", from the cache" : "");
+}
+
 void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     model_path = path;
     const double t0 = now();
@@ -620,6 +788,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     if (n_embd != 2048 || hc != 4 || ssm_dk != 128 || head_dim != 256 || n_ff_exp != 512 || ple_heads * ple_dim != n_embd)
         throw std::runtime_error("unexpected qwen4exp shape: the engine is specialised for Qwen4-35B-A3B");
     requant(path);
+    requant_experts(path);
     ctx = ctx_;
     auto kvt = [](const char * env) {
         const char * v = getenv(env);
@@ -664,7 +833,11 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
             l.kc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_k)); l.vc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_v));
         }
         l.router = mat({p + "ffn_gate_inp.weight", p + "ffn_gate_inp_shexp.weight"});
-        l.sh_gate = mat({p + "ffn_gate_shexp.weight"}); l.sh_up = mat({p + "ffn_up_shexp.weight"}); l.sh_down = mat({p + "ffn_down_shexp.weight"});
+        const bool gu_hq3 = f.need(p + "ffn_gate_exps.weight").type == (uint32_t) k::HQ3;
+        const bool d_hq3 = f.need(p + "ffn_down_exps.weight").type == (uint32_t) k::HQ3;
+        l.sh_gate = gu_hq3 ? mat_wht32(p + "ffn_gate_shexp.weight") : mat({p + "ffn_gate_shexp.weight"});
+        l.sh_up = gu_hq3 ? mat_wht32(p + "ffn_up_shexp.weight") : mat({p + "ffn_up_shexp.weight"});
+        l.sh_down = d_hq3 ? mat_wht32(p + "ffn_down_shexp.weight") : mat({p + "ffn_down_shexp.weight"});
         if (l.ple) {
             l.ple_kv = mat({p + "ple_key.weight", p + "ple_value.weight"});
             l.ple_nk = f32(p + "ple_norm_key.weight"); l.ple_nq = f32(p + "ple_norm_query.weight"); l.ple_nc = f32(p + "ple_norm_conv.weight");
@@ -727,8 +900,8 @@ void ae_engine::validate_types() {
         if (l.recr) { for (int i = 0; i < l.qkvz_ba.n; ++i) chk("qkvz_ba", il, l.qkvz_ba.m[i].type, dense); chk("ssm_out", il, l.ssm_out.type, dense); }
         else { for (int i = 0; i < l.wqkv.n; ++i) chk("wqkv", il, l.wqkv.m[i].type, dense); chk("attn_output", il, l.wo.type, dense); }
         chk("router", il, l.router.type, dense);
-        chk("ffn_gate_up_exps", il, l.te_gu, {k::Q4_K, k::Q5_K, k::IQ4_XS});
-        chk("ffn_down_exps", il, l.te_d, {k::Q4_K, k::Q5_K, k::IQ4_XS});
+        chk("ffn_gate_up_exps", il, l.te_gu, {k::Q4_K, k::Q5_K, k::IQ4_XS, k::HQ3});
+        chk("ffn_down_exps", il, l.te_d, {k::Q4_K, k::Q5_K, k::IQ4_XS, k::HQ3});
         chk("ffn_gate_shexp", il, l.sh_gate.type, dense);
         if (l.sh_up.type != l.sh_gate.type) bad += " ffn_up_shexp/ffn_gate_shexp types differ@" + std::to_string(il);
         chk("ffn_down_shexp", il, l.sh_down.type, {k::Q8_0R, k::Q5_K, k::Q6_KR, k::Q4_K});
@@ -817,7 +990,7 @@ void ae_engine::place_experts(double reserve_gib) {
         return (a % n_expert) < (b % n_expert);
     });
     x_on = getenv("AE_CACHE") == nullptr || atoi(getenv("AE_CACHE")) != 0;
-    const long spare = x_on ? std::min<long>(nh / 4, getenv("AE_CACHE_SPARE") ? atol(getenv("AE_CACHE_SPARE")) : 128) : 0;
+    const long spare = (x_on && nh < (long) n_layer * n_expert) ? std::min<long>(nh / 4, getenv("AE_CACHE_SPARE") ? atol(getenv("AE_CACHE_SPARE")) : 128) : 0;
     if (getenv("AE_CACHE_INFLIGHT")) x_inflight = atoi(getenv("AE_CACHE_INFLIGHT"));
     if (getenv("AE_CACHE_DECAY")) x_decay = (float) atof(getenv("AE_CACHE_DECAY"));
     if (getenv("AE_CACHE_HYST")) x_hyst = (float) atof(getenv("AE_CACHE_HYST"));
@@ -1803,13 +1976,16 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
         if (wstat_on) wstat_add(il, n);
         bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
         P(5);
+        if (l.te_gu == k::HQ3) bk::wht32(st, b_xm, E, n);
         bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper);
         bk::swiglu(st, b_gu, b_act, n_ff_exp, n * n_used);
+        if (l.te_d == k::HQ3) bk::wht32(st, b_act, n_ff_exp, n * n_used);
         bk::gemm_moe(st, l.te_d, l.dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper);
         P(1);
         G(l.sh_gate, b_xm, E, b_shgu, 2 * n_ff_sh, n);
         G(l.sh_up, b_xm, E, b_shgu + n_ff_sh, 2 * n_ff_sh, n);
         bk::swiglu(st, b_shgu, b_shact, n_ff_sh, n);
+        if (l.te_d == k::HQ3) bk::wht32(st, b_shact, n_ff_sh, n);
         G(l.sh_down, b_shact, n_ff_sh, b_sh, E, n);
         bk::moe_combine(st, b_dn, b_sh, b_w, b_ffn, E, n_used, n);
         add = b_ffn; inj = b_lif + hc_lo;
