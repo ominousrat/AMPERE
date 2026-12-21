@@ -1,0 +1,71 @@
+# ADR-0005: Wide draft verification on the batched path, HybridDraft recovery, prompt checkpoint pool
+
+Status: ACCEPTED (2026-12-21). Extends ADR-0004. Measured on RX 9060 XT `[verified 2026-12-21]`, see Results.
+
+## Context
+- Code edits were not faster than normal code with `HybridDraft` (DFlash2 + n-gram). Two causes:
+  - **No recovery in `HybridDraft`.** With `prior=0.85`, `alpha=0.20`, `min_p=0.70`, one rejected n-gram draft drops `p[4]` to 0.68. Nothing ever raised it again, so n-gram drafts of that length stayed off for the session. An edit benchmark showed 52 draft launches with HybridDraft against 51 for pure DFlash2 `[from owner's analysis]`.
+  - **Narrow verification.** The megakernel verifies at most `mk::TMAX = 4` tokens per launch. Skipping the 1.5 ms draft launch on a verbatim span saves only about 9%. Big edit speedups in llama.cpp come from verifying 8–16 copied tokens in one pass.
+- The prompt cache kept one recurrent-state checkpoint per slot (the previous prompt minus its last token). The 30 GDN layers cannot rewind. So editing an earlier message, or starting another chat with the same system prompt, re-prefilled from token 0.
+
+## Decision
+
+### 1. HybridDraft recovery (`ampere/native/draft.py`)
+- Below `min_p`, an n-gram match is passed over but counted, and every `probe`-th one (default 6) is still tried. One fully accepted probe lifts 0.68 to 0.744, back over `min_p`.
+- Matches of length 3 are allowed with their own prior (0.6, below `min_p`), so they are only probed until they prove themselves.
+- Draft length: the DFlash2 block length (3), or longer when the engine verifies wide and the measured launch costs make it pay (`best_draft_len` over `LaunchCost`).
+
+### 2. Wide verification on the batched path (`engine/src/engine.hip`, `AE_WIDE_VERIFY`, default 16)
+- Verifies of 5..16 tokens go through `batch()` on a **separate 16-row arena** (`BatchArena wa`, swapped into the batch members for the call).
+- `ov_revert()` is skipped, so the idle-arena overlay expert cache (ADR-0004 §2) in the big arena stays live. Reusing the prefill arena would evict 574–1148 overlay experts on every verify.
+- **Rollback.** `batch()` reads ring slot `s` and writes `s+1`, leaving `s` intact. When only `m < n` tokens stand, `accept(m)` rewinds history and slot to `s` and replays the kept prefix:
+  - `AE_WIDE_REPLAY=mega` (default): megakernel launches of up to 4 tokens, no head.
+  - `AE_WIDE_REPLAY=batch`: one batched pass.
+  - Replaying costs one extra pass. Storing per-token recurrent snapshots would avoid that, but costs about 63 MiB of VRAM per token for 16 tokens.
+- **DFlash2.** `df_catch_up()` first injects the feature-ring positions that n-gram steps left out of the draft KV. Then the batched pass injects its own positions, with no hole between them.
+- **No new device code**: the batch kernels already run at small n in prefill tails, and the replay is the ordinary decode launch.
+- **Cost**: about 25 MiB of VRAM for the second arena and its 16 logit rows, roughly 15 experts.
+- **Numerics**: batched rows use f16 operands (KL 1e-4..2e-3 against the megakernel, accepted in ADR-0003). Greedy output can differ from the megakernel path on near-ties.
+- `ae_verify_max` now reports 16, and `ae_wide_stats` adds counters. `AE_WIDE_VERIFY=0` restores the old engine. CLI: `--wide-verify N`.
+
+### 3. Prompt checkpoint pool (`ampere/native/gen.py`, engine `ae_state_save/load/drop` ids 0..4095)
+- Each generator keeps up to `n_ckpt` (default 4, `--prompt-ckpts`) recurrent-state checkpoints in host RAM (about 63 MiB each), with LRU eviction.
+- **Where checkpoints are saved**:
+  - before each prompt's last token, as before;
+  - during prefill, before message starts (`<|im_start|>`): the first one after the system prompt and the last two. Each must be at least 32 tokens after the reuse point.
+- **Validity.** Attention KV is positional and not copied. `Generator.kv` tracks which token each KV position holds; it is truncated where a write diverges. A checkpoint is used only while `kv` starts with its tokens, and stale ones are dropped.
+- Slot selection for `--users N` (`reusable_prefix`) sees the whole pool.
+- An older engine library (fixed table of 8) falls back to one checkpoint per slot.
+
+## Not done
+- **Prompt cache on disk across restarts.** It would need the attention KV too (up to GiBs at long context).
+- **Draft KV after deep rewinds.** After a rewind more than about 2048 positions back, the DFlash2 draft KV window may hold later positions. This lowers draft acceptance only, never output.
+
+## Verification plan (owner or an unblocked agent run)
+1. `python3 -m unittest discover -s tests -t .` (89 pass `[verified 2026-12-21]`).
+2. Run `bench_wide.py` (session scratchpad, copied to `tools/bench_wide.py`) once per configuration, each in its own `systemd-run --user --scope -p MemoryMax=22G -p MemorySwapMax=0`:
+   - `AE_WIDE_VERIFY=0`
+   - `AE_WIDE_VERIFY=16`
+   - `AE_WIDE_VERIFY=16 AE_WIDE_REPLAY=batch`
+
+   Compare edit t/s, normal-prompt t/s (no regression against 131 t/s class), `launch cost ms by n`, and the cache runs' `cached` counts.
+3. Set `WIDE_COST_GUESS` in `draft.py` to the measured relative cost.
+
+## Results `[verified 2026-12-21]`
+Setup: `tools/bench_wide.py`, RX 9060 XT, IQ4_XS + DFlash2 Q8_0, ctx 8192, ubatch 2048, K q8_0 / V q4_0, reserve 0.5, greedy, reasoning off. Logs and JSON are in `bench/wide_*`.
+
+| Prompt | `AE_WIDE_VERIFY=0` | `=16` (replay mega, default) | `=16`, `AE_WIDE_REPLAY=batch` |
+|---|---|---|---|
+| Code edit (410 tokens, mostly copied), 1st / 2nd run | 248.0 / 234.9 t/s | **308.7 / 297.2 t/s** | 299.9 / 269.1 t/s |
+| Normal code (256 tokens) | 164.2 | 188.0 | 193.6 |
+| Prose (192 tokens) | 143.7 | 143.8 | 143.9 |
+
+- **Output is identical** in all three configurations, for all four texts.
+- Normal prompts made no wide verifies once the cost guess was right, so the normal-code spread is run-to-run noise in the 4-token launch (14.6–16.3 ms). The first wide16 run, with the old 2.6 guess, made 2 wasted wide verifies on normal code.
+- **Wide launch cost**: 41 ms for 14 tokens, 46 ms for 15, 50 ms for 16, against 9.2 ms for 1 and 14.8 ms for 4. `WIDE_COST_GUESS` was set to 4.8 from these.
+- **Replay**: mega replay (the default) beat batch replay, 31–67 ms per replay against 48–78 ms.
+- **Prompt cache.**
+  - A new chat with the same system prompt reused 299 tokens.
+  - In the "edited last message" case the benchmark ran chat B on the same single slot first, which overwrote the KV after position 299, so only 299 was reusable. The validity check correctly refused the stale 364 checkpoint.
+  - Bug found and fixed: boundary spacing was counted from the live history (which cannot rewind) instead of the last checkpoint.
+- **Measurement caveat.** `ae_draft_stats` launches include the injection-only catch-up launches (at most 4 positions each) after n-gram steps. On the megakernel-only path, a sync after 48 n-gram tokens costs about 12 such launches, which eats most of the skipped draft launches. Follow-up: inject more positions per catch-up launch.

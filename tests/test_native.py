@@ -639,3 +639,226 @@ class TestHybridDraft(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         h.feedback(2, 2)
         self.assertEqual(h.since_sync, 0)
+
+
+class FakePoolEngine:
+    """One slot with a real engine's cache semantics: the recurrent state is the token sequence (`seq`), checkpoints copy
+    it (ids up to 4096), the attention KV is a positional array the state does not own. A load whose prefix KV was
+    overwritten since the save gives wrong tokens (the hazard Generator.kv guards against)."""
+    n_ctx = 512; n_vocab = 64; verify_max = 1; ckpt_ids = 4096
+
+    def __init__(self):
+        self.seq, self.kvm, self.ckpts, self.dropped, self.corrupt = [], [], {}, [], False
+        self.saves = self.loads = 0
+
+    def _feed(self, t):
+        pos = len(self.seq)
+        del self.kvm[pos:pos + 1]; self.kvm.insert(pos, int(t))
+        self.seq.append(int(t))
+
+    def _next(self):
+        h = 0
+        for i, t in enumerate(self.seq):
+            h = (h * 31 + t + i) % 50
+        return 10 + h + (1 if self.corrupt else 0)
+
+    def step(self, t, want=True):
+        self._feed(t); return self._next() if want else -1
+
+    def batch(self, toks, n_out=0):
+        for t in toks:
+            self._feed(t)
+        return []
+
+    def reset(self): self.seq = []; self.corrupt = False
+    def save(self, i): self.saves += 1; self.ckpts[i] = list(self.seq); return 0
+    def drop(self, i): self.dropped.append(i); self.ckpts.pop(i, None)
+
+    def load(self, i):
+        if i not in self.ckpts:
+            return -1
+        self.loads += 1
+        self.seq = list(self.ckpts[i])
+        self.corrupt = self.kvm[:len(self.seq)] != self.seq
+        return len(self.seq)
+
+    def logits(self):
+        import numpy as np
+        a = np.full(self.n_vocab, -10.0, dtype=np.float32); a[self._next()] = 10.0
+        return a
+
+
+class TestPromptCachePool(unittest.TestCase):
+    B = 60   # the boundary token (<|im_start|>)
+
+    def _gen(self, n_ckpt=4):
+        e = FakePoolEngine()
+        return e, Generator(e, FakeAlphaTok(), stop_ids={99}, n_ckpt=n_ckpt, boundary_ids={self.B}, ckpt_gap=4)
+
+    def _chat(self, *msgs):
+        out = []
+        for m in msgs:
+            out += [self.B] + list(m)
+        return out
+
+    def test_edit_earlier_message_reuses_boundary(self):
+        e, g = self._gen()
+        sys_ = list(range(1, 20)); u1 = [21] * 10; u2 = [22] * 10
+        p = SamplingParams(temperature=0)
+        g.generate(self._chat(sys_, u1, u2), p, max_tokens=4)
+        # the user edits their first message: the prompt leaves the live history after the system prompt
+        p2 = self._chat(sys_, [23] * 12)
+        r = g.generate(p2, p, max_tokens=4)
+        self.assertEqual(r.cached, len(sys_) + 1)             # restarted at the system prompt's end, not at 0
+        self.assertEqual(r.tokens, _ref_tokens(p2, 4))
+        self.assertFalse(e.corrupt)
+
+    def test_overwritten_kv_is_not_reused(self):
+        e, g = self._gen()
+        p = SamplingParams(temperature=0)
+        a = self._chat(list(range(1, 20)), [21] * 10, [22] * 10)
+        g.generate(a, p, max_tokens=4)
+        b = [5] * 40                                          # another conversation overwrites the KV from position 0
+        g.generate(b, p, max_tokens=4)
+        a2 = a[:-1] + [33]                                    # back to the first chat: its checkpoints are stale now
+        r = g.generate(a2, p, max_tokens=4)
+        self.assertEqual(r.tokens, _ref_tokens(a2, 4))
+        self.assertFalse(e.corrupt)
+        self.assertTrue(e.dropped)                            # stale checkpoints were freed
+
+    def test_pool_is_bounded_lru(self):
+        e, g = self._gen(n_ckpt=3)
+        p = SamplingParams(temperature=0)
+        hist = list(range(1, 10))
+        for i in range(6):                                    # a growing conversation
+            hist = hist + [self.B] + [30 + i] * 8
+            r = g.generate(hist, p, max_tokens=2)
+            hist = hist + r.tokens
+        self.assertLessEqual(len(g.pool), 3)
+        self.assertLessEqual(len(e.ckpts), 3)
+        self.assertEqual({c.id for c in g.pool}, set(e.ckpts))
+
+    def test_regenerate_uses_end_checkpoint(self):
+        e, g = self._gen()
+        p = SamplingParams(temperature=0)
+        a = self._chat(list(range(1, 20)), [21] * 10)
+        g.generate(a, p, max_tokens=4)
+        r = g.generate(a, p, max_tokens=4)                    # the same prompt again
+        self.assertEqual(r.cached, len(a) - 1)
+        self.assertEqual(r.tokens, _ref_tokens(a, 4))
+
+    def test_old_library_keeps_one_checkpoint(self):
+        e, g = self._gen()
+        e.ckpt_ids = 8
+        g = Generator(e, FakeAlphaTok(), stop_ids={99}, n_ckpt=4, boundary_ids={self.B}, slot_id=2)
+        g.generate(self._chat(list(range(1, 20)), [21] * 10), SamplingParams(temperature=0), max_tokens=2)
+        self.assertEqual(set(e.ckpts), {2})
+
+
+class FakeWideEngine(FakeEngine):
+    """verify_max 16; the greedy token after every position is 7"""
+    verify_max = 16
+
+    def __init__(self):
+        super().__init__(); self.widths = []
+
+    def verify(self, toks):
+        self.widths.append(len(toks)); self.fed += toks; return [7] * len(toks)
+
+    def verify_select(self, i): pass
+    def accept(self, m): pass
+
+
+class TestWideDrafts(unittest.TestCase):
+    def test_generator_verifies_long_drafts(self):
+        class Spec:
+            def __call__(self, hist): return [7] * 12
+        e = FakeWideEngine()
+        g = Generator(e, FakeTok(), stop_ids={99}, spec=Spec())
+        r = g.generate([3, 4], SamplingParams(temperature=0), max_tokens=40)
+        self.assertIn(13, e.widths)
+        self.assertEqual(r.draft_n_accepted, r.draft_n)
+        self.assertEqual(len(r.tokens), 40)
+
+    def test_hybrid_goes_wide_when_it_pays(self):
+        from ampere.native.draft import HybridDraft, default_cost
+
+        class DF:
+            n_max = 3
+            def __call__(self, hist): return [42]
+            def feedback(self, p, a): pass
+        h = HybridDraft(DF(), max_draft=15)
+        seq = list(range(1, 30)) + [99] + list(range(1, 8))   # a verbatim copy in progress
+        self.assertEqual(len(h(seq)), 3)                        # no cost table yet: the DFlash2 block length
+        h.feedback(3, 3)
+        h.set_cost(tuple(list(default_cost(4)) + [2.6] * 12))
+        self.assertGreater(len(h(seq)), 3)                      # a cheap wide launch: long draft
+        h.feedback(3, 3)
+        h.set_cost(tuple([1.0, 1.31, 1.69, 1.97] + [9.0] * 12))
+        self.assertEqual(len(h(seq)), 3)                        # an expensive one: not
+
+
+class TestHybridDraftRecovery(unittest.TestCase):
+    def test_one_rejection_does_not_disable_ngram(self):
+        from ampere.native.draft import HybridDraft
+
+        class DF:
+            n_max = 3
+            def __call__(self, hist): return [42]
+            def feedback(self, p, a): pass
+        h = HybridDraft(DF(), probe=4)
+        seq = [1, 2, 3, 4, 10, 11, 12, 99, 1, 2, 3, 4]
+        self.assertEqual(h(seq), [10, 11, 12])
+        h.feedback(3, 0)                                        # the renamed variable: 0.85 -> 0.68 < min_p
+        self.assertLess(h.p[4], h.min_p)
+        srcs = []
+        for _ in range(4):
+            d = h(seq); srcs.append(h.last_src)
+            if h.last_src == "ngram":
+                h.feedback(len(d), len(d))                      # the copy goes on
+        self.assertEqual(srcs, ["dflash2"] * 3 + ["ngram"])    # the 4th match is probed
+        self.assertGreaterEqual(h.p[4], h.min_p)               # and one standing probe restores it
+        h(seq); self.assertEqual(h.last_src, "ngram")
+
+
+class TestLaunchCostNoSingle(unittest.TestCase):
+    def test_scales_without_single_token_launches(self):
+        from ampere.native.draft import LaunchCost, default_cost
+        c = LaunchCost(16)
+        self.assertEqual(c.relative(), default_cost(16))
+        c.add(4, 19.7); c.add(13, 60.0)                  # only drafted launches so far
+        r = c.relative()
+        self.assertAlmostEqual(r[3] / r[12], 19.7 / 60.0)
+        self.assertGreater(r[12], 2.6)                    # the measured wide cost replaced the guess
+
+
+class TestPoolKeepsSystemCheckpoint(unittest.TestCase):
+    def test_system_prompt_survives_turns(self):
+        B = TestPromptCachePool.B
+        e = FakePoolEngine()
+        g = Generator(e, FakeAlphaTok(), stop_ids={99}, n_ckpt=3, boundary_ids={B}, ckpt_gap=4)
+        p = SamplingParams(temperature=0)
+        sys_ = [B] + list(range(1, 20))
+        hist = sys_ + [B] + [21] * 8
+        for i in range(5):
+            r = g.generate(hist, p, max_tokens=2)
+            hist = hist + r.tokens + [B] + [30 + i] * 8
+        r = g.generate(sys_ + [B] + [40] * 8, p, max_tokens=2)   # a new chat with the same system prompt
+        self.assertEqual(r.cached, len(sys_))
+        self.assertFalse(e.corrupt)
+
+
+class TestPoolEditLastMessage(unittest.TestCase):
+    def test_boundary_close_to_live_history_is_saved(self):
+        B = TestPromptCachePool.B
+        e = FakePoolEngine()
+        g = Generator(e, FakeAlphaTok(), stop_ids={99}, n_ckpt=4, boundary_ids={B}, ckpt_gap=4)
+        p = SamplingParams(temperature=0)
+        a1 = [B] + list(range(1, 40)) + [B] + [21] * 10
+        r = g.generate(a1, p, max_tokens=6)
+        a2 = a1 + r.tokens + [B] + [22] * 8            # the next turn: few new tokens past the live history
+        g.generate(a2, p, max_tokens=4)
+        a2e = a1 + r.tokens + [B] + [23] * 9           # the user edits that last message
+        r2 = g.generate(a2e, p, max_tokens=4)
+        self.assertEqual(r2.cached, len(a1) + len(r.tokens))
+        self.assertEqual(r2.tokens, _ref_tokens(a2e, 4))

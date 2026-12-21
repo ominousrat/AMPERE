@@ -355,7 +355,7 @@ class Scheduler:
 
 class Model:
     def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
-                 dflash2_n_max=3, users=1):
+                 dflash2_n_max=3, users=1, n_ckpt=4):
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
@@ -378,14 +378,20 @@ class Model:
         if dflash2:   # DFlash2 block drafts (optionally preceded by high-confidence n-gram lookup)
             extra = " + n-gram" if spec_ngram else ""
             print(f"speculative decoding: DFlash2{extra}, {max(1, min(int(dflash2_n_max), self.eng.draft_max))} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
+        vmax = max(1, int(getattr(self.eng, "verify_max", 1)))
+        if vmax > 4:
+            print(f"wide verification: n-gram drafts up to {vmax - 1} tokens in one batched pass", flush=True)
         def make_spec():
             if dflash2:
                 df = DFlash2Draft(self.eng, dflash2_n_max)
-                return HybridDraft(df) if spec_ngram else df
-            return AdaptiveDraft(NgramDraft()) if spec_ngram else None
+                return HybridDraft(df, max_draft=vmax - 1) if spec_ngram else df
+            return AdaptiveDraft(NgramDraft(max_draft=max(3, vmax - 1)), k_max=max(3, vmax - 1)) if spec_ngram else None
         self.n_slots = max(1, int(getattr(self.eng, "n_slots", 1)))
-        shared_cost = LaunchCost(max(1, getattr(self.eng, "verify_max", 1)))
-        self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost) for s in range(self.n_slots)]
+        shared_cost = LaunchCost(vmax)
+        im_start = self.tok.id("<|im_start|>")
+        bounds = (im_start,) if im_start is not None else ()
+        self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost, n_ckpt=n_ckpt, boundary_ids=bounds)
+                     for s in range(self.n_slots)]
         self.gen = self.gens[0]
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))

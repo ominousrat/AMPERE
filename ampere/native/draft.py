@@ -53,6 +53,15 @@ class NgramDraft:
 # cost of verifying 1 + k tokens in one launch, in single steps (RX 9060 XT, stock IQ4_XS, 2026-12-20:
 # 15.0 / 19.7 / 25.3 / 29.5 ms for 1 / 2 / 3 / 4 tokens)
 VERIFY_COST = (1.0, 1.31, 1.69, 1.97)
+# wide verification (5..16 tokens, the batched path on its own arena) before it has been measured; LaunchCost replaces
+# each length with its measured cost after the first launch of that length. RX 9060 XT, 2026-12-21: 37-47 ms for
+# 9..15 tokens against 9.1 ms for one (bench/wide_wide16.log)
+WIDE_COST_GUESS = 4.8
+
+
+def default_cost(n_max):
+    """relative launch cost table for 1..n_max tokens: the megakernel table, then the wide guess"""
+    return tuple(VERIFY_COST[i] if i < len(VERIFY_COST) else WIDE_COST_GUESS for i in range(max(1, n_max)))
 
 
 class LaunchCost:
@@ -61,10 +70,10 @@ class LaunchCost:
     length, expert cache and desktop load. relative() is what the drafter weighs: cost of n tokens / cost of one, the
     default table where a length has not been measured yet."""
 
-    def __init__(self, n_max=4, alpha=0.1, default=VERIFY_COST):
+    def __init__(self, n_max=4, alpha=0.1, default=None):
         self.ms = [None] * n_max
         self.n = [0] * n_max
-        self.alpha, self.default = alpha, default
+        self.alpha, self.default = alpha, default if default is not None else default_cost(n_max)
 
     def add(self, n, ms):
         i = n - 1
@@ -76,7 +85,12 @@ class LaunchCost:
     def relative(self):
         b = self.ms[0]
         if not b:
-            return self.default
+            # no single-token launch measured yet (DFlash2 drafts nearly every step): scale the measured lengths by
+            # the default table's ratio, so they still replace the guesses
+            ref = [(self.ms[i], self.default[min(i, len(self.default) - 1)]) for i in range(len(self.ms)) if self.ms[i]]
+            if not ref:
+                return self.default
+            b = sum(m / d for m, d in ref) / len(ref)
         out = [1.0]
         for i in range(1, len(self.ms)):
             if self.ms[i] is not None:
@@ -164,27 +178,61 @@ class DFlash2Draft:
 
 
 class HybridDraft:
-    """High-confidence prompt-lookup n-gram drafts first (skipping DFlash2's draft_kernel launch on repetitive text),
-    falling back to DFlash2 whenever there is no match, acceptance drops, or max_skip tokens pass without a draft sync."""
+    """Prompt-lookup n-gram drafts where they have been standing (they skip DFlash2's draft_kernel launch on text that
+    repeats its context, and run past the DFlash2 block when the engine verifies wide), DFlash2 otherwise.
 
-    def __init__(self, dflash2, ngram=None, min_p=0.70, alpha=0.20, prior=0.85, max_skip=48):
+    Acceptance is tracked per n-gram match length (exponential average). Below min_p a match is passed over, but every
+    `probe`-th one is still tried, so a single rejection (a renamed variable in a code edit) cannot switch n-gram
+    drafting off for the rest of the session: one standing probe lifts the estimate back over min_p. max_skip tokens
+    without a DFlash2 call force one (it keeps the draft's KV in step with the target)."""
+
+    def __init__(self, dflash2, ngram=None, min_p=0.70, alpha=0.20, prior=0.85, max_skip=48, probe=6, max_draft=None,
+                 priors=None):
         self.dflash2 = dflash2
-        self.ngram = ngram if ngram is not None else NgramDraft(n_max=6, n_min=4, max_draft=dflash2.n_max)
-        self.min_p, self.alpha, self.prior, self.max_skip = min_p, alpha, prior, max_skip
+        self.n_max = dflash2.n_max                       # the DFlash2 block, and the n-gram length without wide verify
+        self.max_draft = max(self.n_max, int(max_draft or self.n_max))
+        self.ngram = ngram if ngram is not None else NgramDraft(n_max=6, n_min=3, max_draft=self.max_draft)
+        self.min_p, self.alpha, self.prior, self.max_skip, self.probe = min_p, alpha, prior, max_skip, probe
+        # short matches start below min_p: only probed until they have proven themselves
+        self.priors = {3: 0.6} if priors is None else dict(priors)
+        self.cost = None
         self.p = {}
         self.last_src = None
         self.last_n = 0
         self.since_sync = 0
-        self.n_max = dflash2.n_max
+        self.cold = 0          # n-gram matches passed over since the last probe
+        self.probes = 0
+
+    def set_cost(self, cost):
+        self.cost = cost
+
+    def _p(self, n):
+        return self.p.get(n, self.priors.get(n, self.prior))
+
+    def _len(self, p, avail):
+        base = min(avail, self.n_max)
+        if self.max_draft <= self.n_max or self.cost is None or len(self.cost) <= self.n_max + 1:
+            return base
+        return max(base, best_draft_len(p, min(avail, self.max_draft), self.cost))
 
     def __call__(self, hist):
-        # Always advance the incremental n-gram index so future repetitive turns are caught immediately.
+        # always advance the incremental n-gram index so a turn to repetitive text is caught at once
         d = self.ngram(hist)
         n = getattr(self.ngram, "last_n", 0)
-        if d and self.since_sync < self.max_skip and self.p.get(n, self.prior) >= self.min_p:
-            self.last_src = "ngram"
-            self.last_n = n
-            return d[:self.n_max]
+        if d and self.since_sync < self.max_skip:
+            p = self._p(n)
+            if p >= self.min_p:
+                k = self._len(p, len(d))
+            else:
+                self.cold += 1
+                k = 0
+                if self.cold >= self.probe:
+                    k = min(len(d), self.n_max); self.probes += 1
+            if k:
+                self.cold = 0
+                self.last_src = "ngram"
+                self.last_n = n
+                return d[:k]
         self.last_src = "dflash2"
         self.since_sync = 0
         return self.dflash2(hist)
@@ -193,7 +241,7 @@ class HybridDraft:
         if self.last_src == "ngram" and proposed > 0:
             tries = min(proposed, accepted + 1)
             obs = accepted / tries
-            p = self.p.get(self.last_n, self.prior)
+            p = self._p(self.last_n)
             self.p[self.last_n] = p + self.alpha * (obs - p)
             self.since_sync += 1 + accepted
         elif self.last_src == "dflash2":

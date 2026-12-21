@@ -40,7 +40,7 @@ def run_native(o, prof, kv):
     print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
     print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", {users} users" if users > 1 else "") + (f", effort {o.effort}" if o.effort else "")
           + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "")
-          + (f", DFlash2 n_max {n_max}" if draft else ""))
+          + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else ""))
     if ignored:
         print("WARNING: not implemented in the native engine yet, ignored: " + ", ".join(ignored))
     if o.host in ("0.0.0.0", "::"):
@@ -60,6 +60,8 @@ def run_native(o, prof, kv):
     if o.ubatch: argv += ["--ubatch", str(o.ubatch)]
     if draft: argv += ["--dflash2", draft, "--dflash2-n-max", str(n_max)]
     if o.requant != "auto": argv += ["--requant", o.requant]
+    for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
+        if v is not None: argv += [flag, str(v)]
     return native_main(argv)
 
 def main():
@@ -99,6 +101,10 @@ def main():
                        help="V cache type (-ctv, default q8_0); given alone, it sets K too. Mixed: K q8_0 + V q4_0")
         s.add_argument("--users", type=int, default=1, metavar="N",
                        help="concurrent conversations (llama-server slots, default 1); each gets its own --ctx of KV, so VRAM/RAM for KV grows N-fold")
+        s.add_argument("--temp", type=float, default=None, metavar="T",
+                       help="default sampling temperature (requests can override it; default: the model's recommendation). 0 = greedy, fastest with drafts")
+        s.add_argument("--top-k", type=int, default=None, metavar="K", help="default top-k (requests can override it)")
+        s.add_argument("--top-p", type=float, default=None, metavar="P", help="default top-p (requests can override it)")
         s.add_argument("--moe-cache-cpu-share", type=float, nargs="?", const=0.5, default=None, metavar="F",
                        help="share of expert-cache misses computed on the CPU, 0..1 (no value: 0.5)")
     o = a.parse_args()
@@ -140,6 +146,8 @@ def main():
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--host", o.host, "--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     if o.effort and o.effort != "off" and o.effort in prof.get("thinking", {}).get("reasoning_effort", []):
         cmd += ["--chat-template-kwargs", json.dumps({"reasoning_effort": o.effort})]   # server default; requests can still override it
+    for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
+        if v is not None: cmd += [flag, str(v)]   # llama-server sampling defaults; requests can still override them
     mode = "  [Unoptimized / Generic Mode]" if prof["identity"]["tier"] == "generic" else ""
     print(f"profile: {prof['identity']['display']}{mode}")
     if plan.unified:

@@ -11,7 +11,7 @@ class EngineError(RuntimeError):
 
 class Engine:
     _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "select_slot", "logits", "topk", "n_past",
-                        "reset", "save", "load", "stats", "info", "timing", "pci_bus_id", "draft", "draft_stats"))
+                        "reset", "save", "load", "drop", "stats", "info", "timing", "pci_bus_id", "draft", "draft_stats"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
         os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
@@ -58,6 +58,12 @@ class Engine:
             self._draft = True
         except AttributeError:
             self._draft = False
+        try:   # checkpoint pool (ids 0..4095) and wide verification counters
+            L.ae_state_drop.restype = c_int; L.ae_state_drop.argtypes = [vp, c_int]
+            L.ae_wide_stats.argtypes = [vp, ctypes.POINTER(c_double)]
+            self._pool = True
+        except AttributeError:
+            self._pool = False
         try:   # multi-user sequence slots (env AE_USERS at load)
             L.ae_n_slots.restype = c_int; L.ae_n_slots.argtypes = [vp]
             L.ae_slot_select.restype = c_int; L.ae_slot_select.argtypes = [vp, c_int]
@@ -102,7 +108,8 @@ class Engine:
                 out = list(am[:m])
         return out
 
-    # draft verification: one launch over toks (<= verify_max); returns the arg-max after each token. Every row's
+    # draft verification: one launch over toks (<= verify_max: the megakernel up to 4 tokens, the batched path on its
+    # own arena beyond, AE_WIDE_VERIFY); returns the arg-max after each token. Every row's
     # logits stay readable via verify_select(i). Must be followed by accept(m): keep toks[:m] (1 <= m <= len(toks)).
     def verify(self, toks):
         n = len(toks)
@@ -176,6 +183,23 @@ class Engine:
 
     def load(self, slot=0):
         return self.lib.ae_state_load(self.e, slot)
+
+    def drop(self, slot):
+        """free checkpoint `slot` (an older library keeps it: the fixed table of 8 is reused)"""
+        if self._pool:
+            self.lib.ae_state_drop(self.e, int(slot))
+
+    @property
+    def ckpt_ids(self):
+        """checkpoint ids the library accepts: 4096 with the pool, else its fixed table of 8"""
+        return 4096 if self._pool else 8
+
+    def wide_stats(self):
+        if not self._pool:
+            return None
+        a = (ctypes.c_double * 4)()
+        self.lib.ae_wide_stats(self.e, a)
+        return {"verifies": int(a[0]), "ms": a[1], "replays": int(a[2]), "replay_ms": a[3]}
 
     def stats(self):
         a = (ctypes.c_double * 6)()

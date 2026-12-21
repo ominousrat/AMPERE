@@ -1,0 +1,354 @@
+{
+ "tag": "wide16b",
+ "verify_max": 16,
+ "runs": [
+  {
+   "cat": "code",
+   "tok": 256,
+   "tps": 187.97631928110397,
+   "pp_n": 45,
+   "cached": 0,
+   "prompt_ms": 715.8766590000596,
+   "draft": [
+    171,
+    235
+   ],
+   "launches": {
+    "1": [
+     1,
+     9.19
+    ],
+    "2": [
+     4,
+     12.0
+    ],
+    "3": [
+     6,
+     13.58
+    ],
+    "4": [
+     73,
+     15.11
+    ]
+   },
+   "df_launches": 83,
+   "text": "```python\ndef is_palindrome(s: str) -> bool:\n    \"\"\"Check if a string is a palindrome (reads the same forwards and backwards).\n\n    Examples:\n        >>> is_palindrome(\"racecar\")\n        True\n        >>> is_palindrome(\"hello\")\n        False\n    \"\"\"\n    s = s.lower()\n    return s == s[::-1]\n```\n\n**How it works:**\n\n1. **Normalize** the string by converting it to lowercase so the check is case-insensitive.\n2. **Compare** the string to its reverse (`s[::-1]` uses slicing with a step of `-1` to reverse it).\n3. Return `True` if they match, `False` otherwise.\n\n**Quick test:**\n\n```python\nprint(is_palindrome(\"racecar\"))   # True\nprint(is_palindrome(\"hello\"))     # False\nprint(is_palindrome(\"Racecar\"))   # True (case-insensitive)\nprint(is_palindrome(\"A man, a plan, a canal: Panama\"))  # True (ignores case)\n```\n\n> **Note:** If you want to ignore punctuation and spaces (e.g., for *\"A man, a plan, a",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68
+   },
+   "probes": 0
+  },
+  {
+   "cat": "prose",
+   "tok": 192,
+   "tps": 143.75504026133126,
+   "pp_n": 35,
+   "cached": 0,
+   "prompt_ms": 79.95895000203745,
+   "draft": [
+    99,
+    182
+   ],
+   "launches": {
+    "1": [
+     4,
+     9.11
+    ],
+    "2": [
+     30,
+     11.8
+    ],
+    "3": [
+     25,
+     13.07
+    ],
+    "4": [
+     34,
+     14.24
+    ]
+   },
+   "df_launches": 93,
+   "text": "The sky appears blue because of a phenomenon called Rayleigh scattering. When sunlight enters Earth's atmosphere, it collides with tiny molecules of nitrogen and oxygen. These molecules scatter light in all directions, but they scatter shorter wavelengths\u2014like blue and violet\u2014much more strongly than longer wavelengths like red and orange.\n\nOur eyes are the reason the sky looks blue rather than violet. Although violet light is scattered even more than blue light, human eyes are far more sensitive to blue wavelengths and less sensitive to violet. Our brains also combine the scattered wavelengths we perceive, resulting in the sky-blue color we recognize rather than a violet hue.\n\nThis effect is most pronounced when the sun is high in the sky and its light travels through less atmosphere. At sunrise and sunset, sunlight must pass through a much thicker layer of atmosphere, so most of the blue light is scattered away before it reaches your eyes, leaving the warm reds and oranges that give us colorful sunsets.",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 308.67724454190096,
+   "pp_n": 465,
+   "cached": 0,
+   "prompt_ms": 415.89930999907665,
+   "draft": [
+    368,
+    380
+   ],
+   "launches": {
+    "4": [
+     19,
+     15.38
+    ],
+    "15": [
+     22,
+     43.94
+    ],
+    "16": [
+     1,
+     50.28
+    ]
+   },
+   "df_launches": 26,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 23,
+    "ms": 946.7819079727633,
+    "replays": 2,
+    "replay_ms": 66.5100180049194
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.985
+   },
+   "probes": 0
+  },
+  {
+   "cat": "edit",
+   "tok": 410,
+   "tps": 297.21616696301373,
+   "pp_n": 1,
+   "cached": 464,
+   "prompt_ms": 12.667510003666393,
+   "draft": [
+    365,
+    402
+   ],
+   "launches": {
+    "1": [
+     1,
+     9.21
+    ],
+    "4": [
+     17,
+     14.92
+    ],
+    "14": [
+     27,
+     40.61
+    ]
+   },
+   "df_launches": 27,
+   "text": "```python\nimport json\nimport os\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n    qty: int = 1\n    tags: list = field(default_factory=list)\n\n    def total(self):\n        return self.price * self.qty\n\n\nclass Inventory:\n    def __init__(self, path):\n        self.path = path\n        self.items = {}\n\n    def __len__(self):\n        return len(self.items)\n\n    def load(self):\n        if not os.path.exists(self.path):\n            return\n        with open(self.path) as f:\n            raw = json.load(f)\n        for name, d in raw.items():\n            self.items[name] = Item(name, d[\"price\"], d.get(\"qty\", 1), d.get(\"tags\", []))\n\n    def save(self):\n        raw = {n: {\"price\": i.price, \"qty\": i.qty, \"tags\": i.tags} for n, i in self.items.items()}\n        with open(self.path, \"w\") as f:\n            json.dump(raw, f, indent=2)\n\n    def add(self, name, price, qty=1, tags=None):\n        if name in self.items:\n            self.items[name].qty += qty\n        else:\n            self.items[name] = Item(name, price, qty, tags or [])\n\n    def remove(self, name, qty=1):\n        it = self.items.get(name)\n        if it is None:\n            raise KeyError(name)\n        it.qty -= qty\n        if it.qty <= 0:\n            del self.items[name]\n\n    def value(self):\n        return sum(i.total() for i in self.items.values())\n\n    def by_tag(self, tag):\n        return [i for i in self.items.values() if tag in i.tags]\n```",
+   "wide": {
+    "verifies": 27,
+    "ms": 1061.5063560107956,
+    "replays": 3,
+    "replay_ms": 31.575360997521784
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.792
+   },
+   "probes": 0
+  },
+  {
+   "cat": "cacheA1",
+   "tok": 48,
+   "tps": 189.060502434998,
+   "pp_n": 314,
+   "cached": 0,
+   "prompt_ms": 285.29996699944604,
+   "draft": [
+    31,
+    43
+   ],
+   "launches": {
+    "2": [
+     1,
+     11.55
+    ],
+    "3": [
+     3,
+     13.15
+    ],
+    "4": [
+     12,
+     14.88
+    ]
+   },
+   "df_launches": 16,
+   "text": "Here are three well-known sorting algorithms:\n\n1. **Bubble Sort** \u2013 A simple algorithm that repeatedly steps through the list, compares adjacent elements, and swaps them if they are in the wrong order. It has an average time complexity of",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.792
+   },
+   "probes": 0
+  },
+  {
+   "cat": "cacheA2",
+   "tok": 48,
+   "tps": 163.59864503676567,
+   "pp_n": 19,
+   "cached": 361,
+   "prompt_ms": 114.67276400071569,
+   "draft": [
+    28,
+    49
+   ],
+   "launches": {
+    "1": [
+     1,
+     9.38
+    ],
+    "3": [
+     5,
+     13.6
+    ],
+    "4": [
+     13,
+     14.5
+    ]
+   },
+   "df_launches": 18,
+   "text": "Among the three I mentioned:\n\n- **QuickSort** is generally the fastest on average, with a time complexity of **O(n log n)**. It works by picking a \"pivot\" element, partitioning the array around it, and",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.792
+   },
+   "probes": 0
+  },
+  {
+   "cat": "cacheB1-same-system",
+   "tok": 48,
+   "tps": 152.89830929324015,
+   "pp_n": 15,
+   "cached": 299,
+   "prompt_ms": 57.525260002876166,
+   "draft": [
+    26,
+    46
+   ],
+   "launches": {
+    "1": [
+     1,
+     9.23
+    ],
+    "2": [
+     2,
+     11.88
+    ],
+    "3": [
+     10,
+     13.29
+    ],
+    "4": [
+     8,
+     14.7
+    ]
+   },
+   "df_launches": 20,
+   "text": "# Mutex (Mutual Exclusion)\n\nA **mutex** is a synchronization primitive used in concurrent programming to protect shared resources from simultaneous access by multiple threads. It works on a simple principle: **only one thread can hold (lock)",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.792
+   },
+   "probes": 0
+  },
+  {
+   "cat": "cacheA2-edited",
+   "tok": 48,
+   "tps": 158.3736242993305,
+   "pp_n": 80,
+   "cached": 299,
+   "prompt_ms": 155.89122300298186,
+   "draft": [
+    27,
+    44
+   ],
+   "launches": {
+    "1": [
+     1,
+     9.43
+    ],
+    "2": [
+     4,
+     12.04
+    ],
+    "3": [
+     5,
+     13.23
+    ],
+    "4": [
+     10,
+     14.84
+    ]
+   },
+   "df_launches": 20,
+   "text": "**Merge Sort** is stable.\n\nA stable sort preserves the relative order of equal elements. Among the three I mentioned:\n\n- **Bubble Sort** \u2013 Stable (it only swaps adjacent elements that are strictly out of order, so equal",
+   "wide": {
+    "verifies": 0,
+    "ms": 0.0,
+    "replays": 0,
+    "replay_ms": 0.0
+   },
+   "ngram_p": {
+    "4": 0.634,
+    "5": 0.68,
+    "6": 0.792
+   },
+   "probes": 0
+  }
+ ],
+ "pool": [
+  299,
+  364,
+  378
+ ],
+ "cost_ms": {
+  "1": 9.22,
+  "2": 11.86,
+  "3": 13.23,
+  "4": 14.75,
+  "14": 40.96,
+  "15": 46.22,
+  "16": 50.28
+ }
+}

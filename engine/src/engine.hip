@@ -440,7 +440,29 @@ struct ae_engine {
     int b_last_out = 0;
     void alloc_batch(int n);
     void apply_table_updates();
-    int batch(const int * toks, int n, int n_out);
+    int batch(const int * toks, int n, int n_out, bool keep_overlay = false);
+    // wide verification (AE_WIDE_VERIFY, default 16 tokens): drafts longer than the megakernel's TMAX go through the
+    // batched path on a small arena of its own, so the overlay expert cache in the big arena (b_arena) stays live.
+    // The ring slot the launch started from is left intact (batch() writes slot + 1), so a partial accept rewinds to
+    // it and replays the accepted prefix (AE_WIDE_REPLAY: mega = megakernel launches of <= TMAX tokens, batch = one
+    // batched pass).
+    struct BatchArena {
+        int nb = 0, nb_out = 0; size_t arena_bytes = 0; uint8_t * arena = nullptr;
+        float * emb = nullptr, * ple = nullptr, * hb_in = nullptr, * res[2] = {}, * xn = nullptr, * gate = nullptr, * lia = nullptr,
+              * lif = nullptr, * lis = nullptr, * xm = nullptr, * big = nullptr, * conv = nullptr, * go = nullptr, * q = nullptr,
+              * att = nullptr, * blk = nullptr, * rl = nullptr, * w = nullptr, * gu = nullptr, * act = nullptr, * dn = nullptr,
+              * shgu = nullptr, * shact = nullptr, * sh = nullptr, * ffn = nullptr, * plekv = nullptr, * pleg = nullptr, * logits = nullptr;
+        int * ids = nullptr, * mcnt = nullptr, * moff = nullptr, * mlist = nullptr, * amax = nullptr;
+        std::vector<int> amax_h;
+    } wa;
+    void swap_arena();
+    int wide_max = 0;              // 0: off
+    bool wide_replay_mega = true;
+    bool last_wide = false; int w_pos0 = 0, w_sslot0 = 0; std::vector<int> w_toks; float * w_logits = nullptr;
+    long w_n = 0, w_replays = 0; double w_ms = 0, w_replay_ms = 0;
+    int verify_wide(const int * toks, int n, int * out);
+    void replay(const int * toks, int m);
+    void df_catch_up();
     void save_counts();
     std::string counts_path() const;
 };
@@ -907,6 +929,11 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     const double t1 = now();
     {   // batched-path scratch before the expert bank takes the rest of the VRAM
         const int ub = getenv("AE_UBATCH") ? atoi(getenv("AE_UBATCH")) : 1024;   // 1024: ~1000 t/s prefill, ~0.25 GiB of expert bank
+        // wide verification arena first (swapped out of the members), then the prefill arena the overlay cache reuses
+        const int wv = getenv("AE_WIDE_VERIFY") ? atoi(getenv("AE_WIDE_VERIFY")) : 16;
+        if (wv > mk::TMAX) { alloc_batch(std::min(wv, 16)); swap_arena(); wide_max = wa.nb; }
+        const char * wr = getenv("AE_WIDE_REPLAY");
+        wide_replay_mega = !(wr && strcmp(wr, "batch") == 0);
         if (ub > 0) alloc_batch(ub);
     }
     if (const char * dp = getenv("AE_DFLASH2"); dp && *dp) load_draft(dp);   // before the expert bank takes the rest
@@ -1588,6 +1615,7 @@ int ae_engine::step(int tok, bool head) {
 
 // draft verification: logits (and arg-max out[i]) after each of toks[0..n); then accept(m) keeps toks[0..m)
 int ae_engine::verify(const int * toks, int n, int * out) {
+    if (n > mk::TMAX && wide_max > 0) return verify_wide(toks, n, out);
     if (n < 1 || n > mk::TMAX) throw std::runtime_error("verify: 1..TMAX tokens");
     launch(toks, n, true);
     history.insert(history.end(), toks, toks + n);
@@ -1597,9 +1625,81 @@ int ae_engine::verify(const int * toks, int n, int * out) {
 }
 void ae_engine::accept(int m) {
     if (m < 1 || m > last_nt) throw std::runtime_error("accept: 1..n of the last verify");
+    if (last_wide) {
+        last_wide = false;
+        const int n = last_nt; last_nt = 0;
+        if (m == n) return;   // batch() already advanced history, slot and draft KV over all n tokens
+        // rewind to the state before the launch (ring slot w_sslot0 is untouched) and replay the kept prefix
+        history.resize(w_pos0); sslot = w_sslot0; df_done = std::min(df_done, w_pos0);
+        const double t0 = now();
+        replay(w_toks.data(), m);
+        w_replay_ms += 1e3 * (now() - t0); ++w_replays;
+        return;
+    }
     history.resize(history.size() - (last_nt - m));
     sslot = (sslot + m) % mk::NSL;
     last_nt = 0;
+}
+
+void ae_engine::swap_arena() {
+    using std::swap;
+    swap(nb, wa.nb); swap(nb_out, wa.nb_out); swap(b_arena_bytes, wa.arena_bytes); swap(b_arena, wa.arena);
+    swap(b_emb, wa.emb); swap(b_ple, wa.ple); swap(hb_in, wa.hb_in); swap(b_res[0], wa.res[0]); swap(b_res[1], wa.res[1]);
+    swap(b_xn, wa.xn); swap(b_gate, wa.gate); swap(b_lia, wa.lia); swap(b_lif, wa.lif); swap(b_lis, wa.lis); swap(b_xm, wa.xm);
+    swap(b_big, wa.big); swap(b_conv, wa.conv); swap(b_go, wa.go); swap(b_q, wa.q); swap(b_att, wa.att); swap(b_blk, wa.blk);
+    swap(b_rl, wa.rl); swap(b_w, wa.w); swap(b_gu, wa.gu); swap(b_act, wa.act); swap(b_dn, wa.dn); swap(b_shgu, wa.shgu);
+    swap(b_shact, wa.shact); swap(b_sh, wa.sh); swap(b_ffn, wa.ffn); swap(b_plekv, wa.plekv); swap(b_pleg, wa.pleg);
+    swap(b_logits, wa.logits); swap(b_ids, wa.ids); swap(m_cnt, wa.mcnt); swap(m_off, wa.moff); swap(m_list, wa.mlist);
+    swap(b_amax, wa.amax); swap(b_amax_h, wa.amax_h);
+}
+
+// DFlash2: inject the feature-ring positions the megakernel consumed since the last draft() (n-gram drafts skip it)
+// into the draft KV, so a batched pass that injects its own positions leaves no hole behind it
+void ae_engine::df_catch_up() {
+    if (!df_on) return;
+    const int H = (int) history.size();
+    int p0 = std::max(df_done, H - (mk::df::FR - mk::TMAX));
+    while (p0 < H) { const int k = std::min(mk::TMAX, H - p0); draft_launch(k, p0, 0, 0, 0); p0 += k; }
+    df_done = std::max(df_done, H);
+}
+
+int ae_engine::verify_wide(const int * toks, int n, int * out) {
+    if (n < 1 || n > wide_max) throw std::runtime_error("verify: too many tokens for the wide path (AE_WIDE_VERIFY)");
+    df_catch_up();
+    const int pos0 = (int) history.size(), s0 = sslot;
+    const double t0 = now();
+    swap_arena();
+    try { batch(toks, n, n, true); }
+    catch (...) { swap_arena(); b_last_out = 0; throw; }
+    for (int i = 0; i < n; ++i) out[i] = b_amax_h[i];
+    w_logits = b_logits;
+    swap_arena();
+    b_last_out = 0;   // ae_batch_select reads the prefill arena's rows, which this did not write
+    last_nt = n; last_wide = true; w_pos0 = pos0; w_sslot0 = s0; w_toks.assign(toks, toks + n);
+    lsel = w_logits + (size_t) (n - 1) * n_vocab;
+    w_ms += 1e3 * (now() - t0); ++w_n;
+    return n;
+}
+
+// consume toks[0..m) from the current slot without logits (rollback of a wide verify)
+void ae_engine::replay(const int * toks, int m) {
+    if (m <= 0) return;
+    if (wide_replay_mega) {
+        for (int i = 0; i < m;) {
+            const int k = std::min(mk::TMAX, m - i);
+            launch(toks + i, k, false);
+            history.insert(history.end(), toks + i, toks + i + k);
+            sslot = (sslot + k) % mk::NSL;
+            i += k;
+        }
+        last_nt = 0;
+        return;
+    }
+    swap_arena();
+    try { batch(toks, m, 0, true); }
+    catch (...) { swap_arena(); b_last_out = 0; throw; }
+    swap_arena();
+    b_last_out = 0;
 }
 
 // ------------------------------------------------------------------ DFlash2 drafter
@@ -1977,7 +2077,7 @@ void ae_engine::apply_table_updates() {
 }
 
 // n tokens at positions history.size() ..; logits (and arg-max) for the last n_out tokens; returns the arg-max of the last
-int ae_engine::batch(const int * toks, int n, int n_out) {
+int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
     if (n <= 0) return -1;
     if (n > nb) throw std::runtime_error("batch larger than AE_UBATCH");
     if (n_out < 0 || n_out > std::min(n, nb_out)) throw std::runtime_error("too many logit rows requested");
@@ -1986,7 +2086,7 @@ int ae_engine::batch(const int * toks, int n, int n_out) {
     HC(hipStreamSynchronize(st));
     flush_cache_step();
     pre_tok = -1;
-    ov_revert();
+    if (!keep_overlay) ov_revert();   // the wide-verify arena does not overlap the overlay slots
     apply_table_updates();
     const int E = n_embd, HCE = hc * E, PD = ple_heads * ple_dim;
     const int nqk = ssm_nk * ssm_dk, nch = 2 * nqk + ssm_nv * ssm_dk;
@@ -2160,7 +2260,7 @@ int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
 void ae_reset(ae_engine * e) {
     e->flush_cache_step(); e->pre_tok = -1;
     HC(hipStreamSynchronize(e->st));
-    e->history.clear(); e->sslot = 0; e->last_nt = 0; e->df_done = 0;
+    e->history.clear(); e->sslot = 0; e->last_nt = 0; e->last_wide = false; e->df_done = 0;
     for (auto & l : e->L) {
         if (l.recr) {
             HC(hipMemset(l.conv_state, 0, sizeof(float) * mk::NSL * (e->conv_k - 1) * (2 * e->ssm_nk * e->ssm_dk + e->ssm_nv * e->ssm_dk)));
@@ -2177,9 +2277,12 @@ int ae_accept(ae_engine * e, int m) {
     try { e->accept(m); return 0; }
     catch (const std::exception & ex) { fprintf(stderr, "ae_accept: %s\n", ex.what()); return -2; }
 }
-int ae_verify_max(ae_engine *) { return mk::TMAX; }
+int ae_verify_max(ae_engine * e) { return std::max(mk::TMAX, e->wide_max); }
+// wide verification counters: verifies, their ms, replays (partial accepts), their ms
+void ae_wide_stats(ae_engine * e, double * out) { out[0] = (double) e->w_n; out[1] = e->w_ms; out[2] = (double) e->w_replays; out[3] = e->w_replay_ms; }
 int ae_verify_select(ae_engine * e, int i) {   // logits row i of the last verify becomes the one ae_logits / ae_topk read
     if (i < 0 || i >= e->last_nt) return -1;
+    if (e->last_wide) { e->lsel = e->w_logits + (size_t) i * e->n_vocab; return 0; }
     e->lsel = (float *) ((uintptr_t) e->mg.logits + (uintptr_t) i * e->mg.tsb);
     return 0;
 }
@@ -2219,8 +2322,13 @@ int ae_topk(ae_engine * e, int K, float temp, int * ids, float * logits, float *
     }
     return K;
 }
+// checkpoints of the recurrent state (host memory, ~63 MiB each for Qwen4-35B-A3B) under ids 0..4095; the attention KV
+// is positional and not copied: loading one is only valid while the slot's KV still holds the same prefix (the caller
+// tracks that, see ampere/native/gen.py)
 int ae_state_save(ae_engine * e, int slot) {
-    if (slot < 0 || slot >= (int) e->ckpt.size()) return -1;
+    if (slot < 0 || slot >= 4096) return -1;
+    if (slot >= (int) e->ckpt.size()) e->ckpt.resize(slot + 1);
+    if (e->last_nt != 0) return -1;   // unaccepted verify tokens
     auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
     HC(hipStreamSynchronize(e->st));
     c.bufs.resize(bufs.size());
@@ -2230,13 +2338,19 @@ int ae_state_save(ae_engine * e, int slot) {
 }
 int ae_state_load(ae_engine * e, int slot) {
     if (slot < 0 || slot >= (int) e->ckpt.size() || !e->ckpt[slot].ok) return -1;
-    e->flush_cache_step(); e->pre_tok = -1; e->last_nt = 0;
+    e->flush_cache_step(); e->pre_tok = -1; e->last_nt = 0; e->last_wide = false;
     auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
     HC(hipStreamSynchronize(e->st));
     for (size_t i = 0; i < bufs.size(); ++i) HC(hipMemcpy(bufs[i].first, c.bufs[i].data(), bufs[i].second, hipMemcpyHostToDevice));
     e->history = c.history;
     e->df_done = std::min(c.df_done, (int) e->history.size());   // the draft KV of earlier positions is still valid (see draft())
     return (int) e->history.size();
+}
+int ae_state_drop(ae_engine * e, int slot) {   // frees a checkpoint's host memory
+    if (slot < 0 || slot >= (int) e->ckpt.size()) return -1;
+    auto & c = e->ckpt[slot];
+    std::vector<std::vector<uint8_t>>().swap(c.bufs); std::vector<int>().swap(c.history); c.ok = false;
+    return 0;
 }
 int ae_n_ctx(ae_engine * e) { return e->ctx; }
 int ae_n_slots(ae_engine * e) { return e->n_slots; }

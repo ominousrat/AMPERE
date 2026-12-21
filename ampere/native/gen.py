@@ -133,17 +133,18 @@ class GenSession:
             self.t0 = time.perf_counter()
             reuse = 0
             if self.cache:
-                c = lcp(gen.hist, self.ids)
-                if c == len(gen.hist) and c < len(self.ids):
-                    reuse = c
-                elif gen.ckpt is not None and lcp(gen.ckpt, self.ids) == len(gen.ckpt) and len(gen.ckpt) < len(self.ids):
-                    if e.load(gen.slot_id) >= 0:
-                        gen.hist = list(gen.ckpt); reuse = len(gen.hist)
+                reuse, src = gen._best_reuse(self.ids)
+                if src is not None and src is not gen.LIVE:
+                    if e.load(src.id) >= 0:
+                        gen.hist = list(src.toks); gen._touch(src)
+                    else:
+                        gen._forget(src); reuse = 0
             if reuse == 0 and gen.hist:
                 e.reset(); gen.hist = []
             todo = self.ids[reuse:]
             self.pending_head = todo[:-1]
             self.last_prompt_tok = todo[-1]
+            self.save_at = gen._plan_ckpts(self.ids, reuse) if self.cache else []
             r.cached = reuse
             r.prompt_n = len(todo)
             self.phase = "prefill"
@@ -152,19 +153,31 @@ class GenSession:
                 r.finish_reason = "cancelled"; self._finish(); return False
             if self.pending_head:
                 k = len(self.pending_head) if prefill_chunk is None else min(len(self.pending_head), prefill_chunk)
+                # stop at the next checkpoint boundary (message starts, see Generator._plan_ckpts)
+                while self.save_at and self.save_at[0] <= len(gen.hist):
+                    self.save_at.pop(0)
+                if self.save_at:
+                    k = min(k, self.save_at[0] - len(gen.hist))
                 chunk = self.pending_head[:k]
                 self.pending_head = self.pending_head[k:]
+                pos = len(gen.hist)
                 if len(chunk) >= 4 and hasattr(e, "batch"):
                     e.batch(chunk, n_out=0)
                     gen.hist.extend(chunk)
                 else:
                     for t in chunk:
                         e.step(t, False); gen.hist.append(t)
+                gen._wrote(pos, chunk)
+                if self.save_at and self.save_at[0] == len(gen.hist):
+                    gen._save()
+                    self.save_at.pop(0)
                 if self.pending_head:
                     return True
             # checkpoint just before the last prompt token: the next turn's prompt usually extends at least this far
+            # (regenerate, and templates that drop the reasoning of earlier replies)
             if self.cache and len(self.ids) > 1:
-                e.save(gen.slot_id); gen.ckpt = list(gen.hist)
+                gen._save()
+            gen._wrote(len(gen.hist), [self.last_prompt_tok])
             greedy = e.step(self.last_prompt_tok, True); gen.hist.append(self.last_prompt_tok)
             self.t1 = time.perf_counter(); r.prompt_ms = 1000 * (self.t1 - self.t0); self.t_note = self.t1
             if self.on_event:
@@ -190,6 +203,7 @@ class GenSession:
                     drafts = list(gen.spec(gen.hist + [tok]))[:room]
             tl = time.perf_counter()
             if not drafts:
+                gen._wrote(len(gen.hist), [tok])
                 greedy = e.step(tok, True); gen.hist.append(tok)
                 y = self.sampler.sample(e, greedy, gen.hist)
                 gen._launched(r, 1, tl)
@@ -197,6 +211,7 @@ class GenSession:
             else:
                 # one launch over tok + drafts; position i is sampled from the target model, a draft stands while it
                 # equals that sample (exact for any sampler, the drafts being deterministic)
+                gen._wrote(len(gen.hist), [tok] + drafts)   # every verified position's K/V is written
                 out = e.verify([tok] + drafts)
                 acc = []
                 for i in range(len(drafts) + 1):
@@ -219,31 +234,133 @@ class GenSession:
         return True
 
 
-class Generator:
-    """Owns one engine sequence slot. Not thread safe: the server / Scheduler serialises engine calls."""
+class Ckpt:
+    __slots__ = ("toks", "id", "used")
 
-    def __init__(self, eng, tok, stop_ids=(), spec=None, slot_id=0, cost=None):
+    def __init__(self, toks, id_, used):
+        self.toks, self.id, self.used = toks, id_, used
+
+
+class Generator:
+    """Owns one engine sequence slot. Not thread safe: the server / Scheduler serialises engine calls.
+
+    Prompt cache: the slot's live history, plus a pool of up to n_ckpt checkpoints of the recurrent state (LRU, host
+    memory, ~63 MiB each for Qwen4-35B-A3B). The 30 recurrent layers cannot rewind, so a prompt that leaves the live
+    history (an edited earlier message, a regenerated reply, another chat with the same system prompt) restarts at the
+    longest checkpoint it extends. Checkpoints are saved just before a prompt's last token, and during prefill at
+    message starts (tokens in boundary_ids, e.g. <|im_start|>): the first one after the system prompt and the last two.
+    The attention KV is positional and not copied: self.kv tracks the tokens it holds, and a checkpoint is usable
+    while kv starts with its tokens."""
+
+    LIVE = object()
+    ID_STRIDE = 64          # engine checkpoint ids slot_id * 64 + j
+
+    def __init__(self, eng, tok, stop_ids=(), spec=None, slot_id=0, cost=None, n_ckpt=4, boundary_ids=(), ckpt_gap=32):
         self.eng, self.tok = eng, tok
         self.slot_id = int(slot_id)
         # speculative decoding: drafter(history) -> list of proposed next tokens (verified in one engine launch)
         self.spec = spec
         self.hist = []          # tokens the engine has consumed in this slot
-        self.ckpt = None        # tokens covered by the checkpoint
+        self.kv = []            # tokens whose attention K/V the slot holds, by position (hist is a prefix of it)
+        # an engine library without the checkpoint pool has a fixed table of 8: one checkpoint per slot, id = slot
+        self.pooled = getattr(eng, "ckpt_ids", 8) >= 4096
+        self.n_ckpt = max(1, min(int(n_ckpt), self.ID_STRIDE)) if self.pooled else 1
+        self.pool = []          # Ckpt
+        self.boundary_ids = frozenset(boundary_ids)
+        self.ckpt_gap = int(ckpt_gap)
+        self._seq = 0
         self.stop_ids = set(stop_ids)
         self.last = {}          # telemetry of the last request
         self.live = None        # the Result of the request in progress
         self.cost = cost if cost is not None else LaunchCost(max(1, getattr(eng, "verify_max", 1)))
 
+    @property
+    def ckpt(self):
+        """tokens of the most recently used checkpoint (None: none)"""
+        return max(self.pool, key=lambda c: c.used).toks if self.pool else None
+
+    # --- prompt cache -------------------------------------------------------------------------------------------------
+    def _wrote(self, pos, toks):
+        """the slot's KV now holds toks at positions pos.. (computed from the prefix kv[:pos])"""
+        toks = list(toks)
+        if self.kv[pos:pos + len(toks)] != toks:
+            del self.kv[pos:]   # later positions were computed from another prefix
+            self.kv.extend(toks)
+
+    def _valid(self, c):
+        n = len(c.toks)
+        return n <= len(self.kv) and self.kv[:n] == c.toks
+
+    def _best_reuse(self, ids):
+        """(prefix length, source): source LIVE (the slot as it is), a Ckpt to load, or None (nothing reusable)"""
+        best, src = 0, None
+        c = lcp(self.hist, ids)
+        if c == len(self.hist) and 0 < c < len(ids):
+            best, src = c, self.LIVE
+        for ck in self.pool:
+            n = len(ck.toks)
+            if best < n < len(ids) and ids[:n] == ck.toks and self._valid(ck):
+                best, src = n, ck
+        return best, src
+
+    def _touch(self, c):
+        self._seq += 1; c.used = self._seq
+
+    def _forget(self, c):
+        self.pool.remove(c)
+        drop = getattr(self.eng, "drop", None)
+        if drop and self.pooled:
+            drop(c.id)
+
+    def _plan_ckpts(self, ids, reuse):
+        """absolute positions, inside this prompt's prefill, where a checkpoint is saved (before a message start)"""
+        if self.n_ckpt < 2 or not self.boundary_ids:
+            return []
+        end = len(ids) - 1      # the end checkpoint
+        bs = [q for q in range(1, end) if ids[q] in self.boundary_ids]
+        if not bs:
+            return []
+        pick = sorted(set([bs[0]] + bs[-2:]))
+        have = {len(c.toks): c for c in self.pool if self._valid(c) and ids[:len(c.toks)] == c.toks}
+        # spacing counts from the last rewindable point (a checkpoint), not from the live history: that cannot rewind
+        out, last = [], max(have, default=0)
+        for q in pick:
+            if q in have:
+                self._touch(have[q])   # still wanted: not the one this prompt's new saves evict
+        for q in pick:
+            if q > reuse and q - last >= self.ckpt_gap and q not in have:
+                out.append(q); last = q
+        return out[-(self.n_ckpt - 1):]
+
+    def _save(self):
+        """checkpoint the slot as it is now (hist); the least recently used one is evicted beyond n_ckpt"""
+        n = len(self.hist)
+        if n == 0:
+            return
+        for c in list(self.pool):
+            if not self._valid(c):
+                self._forget(c)
+            elif c.toks == self.hist:
+                self._touch(c); return
+        if self.pooled:
+            used = {c.id for c in self.pool}
+            while len(self.pool) >= self.n_ckpt:
+                self._forget(min(self.pool, key=lambda c: c.used))
+                used = {c.id for c in self.pool}
+            base = self.slot_id * self.ID_STRIDE
+            cid = next(base + j for j in range(self.ID_STRIDE) if base + j not in used)
+        else:
+            self.pool.clear(); cid = self.slot_id
+        if self.eng.save(cid) < 0:
+            return
+        c = Ckpt(list(self.hist), cid, 0); self._touch(c)
+        self.pool.append(c)
+
     def reusable_prefix(self, ids, cache=True):
-        """Exact prompt prefix length reusable from this slot's live history or checkpoint."""
+        """Exact prompt prefix length reusable from this slot's live history or a checkpoint."""
         if not cache or not ids:
             return 0
-        c = lcp(self.hist, ids)
-        if c == len(self.hist) and c < len(ids):
-            return c
-        if self.ckpt is not None and lcp(self.ckpt, ids) == len(self.ckpt) and len(self.ckpt) < len(ids):
-            return len(self.ckpt)
-        return 0
+        return self._best_reuse(ids)[0]
 
     def _launched(self, r, n, t_start):
         ms = 1000 * (time.perf_counter() - t_start)

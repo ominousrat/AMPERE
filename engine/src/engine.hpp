@@ -19,6 +19,7 @@ int           ae_topk(ae_engine * e, int K, float temp, int * ids, float * logit
 // recurrent state checkpoints in host RAM (GDN state, conv windows, PLE history, token history; KV entries are append-only)
 int           ae_state_save(ae_engine * e, int slot);
 int           ae_state_load(ae_engine * e, int slot);   // -1 if the slot is empty
+int           ae_state_drop(ae_engine * e, int slot);   // frees a checkpoint (ids 0..4095)
 int           ae_n_ctx(ae_engine * e);
 int           ae_n_slots(ae_engine * e);
 int           ae_slot_select(ae_engine * e, int slot);  // 0 on success, -1 on error
@@ -32,7 +33,8 @@ int           ae_batch_select(ae_engine * e, int i);       // make row i the log
 // row's logits stay readable (ae_verify_select). Then ae_accept(m) keeps toks[0..m) (1 <= m <= n); nothing is undone.
 int           ae_verify(ae_engine * e, const int * toks, int n, int * out);
 int           ae_accept(ae_engine * e, int m);
-int           ae_verify_max(ae_engine * e);
+int           ae_verify_max(ae_engine * e);                 // TMAX, or the wide (batched) path's width (AE_WIDE_VERIFY)
+void          ae_wide_stats(ae_engine * e, double * out);   // wide verifies, ms, replays, replay ms
 int           ae_verify_select(ae_engine * e, int i);
 void          ae_stats(ae_engine * e, double * out);    // expert hits, misses, promotions, steps, bank experts, cold experts
 int           ae_timing(ae_engine * e, double * out, int n);   // launch timing in ms, see engine.hip

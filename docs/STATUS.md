@@ -1,8 +1,16 @@
 # STATUS (update at the end of every session)
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so". Phase 4 (web UI, downloader, telemetry, profile template) is not started.
-**Last updated:** 2026-12-21 (native engine decode optimizations, ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
+**Last updated:** 2026-12-21 (ADR-0005 wide verify / checkpoint pool: code edit 248 → 309 t/s; before that ADR-0004: **131.4 t/s** at ubatch 2048 and **132.6 t/s** at ubatch 4096 on the 8-prompt greedy DFlash2 bench, **158.8 t/s** live server smoke test)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Wide verify, HybridDraft recovery, prompt checkpoint pool (2026-12-21, [ADR-0005](decisions/ADR-0005-wide-verify-and-prompt-checkpoints.md))
+
+Verified on the GPU 2026-12-21. Unit tests: 90 of 90 pass. **Code edit: 248 → 309 t/s** with byte-identical output. Normal code and prose: no regression (188 / 144 t/s). Details: ADR-0005 Results.
+- **HybridDraft**: one rejected n-gram draft no longer turns n-gram drafting off for the session. Passed-over matches are probed every 6th time. Length-3 matches are allowed (probe-only until proven). Drafts go past 3 tokens when wide verification pays.
+- **Wide verify** (`AE_WIDE_VERIFY`, default 16; `--wide-verify`): verifies of 5..16 tokens run on the batched path, on its own 16-row arena, so the overlay expert cache stays live. A partial accept rewinds to the untouched ring slot and replays the kept prefix (`AE_WIDE_REPLAY=mega|batch`). No new device code.
+- **Prompt checkpoint pool** (`--prompt-ckpts`, default 4 per slot, about 63 MiB of RAM each): checkpoints are saved at `<|im_start|>` boundaries (after the system prompt, and the last two messages) as well as at each prompt's end. This covers edited earlier messages and new chats that share a system prompt. KV validity is tracked per position (`Generator.kv`).
+- **Next**: DFlash2 catch-up injection is at most 4 positions per launch, and it eats the draft launches n-gram steps skip. Also look at wide-pass launch overhead (about 1,000 kernels: HIP graph for 8/16 tokens) and at decode attention.
 
 ## Native engine decode optimizations (2026-12-21, [ADR-0004](decisions/ADR-0004-native-decode-optimizations.md))
 
