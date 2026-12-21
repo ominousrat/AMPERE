@@ -10,25 +10,27 @@ It has two execution paths:
 
 ### Native HIP engine (`UD-IQ4_XS`, single user)
 
-Owner-reported live server speeds with `--dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0 --ctx 8192 --vram-reserve 1.5` (HQ3-LDLQ routed experts + Q4_K dense/lm_head + Q5_K DFlash2 draft, 2026-12-21):
+Owner-reported live multi-turn server run (`2026-12-21`, `--ubatch 4096 --vram-reserve 1.3 --ctx 8192 --dflash2 --dflash2-n-max 7 --kv-type-k q8_0 --kv-type-v q4_0 --spec-ngram ngram-mod --temp 0 --wide-verify 16 --learn --effort off`):
 
-| Workload | Decode |
-|---|---|
-| German prose | **110 t/s** |
-| Normal chat | **126 t/s** |
-| Code | **181 t/s** |
-
-Agent-measured after wide verify, prompt checkpoints and matrix-core decode attention (`2026-12-21`, `--dflash2 --dflash2-n-max 3 --spec-ngram ngram-mod --wide-verify 16 --temp 0 --kv-type-k q8_0 --kv-type-v q4_0`, greedy, desktop load so ±3%):
-
-| Workload | Short context | ~10.4k context |
+| Live server turn (~2.2–2.5k generated tokens) | Before (`n_max=3` cap, old wide-verify) | After (`decode8` + `TreeWY/DDTree` + `wmma_q8` + `SamDraft` + `QSA`) |
 |---|---|---|
-| Code | **189 t/s** | **184 t/s** (was 160) |
-| Prose | **137 t/s** | **132 t/s** (was 123) |
-| Code edit (copies the prompt) | **280–309 t/s** | **265–279 t/s** |
+| Initial long code generation (2.2–2.4k tok) | 203.1 t/s (`n_past` 374 → 2821) | **210.8 t/s** (`n_past` 446 → 2684; 214.9 t/s steady) |
+| Follow-up edit/continuation (2.2–2.5k tok, >2.7k ctx) | 210.8 t/s (`15 tok` wide = 55.4 ms) | **323.1 t/s** (**+53%**, 328.6 t/s steady; `15 tok` wide = **33.0 ms**, 88.1% accept) |
 
-Additional agent-measured native numbers (RX 9060 XT, `UD-IQ4_XS`, `ctx 8192`, DFlash2 `n_max 3`, KV `K=q8_0 / V=q4_0`):
-- **Prefill (`ubatch 2048–4096`):** ~980–1,170 t/s (`2026-12-21`).
-- **8-prompt greedy DFlash2 bench (before HQ3-LDLQ):** 131.4 t/s at `ubatch 2048`, 132.6 t/s at `ubatch 4096` (`2026-12-21`, see [ADR-0004](docs/decisions/ADR-0004-native-decode-optimizations.md)).
+Earlier owner-reported live speeds at `--dflash2-n-max 3 --vram-reserve 1.5` (`2026-12-21`): German prose **110 t/s**, normal chat **126 t/s**, code **181 t/s**.
+
+Agent-measured benchmark suite (`2026-12-21`, `--ctx 65536 --ubatch 4096 --vram-reserve 1.2 --kv-type-k q8_0 --kv-type-v q4_0 --spec-ngram ngram-mod --temp 0 --wide-verify 32`, desktop load ±3%):
+
+| Workload | Short context | ~10.5–10.9k context |
+|---|---|---|
+| Greenfield Code (`--dflash2-n-max 7`, lossless) | **201.8 t/s** (`AL = 4.65`) | **180.4–181.0 t/s** (`AL = 5.13–5.47`) |
+| Prose (`--dflash2-n-max 3` / `7` DDTree) | **148.3 t/s** / 139.5 t/s | **133.7 t/s** |
+| Code edit (copies the prompt, 100% byte-identical) | **493.0 cold / 578.3 t/s warm** (was 300) | **389.3 cold / 430.0 t/s warm** (was 265–279) |
+
+Additional agent-measured native numbers (RX 9060 XT, `UD-IQ4_XS`):
+- **QSA Lightning Indexer @ 16.6k context (`AE_QSA=1` vs `0`):** `wide24` **52.8 → 40.5 ms (−12.3 ms)**, `decode<4>` **18.3 → 16.5 ms**, `verify_tree` **22.9 → 21.8 ms**, `KL = 0.00024–0.00075`, 4/4 top-1 match (standalone `qsa_test`: **21.8×** attention speedup at 63k ctx).
+- **Opt-in SERE + MoE-Spec (`AE_SERE_COLD=1 AE_MOE_BUDGET=16`, exact anchor):** lifts short-ctx Tree code `182.1 → 193.3 t/s`, warm edit **503.4 t/s**, `decode8` `24.2 → 20.1–21.2 ms` (`med_kl = 0.012`).
+- **Prefill (`ubatch 2048–4096`):** ~920–1,170 t/s (`2026-12-21`).
 
 ### Legacy Vulkan comparison (llama.cpp + patch series)
 
@@ -43,16 +45,17 @@ Additional agent-measured native numbers (RX 9060 XT, `UD-IQ4_XS`, `ctx 8192`, D
 Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](docs/research/bench-phase2-baseline.md).
 
 ### How the native engine hits these speeds on 16 GB VRAM
-- **Persistent RDNA4 megakernel** (`engine/src/mega.hip`): one launch per decode/verify step (up to 4 tokens), zero per-op dispatch overhead.
+- **Persistent RDNA4 megakernels** (`engine/src/mega.hip` for 1–4 tokens, `engine/src/mega8.hip` `decode8` for 5–8 tokens): one launch per decode/verify step, zero per-op dispatch overhead, automatic block step-down retry on desktop GPU co-residency bursts.
+- **DFlash2 Block-8 + `DDTree` + `TreeWY`** (`--dflash2-n-max 7`): `draft_kernel8` drafts up to 7 tokens/step with exact Viterbi DP or best-first Diffusion Draft Trees (`DDTree`), verified in one `decode8` launch via exact division-free **TreeWY** Gated DeltaNet recurrence and ancestor-mask WMMA attention (`0.57 ms` `accept_tree` compaction).
 - **HQ3-LDLQ routed experts** (`AE_EXP_QUANT=hq3`, default): orthonormal `H32` Walsh–Hadamard rotation + 3-bit Lloyd–Max + per-expert imatrix LDLQ (3.25 bpw), shrinking routed experts from `16.25` → `12.19 GiB` (cached in `~/.cache/ampere`).
 - **Load-time requantization** (lossy, cached in `~/.cache/ampere`): dense projections + `lm_head` to `Q4_K` (`AE_REQUANT=auto`), DFlash2 draft to `Q5_K` (`AE_DF_REQUANT=q5_K`).
 - **Overlay expert cache** (`AE_OV_CACHE=1`): reuses idle prefill batch buffers during decode to hold extra hot experts with zero D2H eviction cost.
-- **Wide verify** (`--wide-verify 16`, default): n-gram drafts of up to 16 tokens are verified in one batched pass instead of 4-token megakernel steps, so code edits and text that copies the prompt run at 250–300 t/s ([ADR-0005](docs/decisions/ADR-0005-wide-verify-and-prompt-checkpoints.md)).
+- **Fast wide verify + SAM-Decoding + zero-replay rollback** (`--wide-verify 32`, default): online $O(1)$ Suffix Automaton (`SamDraft`) drafts up to 31 verbatim tokens verified in one batched pass using hybrid `dot4` + `v_wmma_i32_16x16x16_iu8` MoE GEMMs (`wmma_q8.hpp`) and `0.5–0.9 ms` zero-replay GDN/PLE rollback (`AE_WIDE_REPLAY=fast`), pushing code edits to **323–578 t/s** ([ADR-0005](docs/decisions/ADR-0005-wide-verify-and-prompt-checkpoints.md)).
+- **QSA Lightning Indexer** (`AE_QSA=1`, default): loads Qwen4's trained `indexer` weights (`kpool=4`, zero-LDS WMMA ReLU scorer + 2-stage radix top-512 pools = 2,048 KV positions) above 2,048 tokens so long coding contexts stay fast without scanning the full KV cache.
 - **Prompt checkpoint pool** (`--prompt-ckpts 4`, default): recurrent-state snapshots per conversation, so an edited message or a shared system prompt reuses the cached prefix instead of re-prefilling.
-- **Matrix-core decode attention** (`v_wmma_f32_16x16x16_f16`): from 1,024 cached positions the megakernel's attention runs on the WMMA units (2× faster at 10k context; short-context output is bit-identical to the old path) ([ADR-0006](docs/decisions/ADR-0006-decode-attention-on-matrix-cores.md)).
-- **Batched-pass attention & GDN:** GQA-grouped attention (one block serves all 8 query heads of a KV head), split-KV for long contexts, and a column-split DeltaNet recurrence speed up prefill and wide verify.
-- **Overlapped DFlash2 drafting:** deferred expert-cache bookkeeping and anchor embedding/PLE gather run while `draft_kernel` executes.
-- **Adaptive expert cache:** hot experts live in VRAM; cold misses stream from pinned RAM over PCIe and are promoted between steps.
+- **Matrix-core decode attention** (`v_wmma_f32_16x16x16_f16`): from 1,024 cached positions the megakernel's attention runs on the WMMA units ([ADR-0006](docs/decisions/ADR-0006-decode-attention-on-matrix-cores.md)).
+- **Opt-in SERE + MoE-Spec** (`AE_SERE_COLD=1|2`, `AE_MOE_BUDGET=B`, off by default): functional expert sketching reroutes cold PCIe misses and caps unique routed experts per layer during `decode8`.
+- **Overlapped DFlash2 drafting & adaptive expert cache:** deferred cache bookkeeping and anchor PLE gather overlap with `draft_kernel`; hot experts live in VRAM and cold misses promote between steps.
 
 ## Quick Start
 
@@ -66,11 +69,11 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
   --ubatch 2048 --vram-reserve 1.5 --ctx 8192 \
   --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0
 
-# Fastest for coding / editing (long context, greedy, n-gram + wide verify, learned expert bank)
+# Fastest for coding / editing (Block-8 DFlash2 + DDTree + SAM + wide verify 32 + QSA)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --ubatch 4096 --vram-reserve 1.2 --ctx 65536 \
-  --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0 \
-  --spec-ngram ngram-mod --temp 0 --wide-verify 16 --learn --effort off
+  --ubatch 4096 --vram-reserve 1.3 --ctx 65536 \
+  --dflash2 --dflash2-n-max 7 --kv-type-k q8_0 --kv-type-v q4_0 \
+  --spec-ngram ngram-mod --temp 0 --wide-verify 32 --learn --effort off
 
 # Multi-user run (4 concurrent slots, ~0.59 GiB extra VRAM at ctx 8192)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -121,9 +124,9 @@ Common `ampere run` flags:
 - `--users N` — concurrent conversations (default `1`; up to `16` on native).
 - `--kv-type-k`, `--kv-type-v` (`f16|q8_0|q4_0`) — KV cache types (setting only one sets both). Mixed `K=q8_0 / V=q4_0` keeps most of `q8_0` quality at smaller VRAM.
 - `--ubatch N` — prefill batch size (default `1024`; larger = faster long prompts, smaller expert bank).
-- `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..3`, default `3`; legacy Vulkan/CUDA supports `1..7`).
-- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (on by default in native when `--dflash2` is not used; combine with `--dflash2` for code edits).
-- `--wide-verify N` — native: verify n-gram drafts of up to `N` tokens in one batched pass (default `16`; `0` = off).
+- `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..7`, default `3`; `4..7` automatically activates `decode8` + `DDTree` + `TreeWY`).
+- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (uses online $O(1)$ `SamDraft` suffix automaton in native; combine with `--dflash2` for code edits).
+- `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off).
 - `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
 - `--learn` — native: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them.
 - `--temp T`, `--top-k K`, `--top-p P` — default sampling (requests can override). `--temp 0` = greedy, which gets the most out of drafts.
@@ -143,8 +146,14 @@ Native engine environment variables:
 | `AE_QUANTUM` | `4` | Decode launches per round-robin turn when `>1` users are active |
 | `AE_PREFILL_CHUNK` | `512` | Prefill chunk size when `>1` users are active |
 | `AE_DEADLINE_MS` | `2000` | Megakernel watchdog deadline before aborting a stalled launch |
-| `AE_WIDE_VERIFY` | `16` | Wide verify width (set by `--wide-verify`) |
-| `AE_WIDE_REPLAY` | `mega` | `batch` replays accepted wide-verify tokens with the batch path instead of the megakernel |
+| `AE_WIDE_VERIFY` | `32` | Wide verify width (set by `--wide-verify`, up to `32`) |
+| `AE_WIDE_REPLAY` | `fast` | Partial-accept rollback: `fast` (0.5–0.9 ms zero-replay GDN/PLE advance), `mega`, or `batch` |
+| `AE_WIDE_Q8` | `1` | Hybrid `dot4` + `iu8` WMMA MoE GEMM in wide verify (`0` = fp32 tile fallback) |
+| `AE_MEGA8` | `1` | Persistent 5–8 token megakernel `decode8` (`0` = disable, `force` = also use for 1–4 tok) |
+| `AE_DDTREE` | `1` | Best-first Diffusion Draft Trees + TreeWY verification when `n_max >= 4` (`0` = linear Viterbi) |
+| `AE_QSA` | `1` | Native Qwen4 QSA Lightning Indexer (top-2048 sparse attention above 2k ctx; `0` = dense) |
+| `AE_SERE_COLD` | `0` | Opt-in SERE cold-expert rerouting in `decode8` (`1`: draft tokens only / exact anchor; `2`: all tokens) |
+| `AE_MOE_BUDGET` | `0` | Opt-in MoE-Spec unique expert cap/layer in `decode8` (e.g. `16`, keeps anchor token 0 exact) |
 | `AE_LEARN` | unset | Same as `--learn` |
 | `AE_ATTN_GROUP` | `1` | GQA-grouped batch attention (`0` = per-head kernel) |
 | `AE_GDN_SPLIT` | `1` | Column-split DeltaNet recurrence in batched passes (`0` = old kernel) |
@@ -189,13 +198,13 @@ Legacy llama.cpp-only flags: `--ngram vram|ram|ssd`, `--experts vram|ram|ssd`, `
 
 | Path | What |
 |---|---|
-| [`engine/`](engine/) | Native RDNA4 HIP engine (`mega.hip`, `batch.hip`, `engine.hip`, `hostquant.hpp`) |
+| [`engine/`](engine/) | Native RDNA4 HIP engine (`mega.hip`, `mega8.hip`, `batch.hip`, `wmma_q8.hpp`, `mattn.hpp`, `engine.hip`, `hostquant.hpp`) |
 | [`ampere/native/`](ampere/native/) | Native engine Python bindings, tokenizer, sampler, scheduler, OpenAI-compatible HTTP server + web UI |
 | `ampere/` | Control plane: hardware detection, model profiles, memory planner, CLI, benchmarks |
 | `profiles/` | Model profiles (`qwen4_35b_a3b`, `muse_glimmer_30b`, `qwen35_0_8b`, `nemochonk_95b_a7b`, `generic`) |
 | [`patches/`](patches/) | llama.cpp patch series (see [patches/README.md](patches/README.md)) |
 | `ampere.sh` | Single entry point: build, sync, run, plan, test, bench, quantize, dflash2, imatrix, ppl |
-| [`docs/`](docs/) | Status log ([STATUS.md](docs/STATUS.md)), architecture, research, ADRs |
+| [`docs/`](docs/) | Engine overview & roadmap ([ENGINE_OVERVIEW.md](docs/ENGINE_OVERVIEW.md)), status log ([STATUS.md](docs/STATUS.md)), architecture, research, ADRs |
 | `tools/`, `tests/` | Helper scripts, benchmarks, and unit tests |
 
 ## Operational Notes

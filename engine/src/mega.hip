@@ -162,16 +162,20 @@ __device__ __forceinline__ void gsync(unsigned & target, int ph = 0, const MatD 
         s.tp_n = 0;
     }
     if (tid() == 0) {
-        if (bid() < 256) __hip_atomic_store(&g.in->prog[bid()], (int) (target / nbl()), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        if (g.trace && bid() < 256) g.trace[4096 + (target / nbl()) * 256 + bid()] = wall_clock64();
-        __hip_atomic_fetch_add(g.bar, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        unsigned spins = 0;
-        while (__hip_atomic_load(g.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
-            __builtin_amdgcn_s_sleep(AE_SLEEP);
-            if ((++spins & 1023) == 0) {   // a block never arrived: give up instead of hanging the desktop GPU
-                if (spins > (1u << 22) || dead() || __hip_atomic_load(&g.in->err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) {
-                    __hip_atomic_store(&g.in->err, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                    break;
+        if (__hip_atomic_load(&g.in->err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0) {
+            if (bid() < 256) __hip_atomic_store(&g.in->prog[bid()], (int) (target / nbl()), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (g.trace && bid() < 256) g.trace[4096 + (target / nbl()) * 256 + bid()] = wall_clock64();
+            __hip_atomic_fetch_add(g.bar, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            unsigned spins = 0;
+            while (__hip_atomic_load(g.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+                __builtin_amdgcn_s_sleep(AE_SLEEP);
+                if ((++spins & 1023) == 0) {   // a block never arrived: give up instead of hanging the desktop GPU
+                    if (dead() || __hip_atomic_load(&g.in->err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) break;
+                    if (spins > (1u << 22)) {
+                        int z = 0;
+                        __hip_atomic_compare_exchange_strong(&g.in->err, &z, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                        break;
+                    }
                 }
             }
         }

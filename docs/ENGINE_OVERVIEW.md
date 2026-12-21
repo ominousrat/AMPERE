@@ -370,6 +370,9 @@ flowchart LR
 2. ~~QSA Lightning Indexer (Top-2048 Sparse Attention, default on above 2k ctx; `AE_QSA=0` disables)~~:
    - Loads Qwen4's trained `indexer` weights (`Q8_0R`, `13.3 MiB` + `40 MiB` FP16 pooled keys at 64k ctx), fused into `wqkv` staging, zero-LDS RDNA4 WMMA ReLU scoring + 2-stage radix top-512 selection (`qsa_test`: `0.000e+00` err, `21.8×` attention speedup at 63k ctx).
    - Live 16.6k ctx check: `wide24` `52.8 → 40.5 ms` (**−12.3 ms**), `decode<4>` `18.3 → 16.5 ms`, `verify_tree` `22.9 → 21.8 ms`, `KL = 0.00024–0.00075`, 4/4 top-1 match.
+- **Owner live multi-turn chat A/B (`2026-12-21`, `--ctx 8192 --ubatch 4096 --vram-reserve 1.3 --dflash2-n-max 7 --wide-verify 16 --temp 0 --effort off`):**
+  - Initial long code turn (2.2–2.4k tok): `203.1 → 210.8 t/s` (`214.9 t/s` steady).
+  - Follow-up edit/continuation turn (2.2–2.5k tok, `n_past` > 2.7k): **`210.8 → 323.1 t/s`** (**+53%**, `328.6 t/s` steady; `15 tok` wide verify **`55.4 → 33.0 ms`**, `88.1%` draft acceptance).
 3. **Remaining levers to push greenfield code past 300–500 t/s:**
    - **HC mixer barrier fusion** (`hc_up` fused into downstream consumers to cut 80–160 barriers / ~1.5 ms lossless).
    - **Block-16 DFlash2 or multi-block / PEARL async draft overlap** (to push `AL` beyond Block-8's depth-7 ceiling of ~5.5 tok/step).

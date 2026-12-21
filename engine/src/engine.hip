@@ -473,7 +473,7 @@ struct ae_engine {
     void draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor);
     int draft(int anchor, int n_max, int * out);
     int draft_tree(int anchor, int max_nodes, int * toks, int * parents);
-    void wait_kernel(const char * what);
+    bool wait_kernel(const char * what, int nbl, bool allow_retry = false);
     void set_inputs(int tok);
     int step(int tok, bool head);
     void launch(const int * toks, int nt, bool head);
@@ -1847,9 +1847,16 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
     mg.want_head = head ? 1 : 0;
     mg.prefetch = prefetch_on;
     const double ts1 = now();
-    mk::launch_decode(st, mg, mega_blocks);
-    const double ts2 = now();
-    wait_kernel("step");
+    double ts2 = ts1;
+    for (;;) {
+        memset(in->prog, 0, (size_t) std::min(mega_blocks, 256) * sizeof(int));
+        mk::launch_decode(st, mg, mega_blocks);
+        ts2 = now();
+        if (wait_kernel("step", mega_blocks, mega_blocks > 16)) break;
+        const int next = std::max(16, mega_blocks - 8);
+        fprintf(stderr, "ae: step retrying with %d blocks (down from %d) due to desktop GPU co-residency contention\n", next, mega_blocks);
+        mega_blocks = next;
+    }
     const double ts3 = now();
     // Defer cache_step so it runs in parallel with draft_kernel when DFlash2 drafts the next block.
     pending_cache_nt = nt;
@@ -1875,9 +1882,16 @@ void ae_engine::launch8(const int * toks, int nt, bool head) {
     mg.prefetch = prefetch_on;
     mg.save_rb = (wide_replay_mode == 0 && rb_layers_d != nullptr) ? 1 : 0;
     const double ts1 = now();
-    mk::launch_decode8(st, mg, mega_blocks8);
-    const double ts2 = now();
-    wait_kernel("step8");
+    double ts2 = ts1;
+    for (;;) {
+        memset(in->prog, 0, (size_t) std::min(mega_blocks8, 256) * sizeof(int));
+        mk::launch_decode8(st, mg, mega_blocks8);
+        ts2 = now();
+        if (wait_kernel("step8", mega_blocks8, mega_blocks8 > 16)) break;
+        const int next = std::max(16, mega_blocks8 - 8);
+        fprintf(stderr, "ae: step8 retrying with %d blocks (down from %d) due to desktop GPU co-residency contention\n", next, mega_blocks8);
+        mega_blocks8 = next;
+    }
     const double ts3 = now();
     pending_cache_nt = nt;
     st_t[0] += ts1 - ts0; st_t[1] += ts2 - ts1; st_t[2] += ts3 - ts2; ++st_n;
@@ -1890,13 +1904,14 @@ void ae_engine::launch8(const int * toks, int nt, bool head) {
 }
 
 // wait for a megakernel launch (decode or draft) on st; a launch that does not finish is reported, not waited on
-void ae_engine::wait_kernel(const char * what) {
+bool ae_engine::wait_kernel(const char * what, int nbl, bool allow_retry) {
     static const int wait_us = getenv("AE_WAIT_US") ? atoi(getenv("AE_WAIT_US")) : 0;
     const double t0 = now();
+    const int nb_show = std::min(nbl, 256);
     while (hipStreamQuery(st) == hipErrorNotReady) {
         if (now() - t0 > 5.0) {
             fprintf(stderr, "ae: %s stuck (err=%d), last barrier per block:", what, in->err);
-            for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
+            for (int b = 0; b < nb_show; ++b) fprintf(stderr, " %d", in->prog[b]);
             fprintf(stderr, "\n");
             abort();
         }
@@ -1909,11 +1924,13 @@ void ae_engine::wait_kernel(const char * what) {
     if (in->err == 2) { in->err = 0; throw std::runtime_error(std::string(what) + ": megakernel launch passed its deadline (AE_DEADLINE_MS) and was abandoned"); }
     if (in->err) {
         fprintf(stderr, "ae: %s barrier timeout (err=%d), last barrier per block:", what, in->err);
-        for (int b = 0; b < mega_blocks; ++b) fprintf(stderr, " %d", in->prog[b]);
+        for (int b = 0; b < nb_show; ++b) fprintf(stderr, " %d", in->prog[b]);
         fprintf(stderr, "\n");
         in->err = 0;
+        if (allow_retry) return false;
         throw std::runtime_error(std::string(what) + ": megakernel barrier timeout (blocks not co-resident?)");
     }
+    return true;
 }
 
 int ae_engine::step(int tok, bool head) {
@@ -2027,9 +2044,16 @@ int ae_engine::verify_tree(const int * toks, const int * parents, int n, int * o
     }
     mg.want_head = 1; mg.prefetch = prefetch_on; mg.save_rb = 1;
     const double ts1 = now();
-    mk::launch_decode8(st, mg, mega_blocks8);
-    const double ts2 = now();
-    wait_kernel("step8_tree");
+    double ts2 = ts1;
+    for (;;) {
+        memset(in->prog, 0, (size_t) std::min(mega_blocks8, 256) * sizeof(int));
+        mk::launch_decode8(st, mg, mega_blocks8);
+        ts2 = now();
+        if (wait_kernel("step8_tree", mega_blocks8, mega_blocks8 > 16)) break;
+        const int next = std::max(16, mega_blocks8 - 8);
+        fprintf(stderr, "ae: step8_tree retrying with %d blocks (down from %d) due to desktop GPU co-residency contention\n", next, mega_blocks8);
+        mega_blocks8 = next;
+    }
     const double ts3 = now();
     in->is_tree = 0;
     pending_cache_nt = n;
@@ -2439,7 +2463,9 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
         for (int i = 1; i < nb; ++i) memcpy(din->emb[i], df_mask_emb.data(), sizeof(float) * n_embd);
     }
     const double t0 = now();
-    mk::launch_draft(st, mg, dg, mega_blocks, nb > mk::TMAX || n_inj > mk::TMAX);
+    const bool wide8 = nb > mk::TMAX || n_inj > mk::TMAX;
+    memset(in->prog, 0, (size_t) std::min(mega_blocks, 256) * sizeof(int));
+    mk::launch_draft(st, mg, dg, mega_blocks, wide8);
     // Overlap deferred cache bookkeeping and anchor PLE gather with draft_kernel execution.
     flush_cache_step();
     if (nb > 0 && anchor >= 0 && anchor < n_vocab) {
@@ -2458,7 +2484,13 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
             hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[j] * rb, pre_ple.data() + j * ple_dim, ple_dim);
         pre_tok = anchor;
     }
-    wait_kernel("draft");
+    while (!wait_kernel("draft", mega_blocks, mega_blocks > 16)) {
+        const int next = std::max(16, mega_blocks - 8);
+        fprintf(stderr, "ae: draft retrying with %d blocks (down from %d) due to desktop GPU co-residency contention\n", next, mega_blocks);
+        mega_blocks = next;
+        memset(in->prog, 0, (size_t) std::min(mega_blocks, 256) * sizeof(int));
+        mk::launch_draft(st, mg, dg, mega_blocks, wide8);
+    }
     df_ms += 1e3 * (now() - t0); ++df_launches;
     if (mg.trace) trace_collect(true);
 }
