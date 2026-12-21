@@ -10,9 +10,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 secs=${1:?usage: tools/gpu_run.sh <seconds> <command...>}; shift
 [ $# -gt 0 ] || { echo "usage: tools/gpu_run.sh <seconds> <command...>" >&2; exit 2; }
-if pgrep -f "ampere\.native serve|llama-server|build/ampere-engine" >/dev/null; then
-    echo "gpu_run: another GPU job is running (server or engine); stop it first:" >&2
-    pgrep -af "ampere\.native serve|llama-server|build/ampere-engine" >&2
+# a GPU compute job is a process holding /dev/kfd open (matching command lines also matched this script's own)
+busy=$({ find /proc/[0-9]*/fd -lname /dev/kfd 2>/dev/null || true; } | cut -d/ -f3 | sort -u)
+if [ -n "$busy" ]; then
+    echo "gpu_run: another GPU compute job is running; stop it first:" >&2
+    for p in $busy; do echo "  $p $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-160)" >&2; done
     exit 3
 fi
 export HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0
