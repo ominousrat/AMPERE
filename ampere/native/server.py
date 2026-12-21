@@ -2,15 +2,15 @@
 
 Endpoints: POST /v1/chat/completions, /v1/completions, /completion (llama-server style, used by ampere.bench),
 /tokenize, /detokenize; GET /v1/models, /health, /stats (telemetry), / (web UI).
-One engine sequence: requests are served one at a time (others wait).
+Supports multiple concurrent users (--users N): one dedicated scheduler thread interleaves turns across N slots.
 """
-import sys, json, os, threading, time, traceback, uuid
+import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
-from ampere.native.draft import AdaptiveDraft, DFlash2Draft, NgramDraft
+from ampere.native.draft import AdaptiveDraft, DFlash2Draft, LaunchCost, NgramDraft
 from ampere.native.engine import Engine
-from ampere.native.gen import Generator
+from ampere.native.gen import Generator, Result
 from ampere.native.gpumon import GpuMonitor
 from ampere.native.gguf_meta import read_kv
 from ampere.native.sampling import SamplingParams
@@ -49,9 +49,313 @@ def _sysfs_mem():
     return out
 
 
+def _zero_timing():
+    return {"launches": 0, "kernel_ms": 0.0, "inputs_ms": 0.0, "cache_ms": 0.0, "by_nt": {}}
+
+
+def _zero_stats():
+    return {"expert_hits": 0, "expert_misses": 0, "promotions": 0}
+
+
+def _accum_timing(acc, t0, t1):
+    if not t0 or not t1:
+        return
+    acc["launches"] += t1["launches"] - t0["launches"]
+    acc["kernel_ms"] += t1["kernel_ms"] - t0["kernel_ms"]
+    acc["inputs_ms"] += t1["inputs_ms"] - t0["inputs_ms"]
+    acc["cache_ms"] += t1["cache_ms"] - t0["cache_ms"]
+    by = acc["by_nt"]
+    for n, (c1, m1) in t1["by_nt"].items():
+        c0, m0 = t0["by_nt"].get(n, (0, 0.0))
+        if c1 > c0 or m1 > m0:
+            oc, om = by.get(n, (0, 0.0))
+            by[n] = (oc + (c1 - c0), om + (m1 - m0))
+
+
+def _accum_stats(acc, s0, s1):
+    if not s0 or not s1:
+        return
+    acc["expert_hits"] += s1["expert_hits"] - s0["expert_hits"]
+    acc["expert_misses"] += s1["expert_misses"] - s0["expert_misses"]
+    acc["promotions"] += s1["promotions"] - s0["promotions"]
+
+
+class _Job:
+    def __init__(self, task, ids, params, max_tokens, stop, cache):
+        self.task = task
+        self.ids = ids
+        self.params = params
+        self.max_tokens = max_tokens
+        self.stop = stop
+        self.cache = cache
+        self.out_q = queue.Queue()
+        self.cancelled = threading.Event()
+        self.slot_id = None
+        self.session = None
+        self.gpumon_mark = None
+        self.t_acc = None
+        self.s_acc = None
+
+
+class Scheduler:
+    """Dedicated single-thread GPU scheduler: interleaves turns across N sequence slots with prefix-cache affinity."""
+
+    def __init__(self, model, eng, gens, lock, stopping, gpumon=None, quantum=None, prefill_chunk=None):
+        self.model = model
+        self.eng = eng
+        self.gens = list(gens)
+        self.lock = lock
+        self.stopping = stopping
+        self.gpumon = gpumon
+        self.quantum = int(quantum if quantum is not None else os.environ.get("AE_QUANTUM", "4"))
+        self.prefill_chunk = int(prefill_chunk if prefill_chunk is not None else os.environ.get("AE_PREFILL_CHUNK", "512"))
+        self.cv = threading.Condition()
+        self.idle_slots = list(range(len(self.gens)))
+        self.slot_last_used = {s: 0 for s in range(len(self.gens))}
+        self.use_seq = 0
+        self.active = collections.deque()
+        self.waiting = collections.deque()
+        self._worker = None
+        self._next_task = 0
+        self.burst_t0 = None
+        self.burst_tokens = 0
+        self.burst_reqs = 0
+        self.burst_peak = 0
+        self.win_t0 = None
+        self.win_tokens = 0
+        self.last_agg = None
+
+    def _ensure_worker(self):
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._loop, name="ae-sched", daemon=True)
+            self._worker.start()
+
+    def submit(self, ids, params, max_tokens, stop, cache):
+        if not ids:
+            raise ValueError("empty prompt")
+        if len(ids) + 1 >= self.eng.n_ctx:
+            raise ValueError(f"prompt of {len(ids)} tokens does not fit the context of {self.eng.n_ctx}")
+        with self.cv:
+            self._next_task += 1
+            if self.model is not None:
+                self.model.requests = self._next_task
+            job = _Job(self._next_task, ids, params, max_tokens, stop, cache)
+            if self.stopping.is_set():
+                r = Result(prompt_total=len(ids), finish_reason="cancelled")
+                job.out_q.put(("done", r))
+                return job
+            self._ensure_worker()
+            self.waiting.append(job)
+            self.cv.notify_all()
+            return job
+
+    def wake(self):
+        with self.cv:
+            self.cv.notify_all()
+
+    def active_count(self):
+        with self.cv:
+            return len(self.active)
+
+    def queued_count(self):
+        with self.cv:
+            return len(self.waiting)
+
+    def _pick_slot(self, job):
+        # Prefer longest reusable prefix match, then empty unused slot (preserve warm caches), then LRU idle slot.
+        best = max(
+            self.idle_slots,
+            key=lambda s: (
+                self.gens[s].reusable_prefix(job.ids, job.cache),
+                1 if not self.gens[s].hist else 0,
+                -self.slot_last_used[s],
+            ),
+        )
+        self.idle_slots.remove(best)
+        return best
+
+    def _release_job(self, job, err=None):
+        clk = None
+        if job.gpumon_mark is not None and self.gpumon is not None:
+            clk = self.gpumon.release(job.gpumon_mark)
+            job.gpumon_mark = None
+        if err is not None:
+            job.out_q.put(("error", err))
+        else:
+            r = job.session.result if job.session is not None else Result(prompt_total=len(job.ids), finish_reason="cancelled")
+            if job.session is not None:
+                t0 = _zero_timing() if job.t_acc is not None else None
+                s0 = _zero_stats() if job.s_acc is not None else None
+                perf = perf_summary(r, t0, job.t_acc, s0, job.s_acc, clk)
+                if self.model is not None:
+                    self.model.last = dict(r.timings(), finish_reason=r.finish_reason, perf=perf)
+                log_event(job.task, "end", r, self.eng.n_ctx, slot=job.slot_id)
+                log_perf(job.task, perf, slot=job.slot_id)
+            job.out_q.put(("done", r))
+        with self.cv:
+            if job.slot_id is not None:
+                self.use_seq += 1
+                self.slot_last_used[job.slot_id] = self.use_seq
+                self.idle_slots.append(job.slot_id)
+            idle = not self.active and not self.waiting
+            if idle:
+                if self.burst_peak > 1 and self.burst_t0 is not None and self.burst_tokens > 0:
+                    dt = max(time.perf_counter() - self.burst_t0, 1e-6)
+                    tps = self.burst_tokens / dt
+                    self.last_agg = {
+                        "tokens": self.burst_tokens,
+                        "users": self.burst_reqs,
+                        "peak_concurrent": self.burst_peak,
+                        "seconds": dt,
+                        "tokens_per_second": tps,
+                    }
+                    print(f"slot        total: {self.burst_reqs} users (peak {self.burst_peak} concurrent) | "
+                          f"{self.burst_tokens} tokens in {dt:.2f}s, {tps:.2f} tokens per second", flush=True)
+                self.burst_t0 = None
+                self.burst_tokens = 0
+                self.burst_reqs = 0
+                self.burst_peak = 0
+                self.win_t0 = None
+                self.win_tokens = 0
+            elif len(self.active) <= 1:
+                self.win_t0 = None
+                self.win_tokens = 0
+            self.cv.notify_all()
+
+    def _admit_locked(self):
+        # Drop cancelled jobs still in the wait queue before assigning slots.
+        kept = collections.deque()
+        while self.waiting:
+            job = self.waiting.popleft()
+            if job.cancelled.is_set() or self.stopping.is_set():
+                r = Result(prompt_total=len(job.ids), finish_reason="cancelled")
+                job.out_q.put(("done", r))
+            else:
+                kept.append(job)
+        self.waiting = kept
+        while self.waiting and self.idle_slots:
+            job = self.waiting.popleft()
+            s = self._pick_slot(job)
+            job.slot_id = s
+            _log(job.task, ("launch_slot_", "processing task"), slot=s)
+
+            def make_on_token(j):
+                def _on(tok, piece):
+                    if j.cancelled.is_set():
+                        return False
+                    timings = j.session.result.timings() if j.session is not None else None
+                    j.out_q.put(("token", tok, piece, timings))
+                    return True
+                return _on
+
+            def make_on_event(j, slot):
+                def _ev(kind, res):
+                    if kind == "prefill":
+                        j.t_acc = _zero_timing() if hasattr(self.eng, "timing") else None
+                        j.s_acc = _zero_stats() if hasattr(self.eng, "stats") else None
+                        if self.gpumon is not None:
+                            j.gpumon_mark = self.gpumon.acquire()
+                    log_event(j.task, kind, res, self.eng.n_ctx, slot=slot)
+                return _ev
+
+            job.session = self.gens[s].start(
+                job.ids, job.params, max_tokens=job.max_tokens, stop=job.stop,
+                on_token=make_on_token(job), cache=job.cache,
+                should_stop=lambda j=job: j.cancelled.is_set() or self.stopping.is_set(),
+                on_event=make_on_event(job, s),
+            )
+            self.active.append(job)
+            self.burst_reqs += 1
+            self.burst_peak = max(self.burst_peak, len(self.active))
+            if len(self.active) > 1 and self.win_t0 is None:
+                self.win_t0 = time.perf_counter()
+                self.win_tokens = 0
+
+    def _loop(self):
+        while not self.stopping.is_set():
+            with self.cv:
+                self._admit_locked()
+                if not self.active:
+                    self.cv.wait(timeout=0.5)
+                    continue
+                job = self.active.popleft()
+                n_active = len(self.active) + 1
+            if n_active == 1:
+                pchunk, mlaunches = None, 1
+            else:
+                pchunk, mlaunches = self.prefill_chunk, self.quantum
+            err = None
+            more = False
+            with self.lock:
+                if self.stopping.is_set():
+                    if job.session is not None:
+                        job.session.result.finish_reason = "cancelled"
+                        job.session._finish()
+                    more = False
+                else:
+                    was_decode = job.session.phase == "decode"
+                    prev_n = job.session.result.predicted_n
+                    t0 = self.eng.timing() if was_decode and hasattr(self.eng, "timing") else None
+                    s0 = self.eng.stats() if was_decode and hasattr(self.eng, "stats") else None
+                    try:
+                        more = job.session.step(prefill_chunk=pchunk, max_launches=mlaunches)
+                    except Exception as ex:
+                        err = ex
+                        more = False
+                    if err is None:
+                        delta_n = job.session.result.predicted_n - prev_n
+                        if delta_n > 0:
+                            if self.burst_t0 is None:
+                                self.burst_t0 = job.session.t1 or time.perf_counter()
+                            self.burst_tokens += delta_n
+                            if self.win_t0 is not None:
+                                self.win_tokens += delta_n
+                        if n_active > 1 and self.win_t0 is not None:
+                            now = time.perf_counter()
+                            dt = now - self.win_t0
+                            if dt >= 5.0 and self.win_tokens > 0:
+                                tps = self.win_tokens / dt
+                                self.last_agg = {
+                                    "tokens": self.win_tokens,
+                                    "users": n_active,
+                                    "peak_concurrent": self.burst_peak,
+                                    "seconds": dt,
+                                    "tokens_per_second": tps,
+                                }
+                                print(f"slot        total: {n_active} active users | {self.win_tokens} tokens in {dt:.2f}s, {tps:.2f} tokens per second", flush=True)
+                                self.win_t0 = now
+                                self.win_tokens = 0
+                        if was_decode and job.t_acc is not None:
+                            _accum_timing(job.t_acc, t0, self.eng.timing())
+                            _accum_stats(job.s_acc, s0, self.eng.stats())
+            if more and not self.stopping.is_set():
+                with self.cv:
+                    self.active.append(job)
+            else:
+                self._release_job(job, err=err)
+        # Drain any remaining active/queued jobs cleanly so HTTP handler threads wake up.
+        with self.cv:
+            rem_active = list(self.active); self.active.clear()
+            rem_wait = list(self.waiting); self.waiting.clear()
+        for job in rem_active:
+            if job.session is not None and job.session.phase != "done":
+                job.session.result.finish_reason = "cancelled"
+                job.session._finish()
+            self._release_job(job)
+        for job in rem_wait:
+            job.out_q.put(("done", Result(prompt_total=len(job.ids), finish_reason="cancelled")))
+
+    def stop(self, timeout=60.0):
+        self.stopping.set()
+        with self.cv:
+            self.cv.notify_all()
+        if self._worker is not None and self._worker is not threading.current_thread():
+            self._worker.join(timeout=timeout)
+
+
 class Model:
     def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
-                 dflash2_n_max=3):
+                 dflash2_n_max=3, users=1):
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
@@ -67,14 +371,20 @@ class Model:
         env = dict(env or {})
         if dflash2:
             env["AE_DFLASH2"] = dflash2
+        if int(users) > 1:
+            env["AE_USERS"] = str(int(users))
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
         self.gpumon = GpuMonitor(self.eng.pci_bus_id())
         if dflash2:   # DFlash2 block drafts (n-gram lookup is not combined with them)
-            spec = DFlash2Draft(self.eng, dflash2_n_max)
-            print(f"speculative decoding: DFlash2, {spec.n_max} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
-        else:
-            spec = AdaptiveDraft(NgramDraft()) if spec_ngram else None
-        self.gen = Generator(self.eng, self.tok, stop, spec=spec)
+            print(f"speculative decoding: DFlash2, {max(1, min(int(dflash2_n_max), self.eng.draft_max))} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
+        def make_spec():
+            if dflash2:
+                return DFlash2Draft(self.eng, dflash2_n_max)
+            return AdaptiveDraft(NgramDraft()) if spec_ngram else None
+        self.n_slots = max(1, int(getattr(self.eng, "n_slots", 1)))
+        shared_cost = LaunchCost(max(1, getattr(self.eng, "verify_max", 1)))
+        self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost) for s in range(self.n_slots)]
+        self.gen = self.gens[0]
         d = SamplingParams()
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
         d.top_k = int(self.kv.get("general.sampling.top_k", d.top_k))
@@ -86,6 +396,7 @@ class Model:
         self.chat_kwargs = dict(chat_kwargs or {})
         self.lock = threading.Lock()
         self.stopping = threading.Event()   # shutdown: generation ends at its next token (see serve)
+        self.sched = Scheduler(self, self.eng, self.gens, self.lock, self.stopping, self.gpumon)
         self.started = time.time()
         self.requests = 0
         self.last = {}
@@ -120,32 +431,32 @@ class Model:
         return text, thinking, tools
 
 
-# llama-server style log lines (slot 0: the native server runs one sequence)
-def _log(task, msg):
-    print(f"slot {msg[0]:>12}: id  0 | task {task} | {msg[1]}", flush=True)
+# llama-server style log lines
+def _log(task, msg, slot=0):
+    print(f"slot {msg[0]:>12}: id {slot:2d} | task {task} | {msg[1]}", flush=True)
 
 
-def log_event(task, kind, r, n_ctx):
+def log_event(task, kind, r, n_ctx, slot=0):
     t = r.timings()
     if kind == "start":
-        _log(task, ("launch_slot_", "processing task"))
+        _log(task, ("launch_slot_", "processing task"), slot=slot)
     elif kind == "prefill":
         if r.cached:
-            _log(task, ("update_slots", f"n_past = {r.cached}, prompt cache reused"))
-        _log(task, ("update_slots", f"new prompt, n_ctx_slot = {n_ctx}, n_prompt_tokens = {r.prompt_total}, n_tokens evaluated = {r.prompt_n}"))
-        _log(task, ("update_slots", f"prompt done, n_past = {r.prompt_total}, {t['prompt_ms']:.2f} ms, {t['prompt_per_second']:.2f} tokens per second"))
+            _log(task, ("update_slots", f"n_past = {r.cached}, prompt cache reused"), slot=slot)
+        _log(task, ("update_slots", f"new prompt, n_ctx_slot = {n_ctx}, n_prompt_tokens = {r.prompt_total}, n_tokens evaluated = {r.prompt_n}"), slot=slot)
+        _log(task, ("update_slots", f"prompt done, n_past = {r.prompt_total}, {t['prompt_ms']:.2f} ms, {t['prompt_per_second']:.2f} tokens per second"), slot=slot)
     elif kind == "progress":
         d = f", draft acceptance {t['draft_n_accepted']}/{t['draft_n']}" if t["draft_n"] else ""
-        _log(task, ("update_slots", f"generating, n_decoded = {t['predicted_n']}, {t['predicted_per_second']:.2f} tokens per second{d}"))
+        _log(task, ("update_slots", f"generating, n_decoded = {t['predicted_n']}, {t['predicted_per_second']:.2f} tokens per second{d}"), slot=slot)
     elif kind == "end":
-        _log(task, ("print_timing", ""))
+        _log(task, ("print_timing", ""), slot=slot)
         pn, pm, gn, gm = t["prompt_n"], t["prompt_ms"], t["predicted_n"], t["predicted_ms"]
         print(f"prompt eval time = {pm:10.2f} ms / {pn:5d} tokens ({pm / max(pn, 1):8.2f} ms per token, {t['prompt_per_second']:8.2f} tokens per second)")
         print(f"       eval time = {gm:10.2f} ms / {gn:5d} tokens ({gm / max(gn, 1):8.2f} ms per token, {t['predicted_per_second']:8.2f} tokens per second)")
         print(f"      total time = {pm + gm:10.2f} ms / {pn + gn:5d} tokens")
         if t["draft_n"]:
             print(f"draft acceptance rate = {t['draft_n_accepted'] / t['draft_n']:.5f} ({t['draft_n_accepted']:5d} accepted / {t['draft_n']:5d} generated)")
-        _log(task, ("release", f"stop processing: n_past = {r.prompt_total + gn}, finish reason = {r.finish_reason}"))
+        _log(task, ("release", f"stop processing: n_past = {r.prompt_total + gn}, finish reason = {r.finish_reason}"), slot=slot)
         sys.stdout.flush()
 
 
@@ -177,7 +488,7 @@ def perf_summary(r, t0, t1, s0, s1, clk):
     return out
 
 
-def log_perf(task, p):
+def log_perf(task, p, slot=0):
     parts = []
     for n, v in p["launches"].items():
         k = f", kernel {v['kernel_ms']:.1f}" if "kernel_ms" in v else ""
@@ -186,7 +497,7 @@ def log_perf(task, p):
         line = "launches " + " | ".join(parts)
         if "host_ms" in p:
             line += f"; per launch: kernel {p['kernel_ms']:.1f} ms, host {p['host_ms']:.2f} ms (inputs {p['inputs_ms']:.2f}, cache {p['cache_ms']:.2f})"
-        _log(task, ("perf", line))
+        _log(task, ("perf", line), slot=slot)
     x = []
     if "experts_vram_pct" in p:
         x.append(f"experts {p['experts_vram_pct']:.1f}% from VRAM, {p['experts_ram_per_launch']:.1f} from RAM per launch, {p['promotions']} promoted")
@@ -196,7 +507,7 @@ def log_perf(task, p):
         b = f", busy {g['busy_avg']:.0f}%" if g.get("busy_avg") is not None else ""
         x.append(f"GPU clock {g['sclk_avg']:.0f} MHz (min {g['sclk_min']}, max {g['sclk_max']}){m}{b}")
     if x:
-        _log(task, ("perf", "; ".join(x)))
+        _log(task, ("perf", "; ".join(x)), slot=slot)
     sys.stdout.flush()
 
 
@@ -238,12 +549,14 @@ def make_handler(M: Model):
                                                                     "meta": {"n_ctx": M.eng.n_ctx, "n_vocab": M.eng.n_vocab, "engine": "ampere-native"}}]})
             if p in ("/stats", "/metrics"):
                 s = M.eng.stats(); tot = s["expert_hits"] + s["expert_misses"]
+                active = M.sched.active_count()
                 return self._json(200, {"model": M.name, "engine": "ampere-native", "n_ctx": M.eng.n_ctx, "requests": M.requests,
-                                        "busy": M.lock.locked(), "last": M.last,
+                                        "slots": M.n_slots, "active_slots": active, "queued": M.sched.queued_count(),
+                                        "busy": active > 0 or M.lock.locked(), "last": M.last, "aggregate": M.sched.last_agg,
                                         "expert_cache_hit_rate": s["expert_hits"] / tot if tot else None, "expert_stats": s,
                                         "placement": M.eng.info(), "memory": _sysfs_mem()})
             if p in ("/props",):
-                return self._json(200, {"default_generation_settings": {"n_ctx": M.eng.n_ctx}, "total_slots": 1, "model_path": M.path,
+                return self._json(200, {"default_generation_settings": {"n_ctx": M.eng.n_ctx}, "total_slots": M.n_slots, "model_path": M.path,
                                         "chat_template": M.kv.get("tokenizer.chat_template", "")})
             if p in ("/", "/index.html"):
                 b = open(os.path.join(HERE, "webui.html"), "rb").read()
@@ -282,28 +595,20 @@ def make_handler(M: Model):
 
         # ------------------------------------------------------------ generation
         def _run(self, ids, params, max_tokens, stop, cache, on_piece):
-            with M.lock:
-                M.requests += 1
-                task = M.requests
-                _log(task, ("launch_slot_", "processing task"))
-                snap = {}
-
-                def on_event(kind, res):
-                    if kind == "prefill":   # decode accounting starts after the prompt
-                        snap["t"], snap["s"] = M.eng.timing(), M.eng.stats()
-                        M.gpumon.start()
-                    log_event(task, kind, res, M.eng.n_ctx)
-
-                try:
-                    r = M.gen.generate(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_piece, cache=cache,
-                                       on_event=on_event, should_stop=M.stopping.is_set)
-                finally:
-                    clk = M.gpumon.stop()
-                perf = perf_summary(r, snap.get("t"), M.eng.timing(), snap.get("s"), M.eng.stats(), clk)
-                M.last = dict(r.timings(), finish_reason=r.finish_reason, perf=perf)
-                log_event(task, "end", r, M.eng.n_ctx)
-                log_perf(task, perf)
-                return r
+            job = M.sched.submit(ids, params, max_tokens=max_tokens, stop=stop, cache=cache)
+            while True:
+                item = job.out_q.get()
+                kind = item[0]
+                if kind == "token":
+                    _, tok, piece, timings = item
+                    if on_piece and on_piece(tok, piece, timings) is False:
+                        job.cancelled.set()
+                        M.sched.wake()
+                        return Result(prompt_total=len(ids), finish_reason="cancelled")
+                elif kind == "done":
+                    return item[1]
+                elif kind == "error":
+                    raise item[1]
 
         def _stream_head(self):
             self.send_response(200); self._cors()
@@ -339,24 +644,24 @@ def make_handler(M: Model):
             self._stream_head()
             sp = StreamSplitter(thinking)
 
-            def chunk(delta, fin=None, extra=None):
+            def chunk(delta, fin=None, extra=None, timings=None):
                 o = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": M.name,
                      "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
                 if extra:
                     o.update(extra)
-                elif M.gen.live is not None:
-                    o["timings"] = M.gen.live.timings()   # live speed in every chunk (the final one carries the totals)
+                elif timings is not None:
+                    o["timings"] = timings   # live speed in every chunk (the final one carries the totals)
                 _sse(self, o)
 
             chunk({"role": "assistant", "content": None})
 
-            def on_piece(_t, s):
+            def on_piece(_t, s, timings=None):
                 try:
                     for kind, piece in sp.push(s) if _t is not None or s else []:
-                        chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece})
+                        chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece}, timings=timings)
                     if _t is None:
                         for kind, piece in sp.finish():
-                            chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece})
+                            chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece}, timings=timings)
                 except (BrokenPipeError, ConnectionResetError):
                     return False
                 return True
@@ -364,12 +669,12 @@ def make_handler(M: Model):
             if r.finish_reason == "cancelled":
                 return
             for kind, piece in sp.finish():
-                chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece})
+                chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece}, timings=r.timings())
             calls = parse_tool_calls(sp.tool, tools) if sp.tool and tools else []
             if sp.tool and not calls:
-                chunk({"content": sp.tool})
+                chunk({"content": sp.tool}, timings=r.timings())
             for i, c in enumerate(calls):
-                chunk({"tool_calls": [dict(c, index=i)]})
+                chunk({"tool_calls": [dict(c, index=i)]}, timings=r.timings())
             fin = "tool_calls" if calls else r.finish_reason
             usage = {"prompt_tokens": len(ids), "completion_tokens": r.predicted_n, "total_tokens": len(ids) + r.predicted_n}
             chunk({}, fin, {"timings": r.timings(), "usage": usage})
@@ -400,14 +705,14 @@ def make_handler(M: Model):
                                         "timings": r.timings()})
             self._stream_head()
 
-            def on_piece(_t, s):
+            def on_piece(_t, s, timings=None):
                 try:
                     if s:
                         o = ({"content": s, "stop": False} if native else
                              {"id": cid, "object": "text_completion", "created": created, "model": M.name,
                               "choices": [{"index": 0, "text": s, "finish_reason": None}]})
-                        if M.gen.live is not None:
-                            o["timings"] = M.gen.live.timings()
+                        if timings is not None:
+                            o["timings"] = timings
                         _sse(self, o)
                 except (BrokenPipeError, ConnectionResetError):
                     return False
@@ -432,7 +737,8 @@ def serve(model: Model, host="0.0.0.0", port=8080):
     def term(*_):   # systemctl stop / kill: shut down like Ctrl-C (the engine saves its expert statistics on close)
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, term)
-    print(f"ampere-native: serving {model.name} on http://{host}:{port}", flush=True)
+    slots = f" ({model.n_slots} slots)" if getattr(model, "n_slots", 1) > 1 else ""
+    print(f"ampere-native: serving {model.name} on http://{host}:{port}{slots}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -455,6 +761,8 @@ def shutdown_engine(model, timeout=60.0):
             signal.signal(sig, again)
         except ValueError:   # not the main thread
             pass
+    if getattr(model, "sched", None) is not None:
+        model.sched.stop(timeout=timeout)
     if model.lock.acquire(timeout=timeout):
         model.eng.close()
         return True

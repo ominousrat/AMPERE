@@ -343,3 +343,245 @@ class TestShutdown(unittest.TestCase):
         for call in (lambda: e.step(1), lambda: e.stats(), lambda: e.verify([1, 2]), lambda: e.timing()):
             with self.assertRaises(EngineError):
                 call()
+
+
+class FakeMultiSlotEngine:
+    """Deterministic multi-slot engine: each sequence produces tokens derived solely from its own fed history."""
+    n_ctx = 512
+    n_vocab = 64
+    verify_max = 1
+
+    def __init__(self, n_slots=4, delay=0.0):
+        self.n_slots = n_slots
+        self.active_slot = 0
+        self.delay = delay
+        self.seqs = [[] for _ in range(n_slots)]
+        self.ckpts = {}
+        self.switch_log = []
+        self._launches = 0
+
+    def select_slot(self, slot):
+        assert 0 <= slot < self.n_slots
+        if slot != self.active_slot:
+            self.active_slot = slot
+            self.switch_log.append(slot)
+
+    def _next_tok(self):
+        seq = self.seqs[self.active_slot]
+        # Deterministic function of the slot's full token sequence (catches any cross-slot leakage).
+        h = 0
+        for i, t in enumerate(seq):
+            h = (h * 31 + t + i) % 50
+        return 10 + h
+
+    def step(self, t, want=True):
+        if self.delay:
+            import time
+            time.sleep(self.delay)
+        self.seqs[self.active_slot].append(int(t))
+        self._launches += 1
+        return self._next_tok() if want else -1
+
+    def batch(self, toks, n_out=0):
+        for t in toks:
+            self.seqs[self.active_slot].append(int(t))
+        return []
+
+    def reset(self):
+        self.seqs[self.active_slot] = []
+
+    def save(self, slot=0):
+        self.ckpts[slot] = list(self.seqs[self.active_slot])
+        return 0
+
+    def load(self, slot=0):
+        if slot not in self.ckpts:
+            return -1
+        self.seqs[self.active_slot] = list(self.ckpts[slot])
+        return len(self.seqs[self.active_slot])
+
+    def logits(self):
+        import numpy as np
+        arr = np.full(self.n_vocab, -10.0, dtype=np.float32)
+        arr[self._next_tok()] = 10.0
+        return arr
+
+    def timing(self):
+        return {"launches": self._launches, "kernel_ms": float(self._launches), "inputs_ms": 0.0, "cache_ms": 0.0,
+                "by_nt": {1: (self._launches, float(self._launches))}}
+
+    def stats(self):
+        return {"expert_hits": self._launches * 10, "expert_misses": 0, "promotions": 0, "steps": self._launches}
+
+    def close(self):
+        pass
+
+
+class FakeAlphaTok:
+    def token_bytes(self, t):
+        return chr(65 + (t % 26)).encode()
+
+
+def _ref_tokens(prompt, max_tokens):
+    e = FakeMultiSlotEngine(n_slots=1)
+    g = Generator(e, FakeAlphaTok(), stop_ids={99})
+    r = g.generate(prompt, SamplingParams(temperature=0), max_tokens=max_tokens)
+    return r.tokens
+
+
+class TestMultiUserScheduler(unittest.TestCase):
+    def _make_sched(self, n_slots=2, delay=0.002):
+        import threading
+        from ampere.native.server import Scheduler
+        eng = FakeMultiSlotEngine(n_slots=n_slots, delay=delay)
+        gens = [Generator(eng, FakeAlphaTok(), stop_ids={99}, slot_id=s) for s in range(n_slots)]
+        lock = threading.Lock()
+        stopping = threading.Event()
+        return eng, gens, lock, stopping, Scheduler(None, eng, gens, lock, stopping, gpumon=None, quantum=2, prefill_chunk=4)
+
+    def _run_job(self, sched, prompt, max_tokens=16, on_token=None, cache=True):
+        job = sched.submit(prompt, SamplingParams(temperature=0), max_tokens=max_tokens, stop=(), cache=cache)
+        seen = []
+        while True:
+            item = job.out_q.get(timeout=5.0)
+            if item[0] == "token":
+                seen.append(item[1])
+                if on_token and on_token(item[1], item[2]) is False:
+                    job.cancelled.set()
+                    sched.wake()
+                    return None, seen
+            elif item[0] == "done":
+                return item[1], seen
+            elif item[0] == "error":
+                raise item[1]
+
+    def test_concurrent_users_match_single_and_interleave(self):
+        import threading
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)
+        prompts = [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11]]
+        refs = [_ref_tokens(p, 14) for p in prompts]
+        results = [None, None]
+        def worker(i):
+            results[i], _ = self._run_job(sched, prompts[i], max_tokens=14)
+        try:
+            ths = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+            for t in ths: t.start()
+            for t in ths: t.join(timeout=5.0)
+        finally:
+            sched.stop(timeout=5.0)
+        self.assertEqual([r.tokens for r in results], refs)
+        self.assertGreaterEqual(len(eng.switch_log), 2)   # actually interleaved across slots
+
+    def test_queuing_more_requests_than_slots(self):
+        import threading
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.001)
+        prompts = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
+        refs = [_ref_tokens(p, 8) for p in prompts]
+        results = [None] * 4
+        def worker(i):
+            results[i], _ = self._run_job(sched, prompts[i], max_tokens=8)
+        try:
+            ths = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in ths: t.start()
+            for t in ths: t.join(timeout=5.0)
+        finally:
+            sched.stop(timeout=5.0)
+        self.assertEqual([r.tokens for r in results], refs)
+
+    def test_prefix_cache_slot_affinity(self):
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.0)
+        try:
+            pA1 = [1, 2, 3, 4, 5]
+            pB1 = [20, 21, 22, 23, 24]
+            rA1, _ = self._run_job(sched, pA1, max_tokens=4)
+            rB1, _ = self._run_job(sched, pB1, max_tokens=4)
+            pA2 = pA1 + rA1.tokens + [30, 31]
+            pB2 = pB1 + rB1.tokens + [40, 41]
+            rA2, _ = self._run_job(sched, pA2, max_tokens=4)
+            rB2, _ = self._run_job(sched, pB2, max_tokens=4)
+        finally:
+            sched.stop(timeout=5.0)
+        self.assertGreater(rA2.cached, 0)
+        self.assertGreater(rB2.cached, 0)
+        self.assertEqual(rA2.tokens, _ref_tokens(pA2, 4))
+        self.assertEqual(rB2.tokens, _ref_tokens(pB2, 4))
+
+    def test_cancel_one_user_keeps_other_alive(self):
+        import threading
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)
+        p1 = [1, 2, 3, 4, 5, 6]
+        p2 = [15, 16, 17, 18, 19, 20]
+        ref2 = _ref_tokens(p2, 16)
+        out = {}
+        def user1():
+            count = 0
+            def stop_after_3(_t, _s):
+                nonlocal count
+                count += 1
+                return count < 3
+            out["u1"] = self._run_job(sched, p1, max_tokens=16, on_token=stop_after_3)
+        def user2():
+            out["u2"] = self._run_job(sched, p2, max_tokens=16)
+        try:
+            t1 = threading.Thread(target=user1); t2 = threading.Thread(target=user2)
+            t1.start(); t2.start()
+            t1.join(timeout=5.0); t2.join(timeout=5.0)
+        finally:
+            sched.stop(timeout=5.0)
+        self.assertIsNone(out["u1"][0])
+        self.assertEqual(out["u2"][0].tokens, ref2)
+        self.assertEqual(out["u2"][0].finish_reason, "length")
+
+    def test_shutdown_with_active_scheduler(self):
+        import signal, threading
+        from ampere.native.server import shutdown_engine
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.005)
+        closed = []
+        eng.close = lambda: closed.append(True)
+        class M:
+            pass
+        m = M(); m.eng = eng; m.lock = lock; m.stopping = stopping; m.sched = sched
+        job = sched.submit([1, 2, 3, 4], SamplingParams(temperature=0), max_tokens=200, stop=(), cache=True)
+        # Wait until at least one token is produced before shutting down.
+        item = job.out_q.get(timeout=5.0)
+        self.assertEqual(item[0], "token")
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            self.assertTrue(shutdown_engine(m, timeout=5.0))
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+        self.assertEqual(closed, [True])
+        self.assertFalse(m.lock.acquire(blocking=False))
+
+    def test_logs_aggregate_tokens_per_second(self):
+        import contextlib, io, threading
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)
+        buf = io.StringIO()
+        results = [None, None]
+        def worker(i, p):
+            results[i], _ = self._run_job(sched, p, max_tokens=12)
+        try:
+            with contextlib.redirect_stdout(buf):
+                t1 = threading.Thread(target=worker, args=(0, [1, 2, 3, 4]))
+                t2 = threading.Thread(target=worker, args=(1, [5, 6, 7, 8]))
+                t1.start(); t2.start()
+                t1.join(timeout=5.0); t2.join(timeout=5.0)
+        finally:
+            sched.stop(timeout=5.0)
+        out = buf.getvalue()
+        self.assertIn("slot        total:", out)
+        self.assertIn("tokens per second", out)
+        self.assertIsNotNone(sched.last_agg)
+        self.assertEqual(sched.last_agg["tokens"], results[0].predicted_n + results[1].predicted_n)
+        self.assertEqual(sched.last_agg["peak_concurrent"], 2)
+
+        # Single-user run must not emit the multi-user aggregate line.
+        buf2 = io.StringIO()
+        eng2, gens2, lock2, stopping2, sched2 = self._make_sched(n_slots=2, delay=0.0)
+        try:
+            with contextlib.redirect_stdout(buf2):
+                self._run_job(sched2, [1, 2, 3], max_tokens=6)
+        finally:
+            sched2.stop(timeout=5.0)
+        self.assertNotIn("slot        total:", buf2.getvalue())

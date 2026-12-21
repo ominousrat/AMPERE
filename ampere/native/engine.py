@@ -10,7 +10,7 @@ class EngineError(RuntimeError):
 
 
 class Engine:
-    _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "logits", "topk", "n_past",
+    _CALLS = frozenset(("step", "batch", "verify", "accept", "verify_select", "select", "select_slot", "logits", "topk", "n_past",
                         "reset", "save", "load", "stats", "info", "timing", "pci_bus_id", "draft", "draft_stats"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
@@ -58,11 +58,19 @@ class Engine:
             self._draft = True
         except AttributeError:
             self._draft = False
+        try:   # multi-user sequence slots (env AE_USERS at load)
+            L.ae_n_slots.restype = c_int; L.ae_n_slots.argtypes = [vp]
+            L.ae_slot_select.restype = c_int; L.ae_slot_select.argtypes = [vp, c_int]
+            self._slots = True
+        except AttributeError:
+            self._slots = False
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
         self.n_vocab = L.ae_n_vocab(self.e)
         self.n_ctx = L.ae_n_ctx(self.e)
+        self.n_slots = L.ae_n_slots(self.e) if self._slots else 1
+        self.active_slot = 0
         self.batch_max = L.ae_batch_max(self.e)
         self.verify_max = L.ae_verify_max(self.e)
         self.draft_max = L.ae_draft_max(self.e) if self._draft else 0   # 0: no DFlash2 draft loaded
@@ -144,6 +152,18 @@ class Engine:
         if n < 0:
             raise EngineError("ae_topk failed")
         return list(self._ids[:n]), list(self._lg[:n]), self._lse.value
+
+    def select_slot(self, slot):
+        slot = int(slot)
+        if slot == self.active_slot:
+            return
+        if not self._slots:
+            if slot != 0:
+                raise EngineError("ae_slot_select not supported by this engine build")
+            return
+        if self.lib.ae_slot_select(self.e, slot) != 0:
+            raise EngineError(f"ae_slot_select({slot}) failed")
+        self.active_slot = slot
 
     def n_past(self):
         return self.lib.ae_n_past(self.e)

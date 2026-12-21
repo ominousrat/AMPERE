@@ -31,6 +31,7 @@ def add_args(s):
     s.add_argument("--kv-type-k", default=None, choices=["f16", "q8_0", "q4_0"], help="K cache type (default f16)")
     s.add_argument("--kv-type-v", default=None, choices=["f16", "q8_0", "q4_0"], help="V cache type (default f16)")
     s.add_argument("--ubatch", type=int, default=0, help="prompt tokens per batched pass (default 1024); larger = faster long prompts, less expert VRAM")
+    s.add_argument("--users", type=int, default=1, help="concurrent conversations (default 1, up to 16)")
     s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
                    help="re-quantize dense weights at load (lossy, cached in ~/.cache/ampere; needs the model's imatrix in "
                         "~/models-ampere): auto = Q4_K for the lm_head and the projections, q4_K = every dense weight "
@@ -67,7 +68,7 @@ def open_model(o):
         kw["reasoning_effort"] = o.effort
     d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
     return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off",
-                 dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max)
+                 dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, users=max(1, o.users))
 
 
 def main(argv=None):

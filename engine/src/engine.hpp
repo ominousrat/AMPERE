@@ -20,6 +20,8 @@ int           ae_topk(ae_engine * e, int K, float temp, int * ids, float * logit
 int           ae_state_save(ae_engine * e, int slot);
 int           ae_state_load(ae_engine * e, int slot);   // -1 if the slot is empty
 int           ae_n_ctx(ae_engine * e);
+int           ae_n_slots(ae_engine * e);
+int           ae_slot_select(ae_engine * e, int slot);  // 0 on success, -1 on error
 // batched path: n tokens in one pass (prompt prefill, draft verification); logits for the last n_out (<= 16) tokens.
 // Returns the arg-max after the last token (-1 if n_out == 0, -2 on error). ae_batch_max: the largest n (AE_UBATCH).
 int           ae_batch(ae_engine * e, const int * toks, int n, int n_out);

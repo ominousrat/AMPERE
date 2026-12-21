@@ -87,8 +87,23 @@ struct ae_engine {
     Inputs * in = nullptr; Inputs * in_d = nullptr;
     std::vector<float> logits_host;
     unsigned long long * tk_keys = nullptr; float * tk_lse = nullptr; void * tk_scratch = nullptr;
-    struct Ckpt { std::vector<std::vector<uint8_t>> bufs; std::vector<int> history; bool ok = false; };
+    struct Ckpt { std::vector<std::vector<uint8_t>> bufs; std::vector<int> history; int df_done = 0; bool ok = false; };
     std::vector<Ckpt> ckpt = std::vector<Ckpt>(8);
+    struct Slot {
+        std::vector<uint8_t *> kc, vc;   // [n_layer], non-null on attention layers
+        uint8_t * rec_buf = nullptr;     // contiguous 1-slice recurrent backup (only when n_slots > 1)
+        __half * df_kc[mk::df::NL] = {};
+        __half * df_vc[mk::df::NL] = {};
+        float * df_feat = nullptr;
+        std::vector<int> history;
+        int sslot = 0;
+        int df_done = 0;
+    };
+    int n_slots = 1, cur_slot = 0;
+    size_t rec_bytes = 0, slot_bytes = 0;
+    std::vector<Slot> slots;
+    std::vector<mk::LayerD *> Ld_slots;
+    void select_slot(int target);
     // every device buffer that holds per-sequence recurrent state: (pointer, bytes)
     int sslot = 0;            // the state-ring slot the next token reads (mk::NSL slots)
     int last_nt = 0;          // tokens of the last verify launch (accept() keeps a prefix)
@@ -811,6 +826,14 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     HC(hipSetDevice(0));
     HC(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
 
+    n_slots = std::clamp(getenv("AE_USERS") ? atoi(getenv("AE_USERS")) : 1, 1, 16);
+    slots.assign(n_slots, Slot{});
+    for (int s = 0; s < n_slots; ++s) {
+        slots[s].kc.assign(n_layer, nullptr);
+        slots[s].vc.assign(n_layer, nullptr);
+    }
+    ckpt.resize(std::max<size_t>(8, (size_t) n_slots));
+
     L.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
         Layer & l = L[il]; const std::string p = "blk." + std::to_string(il) + ".";
@@ -830,7 +853,14 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
             l.wqkv = matg({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
             l.wo = mat({p + "attn_output.weight"});
             l.q_norm = f32(p + "attn_q_norm.weight"); l.k_norm = f32(p + "attn_k_norm.weight");
-            l.kc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_k)); l.vc = dalloc<uint8_t>((size_t) ctx * n_kv * k::kv_row_bytes(kv_v));
+            const size_t kb = (size_t) ctx * n_kv * k::kv_row_bytes(kv_k);
+            const size_t vb = (size_t) ctx * n_kv * k::kv_row_bytes(kv_v);
+            for (int s = 0; s < n_slots; ++s) {
+                slots[s].kc[il] = dalloc<uint8_t>(kb);
+                slots[s].vc[il] = dalloc<uint8_t>(vb);
+                slot_bytes += kb + vb;
+            }
+            l.kc = slots[0].kc[il]; l.vc = slots[0].vc[il];
         }
         l.router = mat({p + "ffn_gate_inp.weight", p + "ffn_gate_inp_shexp.weight"});
         const bool gu_hq3 = f.need(p + "ffn_gate_exps.weight").type == (uint32_t) k::HQ3;
@@ -845,6 +875,14 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
             if (cw.type != gguf::F16) throw std::runtime_error("ple_conv1d is not F16");
             l.ple_cw = (__half *) dupload(cw.data, cw.nbytes);
             l.ple_hist = dalloc<float>((size_t) mk::NSL * (ple_kern - 1) * ple_ngram * hc * n_embd);
+        }
+    }
+    if (n_slots > 1) {
+        rec_bytes = 0;
+        for (const auto & b : state_bufs()) rec_bytes += b.second;
+        for (int s = 0; s < n_slots; ++s) {
+            slots[s].rec_buf = dalloc<uint8_t>(rec_bytes);
+            slot_bytes += rec_bytes;
         }
     }
     hc_head_norm = f32("output_hc_norm.weight");
@@ -1334,7 +1372,14 @@ void ae_engine::build_mega() {
         d.cap = -1;
         for (size_t k = 0; k < df_taps.size(); ++k) if (df_taps[k] == il) d.cap = (int) k;
     }
-    Ld = (mk::LayerD *) dupload(ld.data(), ld.size() * sizeof(mk::LayerD));
+    Ld_slots.resize(n_slots);
+    for (int s = 0; s < n_slots; ++s) {
+        for (int il = 0; il < n_layer; ++il) {
+            if (!L[il].recr) { ld[il].kc = slots[s].kc[il]; ld[il].vc = slots[s].vc[il]; }
+        }
+        Ld_slots[s] = (mk::LayerD *) dupload(ld.data(), ld.size() * sizeof(mk::LayerD));
+    }
+    Ld = Ld_slots[0];
     res1 = dalloc<float>(hc * n_embd); ple_kv = dalloc<float>(hc * n_embd + n_embd);
     moe_w = dalloc<float>(n_used + 1); moe_ids = dalloc<int>(n_used);
     amax = dalloc<unsigned long long>(1); bar = dalloc<unsigned>(1);
@@ -1385,6 +1430,52 @@ void ae_engine::build_mega() {
     g.npf = std::clamp(getenv("AE_PFB") ? atoi(getenv("AE_PFB")) : 0, 0, std::max(0, std::min(16, pr.multiProcessorCount * per_cu - mega_blocks)));
     if (getenv("AE_TRACE")) { g.trace = dalloc<unsigned long long>(TRN); HC(hipHostMalloc((void **) &trace_h, TRN * 8, 0)); }
     fprintf(stderr, "ae: megakernel %d blocks + %d prefetch blocks (%d CUs, %d blocks/CU fit)\n", mega_blocks, g.npf, pr.multiProcessorCount, per_cu);
+    if (n_slots > 1) fprintf(stderr, "ae: %d user slots (%.2f GiB KV + state)\n", n_slots, slot_bytes / 1073741824.0);
+}
+
+void ae_engine::select_slot(int target) {
+    if (target < 0 || target >= n_slots) throw std::runtime_error("slot out of range");
+    if (target == cur_slot) return;
+    if (last_nt != 0) throw std::runtime_error("cannot switch slot with unaccepted verify tokens");
+    flush_cache_step();
+    pre_tok = -1;
+    Slot & old = slots[cur_slot];
+    size_t off = 0;
+    for (const auto & b : state_bufs()) {
+        HC(hipMemcpyAsync(old.rec_buf + off, b.first, b.second, hipMemcpyDeviceToDevice, st));
+        off += b.second;
+    }
+    old.history = std::move(history);
+    old.sslot = sslot;
+    old.df_done = df_done;
+    cur_slot = target;
+    sslot = 0;
+    last_nt = 0;
+    b_last_out = 0;
+    lsel = logits;
+    Slot & nw = slots[target];
+    history = std::move(nw.history);
+    df_done = nw.df_done;
+    off = 0;
+    for (const auto & b : state_bufs()) {
+        HC(hipMemcpyAsync(b.first, nw.rec_buf + off, b.second, hipMemcpyDeviceToDevice, st));
+        off += b.second;
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        if (!L[il].recr) {
+            L[il].kc = nw.kc[il];
+            L[il].vc = nw.vc[il];
+        }
+    }
+    Ld = Ld_slots[target];
+    mg.L = Ld;
+    if (df_on) {
+        for (int l = 0; l < mk::df::NL; ++l) {
+            dg.L[l].kc = df_kc[l] = nw.df_kc[l];
+            dg.L[l].vc = df_vc[l] = nw.df_vc[l];
+        }
+        dg.feat = mg.feat = nw.df_feat;
+    }
 }
 
 // the PLE table rows of token tok after hist[0..n_hist) (ctx[0] = tok, ctx[s] = s-th predecessor; an EOS or the
@@ -1674,7 +1765,13 @@ void ae_engine::load_draft(const std::string & path) {
         L.attn_norm = f32(p + "attn_norm.weight", &F); L.ffn_norm = f32(p + "ffn_norm.weight", &F);
         L.q_norm = f32(p + "attn_q_norm.weight", &F); L.k_norm = df_kn[l] = f32(p + "attn_k_norm.weight", &F);
         L.conv_a_base = f32(p + "attn_conv_base", &F); L.conv_f_base = f32(p + "ffn_conv_base", &F);
-        L.kc = df_kc[l] = dalloc<__half>((size_t) D::RING * D::NKV * D::HD); L.vc = df_vc[l] = dalloc<__half>((size_t) D::RING * D::NKV * D::HD);
+        const size_t dkvn = (size_t) D::RING * D::NKV * D::HD;
+        for (int s = 0; s < n_slots; ++s) {
+            slots[s].df_kc[l] = dalloc<__half>(dkvn);
+            slots[s].df_vc[l] = dalloc<__half>(dkvn);
+            slot_bytes += 2 * dkvn * sizeof(__half);
+        }
+        L.kc = df_kc[l] = slots[0].df_kc[l]; L.vc = df_vc[l] = slots[0].df_vc[l];
     }
     df_fc = dm({"fc.weight"});
     if (df_fc.K != D::NTAP * 2048 || df_fc.rows != n_embd) throw std::runtime_error("DFlash2 draft: fc shape");
@@ -1699,7 +1796,12 @@ void ae_engine::load_draft(const std::string & path) {
         (nm[9] == 'p' ? d.sel_prev : d.sel_next) = (const uint8_t *) dupload(t.data, t.nbytes);
     }
     d.enc_norm = df_encn = f32("enc.output_norm.weight", &F); d.out_norm = f32("output_norm.weight", &F);
-    d.feat = dalloc<float>((size_t) D::FR * D::NTAP * n_embd);
+    const size_t dfeatn = (size_t) D::FR * D::NTAP * n_embd;
+    for (int s = 0; s < n_slots; ++s) {
+        slots[s].df_feat = dalloc<float>(dfeatn);
+        slot_bytes += dfeatn * sizeof(float);
+    }
+    d.feat = slots[0].df_feat;
     const size_t T = mk::TMAX, E = n_embd;
     d.x0 = dalloc<float>(T * E); d.ginj = dalloc<float>(T * E); d.kvraw = dalloc<float>(T * D::NL * 4 * D::HD);
     d.x = dalloc<float>(T * E); d.xn = dalloc<float>(T * E); d.dyn = dalloc<float>(T * D::DYN); d.dyn2 = dalloc<float>(T * D::DYN);
@@ -2057,6 +2159,7 @@ int ae_n_vocab(ae_engine * e) { return e->n_vocab; }
 int ae_n_past(ae_engine * e) { return (int) e->history.size(); }
 void ae_reset(ae_engine * e) {
     e->flush_cache_step(); e->pre_tok = -1;
+    HC(hipStreamSynchronize(e->st));
     e->history.clear(); e->sslot = 0; e->last_nt = 0; e->df_done = 0;
     for (auto & l : e->L) {
         if (l.recr) {
@@ -2122,19 +2225,25 @@ int ae_state_save(ae_engine * e, int slot) {
     HC(hipStreamSynchronize(e->st));
     c.bufs.resize(bufs.size());
     for (size_t i = 0; i < bufs.size(); ++i) { c.bufs[i].resize(bufs[i].second); HC(hipMemcpy(c.bufs[i].data(), bufs[i].first, bufs[i].second, hipMemcpyDeviceToHost)); }
-    c.history = e->history; c.ok = true;
+    c.history = e->history; c.df_done = e->df_done; c.ok = true;
     return 0;
 }
 int ae_state_load(ae_engine * e, int slot) {
     if (slot < 0 || slot >= (int) e->ckpt.size() || !e->ckpt[slot].ok) return -1;
+    e->flush_cache_step(); e->pre_tok = -1; e->last_nt = 0;
     auto & c = e->ckpt[slot]; auto bufs = e->state_bufs();
     HC(hipStreamSynchronize(e->st));
     for (size_t i = 0; i < bufs.size(); ++i) HC(hipMemcpy(bufs[i].first, c.bufs[i].data(), bufs[i].second, hipMemcpyHostToDevice));
     e->history = c.history;
-    e->df_done = (int) e->history.size();   // the draft KV of earlier positions is still valid (see draft())
+    e->df_done = std::min(c.df_done, (int) e->history.size());   // the draft KV of earlier positions is still valid (see draft())
     return (int) e->history.size();
 }
 int ae_n_ctx(ae_engine * e) { return e->ctx; }
+int ae_n_slots(ae_engine * e) { return e->n_slots; }
+int ae_slot_select(ae_engine * e, int slot) {
+    try { e->select_slot(slot); return 0; }
+    catch (const std::exception & ex) { fprintf(stderr, "ae_slot_select: %s\n", ex.what()); return -1; }
+}
 int ae_draft(ae_engine * e, int anchor, int n_max, int * out) {
     try { return e->draft(anchor, n_max, out); }
     catch (const std::exception & ex) { fprintf(stderr, "ae_draft: %s\n", ex.what()); return -2; }

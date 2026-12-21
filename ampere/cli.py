@@ -13,9 +13,14 @@ def run_native(o, prof, kv):
         print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
               f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. The legacy llama.cpp path still runs it: --backend vulkan", file=sys.stderr)
         return 1
-    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth, "--users": o.users != 1,
+    pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth,
                "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
                "--no-gpu-mode": o.no_gpu_mode, "--moe-cache-cpu-share": o.moe_cache_cpu_share is not None}
+    users = o.users
+    if users < 1:
+        print("ampere: --users must be >= 1", file=sys.stderr); return 1
+    if users > 16:
+        print(f"WARNING: the native engine supports at most 16 concurrent users (--users {users} -> 16)"); users = 16
     draft = None
     if o.dflash2:
         from ampere.dflash2 import find_draft, check_draft
@@ -33,7 +38,7 @@ def run_native(o, prof, kv):
     reserve = 2.5 if o.vram_reserve is None else o.vram_reserve
     ctx = o.ctx or 32768
     print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
-    print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", effort {o.effort}" if o.effort else "")
+    print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", {users} users" if users > 1 else "") + (f", effort {o.effort}" if o.effort else "")
           + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "")
           + (f", DFlash2 n_max {n_max}" if draft else ""))
     if ignored:
@@ -47,6 +52,7 @@ def run_native(o, prof, kv):
         return 0
     sys.stdout.flush()
     argv = ["serve", o.gguf, "--ctx", str(ctx), "--vram-reserve", str(reserve), "--host", o.host, "--port", str(o.port)]
+    if users > 1: argv += ["--users", str(users)]
     if o.effort: argv += ["--effort", o.effort]
     # the native engine's n-gram drafts are on unless switched off (any llama.cpp ngram mode name means on)
     if o.spec_ngram == "off": argv += ["--spec-ngram", "off"]
