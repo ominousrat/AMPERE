@@ -18,6 +18,14 @@ Owner-reported live server speeds with `--dflash2 --dflash2-n-max 3 --kv-type-k 
 | Normal chat | **126 t/s** |
 | Code | **181 t/s** |
 
+Agent-measured after wide verify, prompt checkpoints and matrix-core decode attention (`2026-12-21`, `--dflash2 --dflash2-n-max 3 --spec-ngram ngram-mod --wide-verify 16 --temp 0 --kv-type-k q8_0 --kv-type-v q4_0`, greedy, desktop load so ±3%):
+
+| Workload | Short context | ~10.4k context |
+|---|---|---|
+| Code | **189 t/s** | **184 t/s** (was 160) |
+| Prose | **137 t/s** | **132 t/s** (was 123) |
+| Code edit (copies the prompt) | **280–309 t/s** | **265–279 t/s** |
+
 Additional agent-measured native numbers (RX 9060 XT, `UD-IQ4_XS`, `ctx 8192`, DFlash2 `n_max 3`, KV `K=q8_0 / V=q4_0`):
 - **Prefill (`ubatch 2048–4096`):** ~980–1,170 t/s (`2026-12-21`).
 - **8-prompt greedy DFlash2 bench (before HQ3-LDLQ):** 131.4 t/s at `ubatch 2048`, 132.6 t/s at `ubatch 4096` (`2026-12-21`, see [ADR-0004](docs/decisions/ADR-0004-native-decode-optimizations.md)).
@@ -39,6 +47,10 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 - **HQ3-LDLQ routed experts** (`AE_EXP_QUANT=hq3`, default): orthonormal `H32` Walsh–Hadamard rotation + 3-bit Lloyd–Max + per-expert imatrix LDLQ (3.25 bpw), shrinking routed experts from `16.25` → `12.19 GiB` (cached in `~/.cache/ampere`).
 - **Load-time requantization** (lossy, cached in `~/.cache/ampere`): dense projections + `lm_head` to `Q4_K` (`AE_REQUANT=auto`), DFlash2 draft to `Q5_K` (`AE_DF_REQUANT=q5_K`).
 - **Overlay expert cache** (`AE_OV_CACHE=1`): reuses idle prefill batch buffers during decode to hold extra hot experts with zero D2H eviction cost.
+- **Wide verify** (`--wide-verify 16`, default): n-gram drafts of up to 16 tokens are verified in one batched pass instead of 4-token megakernel steps, so code edits and text that copies the prompt run at 250–300 t/s ([ADR-0005](docs/decisions/ADR-0005-wide-verify-and-prompt-checkpoints.md)).
+- **Prompt checkpoint pool** (`--prompt-ckpts 4`, default): recurrent-state snapshots per conversation, so an edited message or a shared system prompt reuses the cached prefix instead of re-prefilling.
+- **Matrix-core decode attention** (`v_wmma_f32_16x16x16_f16`): from 1,024 cached positions the megakernel's attention runs on the WMMA units (2× faster at 10k context; short-context output is bit-identical to the old path) ([ADR-0006](docs/decisions/ADR-0006-decode-attention-on-matrix-cores.md)).
+- **Batched-pass attention & GDN:** GQA-grouped attention (one block serves all 8 query heads of a KV head), split-KV for long contexts, and a column-split DeltaNet recurrence speed up prefill and wide verify.
 - **Overlapped DFlash2 drafting:** deferred expert-cache bookkeeping and anchor embedding/PLE gather run while `draft_kernel` executes.
 - **Adaptive expert cache:** hot experts live in VRAM; cold misses stream from pinned RAM over PCIe and are promoted between steps.
 
@@ -53,6 +65,12 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --ubatch 2048 --vram-reserve 1.5 --ctx 8192 \
   --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0
+
+# Fastest for coding / editing (long context, greedy, n-gram + wide verify, learned expert bank)
+./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ubatch 4096 --vram-reserve 1.2 --ctx 65536 \
+  --dflash2 --dflash2-n-max 3 --kv-type-k q8_0 --kv-type-v q4_0 \
+  --spec-ngram ngram-mod --temp 0 --wide-verify 16 --learn --effort off
 
 # Multi-user run (4 concurrent slots, ~0.59 GiB extra VRAM at ctx 8192)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -104,7 +122,11 @@ Common `ampere run` flags:
 - `--kv-type-k`, `--kv-type-v` (`f16|q8_0|q4_0`) — KV cache types (setting only one sets both). Mixed `K=q8_0 / V=q4_0` keeps most of `q8_0` quality at smaller VRAM.
 - `--ubatch N` — prefill batch size (default `1024`; larger = faster long prompts, smaller expert bank).
 - `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..3`, default `3`; legacy Vulkan/CUDA supports `1..7`).
-- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (on by default in native when `--dflash2` is not used).
+- `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (on by default in native when `--dflash2` is not used; combine with `--dflash2` for code edits).
+- `--wide-verify N` — native: verify n-gram drafts of up to `N` tokens in one batched pass (default `16`; `0` = off).
+- `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
+- `--learn` — native: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them.
+- `--temp T`, `--top-k K`, `--top-p P` — default sampling (requests can override). `--temp 0` = greedy, which gets the most out of drafts.
 - `--requant auto|off|q5_K|q4_K` — native load-time dense/lm_head requantization.
 - `--effort off|low|high|xhigh` — default reasoning effort (`off` disables `<think>`).
 - `--host ADDR` / `--port N` — default `0.0.0.0:8080`.
@@ -121,6 +143,14 @@ Native engine environment variables:
 | `AE_QUANTUM` | `4` | Decode launches per round-robin turn when `>1` users are active |
 | `AE_PREFILL_CHUNK` | `512` | Prefill chunk size when `>1` users are active |
 | `AE_DEADLINE_MS` | `2000` | Megakernel watchdog deadline before aborting a stalled launch |
+| `AE_WIDE_VERIFY` | `16` | Wide verify width (set by `--wide-verify`) |
+| `AE_WIDE_REPLAY` | `mega` | `batch` replays accepted wide-verify tokens with the batch path instead of the megakernel |
+| `AE_LEARN` | unset | Same as `--learn` |
+| `AE_ATTN_GROUP` | `1` | GQA-grouped batch attention (`0` = per-head kernel) |
+| `AE_GDN_SPLIT` | `1` | Column-split DeltaNet recurrence in batched passes (`0` = old kernel) |
+| `AE_TRACE`, `AE_LOOPT`, `AE_BPROF` | unset | Profiling: megakernel phase trace, batch-pass timing, synced per-phase batch profile |
+
+Build-time switch (`AE_CFLAGS=... ./ampere.sh engine-build`): `-DAE_MATT_WMMA=0` restores the FMA decode-attention path everywhere, and `-DAE_MATT_MIN=N` moves the matrix-core threshold (default `1024` positions).
 
 ## Other Backends & Models (llama.cpp path)
 
