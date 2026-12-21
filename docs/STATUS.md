@@ -2,8 +2,19 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-21 (500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **93 of 93 pass**)
+**Last updated:** 2026-12-21 (draft policy corrections: code edits +5 to +9%, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **99 of 99 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Draft policy corrections and host-path fixes (2026-12-21, [ADR-0007](decisions/ADR-0007-draft-policy-and-host-path.md))
+
+Branch `draft-policy`, not merged yet. Host code only, no device code changed. Verified on the RX 9060 XT 2026-12-21 with identical tokens on both builds; unit tests: **99 of 99 pass**.
+- **Code edits +5 to +9%**: short ctx 363 → 396 t/s (first pass) and 375 → 404 t/s (again); 10.6k ctx 394 → 412 and 408 → 433 t/s. Edits that copy most of the file gain 8 to 27%, edits that touch every method about nothing. `HybridDraft` forced a useless DFlash2 launch after every second wide verify, and long verbatim matches shared the acceptance estimate of short ones.
+- **Draft tree calibration** (`AE_DF_CALIB=0` disables): the DFlash2 selector is overconfident; the correction adapts to the text, per user slot. +2.8% on 12 held-out texts, German +7 to +8%, one Kotlin text 4% slower.
+- **Temperature > 0**: one top-k synchronisation per launch instead of one per token. **Long ctx**: no history copies.
+- **Fixed a data race**: `/stats` (polled by the web UI) ran the expert-cache bookkeeping from a second thread. It now returns the scheduler's last copy of the counters.
+- New tool `tools/bench_forced.py`: times a fixed output text. Use it for draft-policy changes; ordinary A/Bs compare different texts (±5%).
+- **Open: stalled draft launches.** At the default 40 blocks a draft launch sometimes waits about 1 s for its last block (2 of 9 logged runs), then the engine drops to 32 blocks until it restarts, which costs 3%. Suspected cause: expert copies queued on a second GPU queue right after the draft kernel starts `[unverified]`. Testing that provokes stalls on the desktop GPU, so ask the owner first (ADR-0007, Open).
+- **Next**: those stalls. After that GPU kernels are about 95% of a step, so further gains need kernel work: wide verify (~45 ms at 31 tokens) and HC mixer barrier fusion.
 
 ## 500 tok/s Route — Stages 0, 1, and 2a/2b (`decode8`, zero-replay rollback, `wmma_q8`, SAM-Decoding, DFlash2 Block-8) (2026-12-21)
 

@@ -151,6 +151,7 @@ Native engine environment variables:
 | `AE_WIDE_Q8` | `1` | Hybrid `dot4` + `iu8` WMMA MoE GEMM in wide verify (`0` = fp32 tile fallback) |
 | `AE_MEGA8` | `1` | Persistent 5–8 token megakernel `decode8` (`0` = disable, `force` = also use for 1–4 tok) |
 | `AE_DDTREE` | `1` | Best-first Diffusion Draft Trees + TreeWY verification when `n_max >= 4` (`0` = linear Viterbi) |
+| `AE_DF_CALIB` | `1` | Self-adjusting calibration of the draft-tree probabilities ([ADR-0007](docs/decisions/ADR-0007-draft-policy-and-host-path.md); `0` = raw) |
 | `AE_QSA` | `1` | Native Qwen4 QSA Lightning Indexer (top-2048 sparse attention above 2k ctx; `0` = dense) |
 | `AE_SERE_COLD` | `0` | Opt-in SERE cold-expert rerouting in `decode8` (`1`: draft tokens only / exact anchor; `2`: all tokens) |
 | `AE_MOE_BUDGET` | `0` | Opt-in MoE-Spec unique expert cap/layer in `decode8` (e.g. `16`, keeps anchor token 0 exact) |

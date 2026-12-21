@@ -89,7 +89,10 @@ struct ae_engine {
     Inputs * in = nullptr; Inputs * in_d = nullptr;
     void * tabset_d = nullptr;   // per layer: the expert tables and the gate/up/down stride (apply_table_updates)
     std::vector<float> logits_host;
+    // sampling: top-K keys and log-sum-exp of up to TKR logits rows, written by the GPU into pinned memory (ae_topk)
+    static constexpr int TKR = 8;
     unsigned long long * tk_keys = nullptr; float * tk_lse = nullptr; void * tk_scratch = nullptr;
+    const float * tk_row[TKR] = {}; int tk_n = 0, tk_K = 0; float tk_temp = 0.f;   // rows held (tk_n = 0: none)
     struct Ckpt { std::vector<std::vector<uint8_t>> bufs; std::vector<int> history; int df_done = 0; bool ok = false; };
     std::vector<Ckpt> ckpt = std::vector<Ckpt>(8);
     struct Slot {
@@ -102,6 +105,7 @@ struct ae_engine {
         std::vector<int> history;
         int sslot = 0;
         int df_done = 0;
+        float dt_f = 0.5f;
     };
     int n_slots = 1, cur_slot = 0;
     size_t rec_bytes = 0, slot_bytes = 0;
@@ -372,6 +376,7 @@ struct ae_engine {
     double gi_t[2] = {}; long gi_n = 0;   // gather_inputs: PLE readahead requests, row reads + dequantization
     double nt_t[mk::WMAX] = {}; long nt_n[mk::WMAX] = {};   // kernel wait and launches by token count (ae_timing)
     void cache_print() const {
+        if (dt_trees) fprintf(stderr, "ae: draft tree calibration at strength %.2f after %ld trees (0 = raw probabilities, 1 = as fitted)\n", dt_f, dt_trees);
         if (x_hits + x_miss) fprintf(stderr, "ae: expert cache %.1f%% hits (%.1f misses/token), %ld promotions\n",
                                      100.0 * x_hits / (x_hits + x_miss), (double) x_miss / std::max(1, x_steps), x_prom);
         if (st_n) fprintf(stderr, "ae: host us/step: inputs %.1f, launch %.1f, kernel wait %.1f, cache %.1f\n", 1e6 * st_t[0] / st_n,
@@ -473,6 +478,14 @@ struct ae_engine {
     void draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor);
     int draft(int anchor, int n_max, int * out);
     int draft_tree(int anchor, int max_nodes, int * toks, int * parents);
+    // Calibration of the draft tree (draft_tree): its strength, per slot, and the tree awaiting its outcome: position
+    // (dt_H < 0: none), size and expected acceptances. accept() settles it with the number of draft tokens that stood; a
+    // verify of something else (n-gram drafts, or a tree the caller cut short) only drops it.
+    float dt_f = 0.5f, dt_pred = 0.f; int dt_H = -1, dt_n = 0; long dt_trees = 0;
+    void settle_tree(int pos, int n, int stood) {
+        if (dt_H == pos && dt_n == n) { dt_f = std::clamp(dt_f + 0.1f * (dt_pred - (float) stood), 0.f, 1.5f); ++dt_trees; }
+        dt_H = -1;
+    }
     bool wait_kernel(const char * what, int nbl, bool allow_retry = false);
     void set_inputs(int tok);
     int step(int tok, bool head);
@@ -1023,7 +1036,8 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
         fprintf(stderr, "ae: QSA Lightning Indexer enabled (kpool=%d, top_k=%d, active above %d tokens; AE_QSA=0 disables)\n",
                 mk::QSA_KPOOL, mk::QSA_TOPP * mk::QSA_KPOOL, mk::QSA_TOPP * mk::QSA_KPOOL);
     }
-    tk_keys = dalloc<unsigned long long>(64); tk_lse = dalloc<float>(1);
+    HC(hipHostMalloc((void **) &tk_keys, (64 * sizeof(unsigned long long) + sizeof(float)) * TKR, 0)); host_allocs.push_back(tk_keys);
+    tk_lse = (float *) (tk_keys + 64 * TKR);
     tk_scratch = dalloc<uint8_t>((size_t) ((n_vocab + 1023) / 1024 + 2) * 64 * 8 * 2 + (size_t) ((n_vocab + 1023) / 1024) * 8);
 
     const double t1 = now();
@@ -1707,7 +1721,7 @@ void ae_engine::select_slot(int target) {
     }
     old.history = std::move(history);
     old.sslot = sslot;
-    old.df_done = df_done;
+    old.df_done = df_done; old.dt_f = dt_f;
     cur_slot = target;
     sslot = 0;
     last_nt = 0;
@@ -1715,7 +1729,7 @@ void ae_engine::select_slot(int target) {
     lsel = logits;
     Slot & nw = slots[target];
     history = std::move(nw.history);
-    df_done = nw.df_done;
+    df_done = nw.df_done; dt_f = nw.dt_f; tk_n = 0;
     off = 0;
     for (const auto & b : state_bufs()) {
         HC(hipMemcpyAsync(b.first, nw.rec_buf + off, b.second, hipMemcpyDeviceToDevice, st));
@@ -1839,6 +1853,7 @@ void ae_engine::gather_inputs_tree(const int * toks, const int * parents, int n,
 // one megakernel launch over toks[0..nt) (nt <= mk::TMAX) from the current slot; the history and slot are advanced by
 // the caller (step: 1 token; verify: provisional, see accept)
 void ae_engine::launch(const int * toks, int nt, bool head) {
+    tk_n = 0;
     if ((int) history.size() + nt > ctx) throw std::runtime_error("context full");
     flush_cache_step();
     const double ts0 = now();
@@ -1872,6 +1887,7 @@ void ae_engine::launch(const int * toks, int nt, bool head) {
 // Persistent wide megakernel launch over toks[0..nt) (nt <= mk::WMAX); writes final state to (sslot+1)%NSL
 // and saves compact rollback inputs so accept(m < nt) advances only GDN/PLE in ~0.5 ms.
 void ae_engine::launch8(const int * toks, int nt, bool head) {
+    tk_n = 0;
     if ((int) history.size() + nt > ctx) throw std::runtime_error("context full");
     flush_cache_step();
     const double ts0 = now();
@@ -1963,6 +1979,7 @@ int ae_engine::verify(const int * toks, int n, int * out) {
 }
 void ae_engine::accept(int m) {
     if (m < 1 || m > last_nt) throw std::runtime_error("accept: 1..n of the last verify");
+    settle_tree((int) history.size() - last_nt, last_nt, m - 1);
     if (last_wide || last_mega8) {
         const bool was_wide = last_wide;
         last_wide = false; last_mega8 = false;
@@ -2001,6 +2018,7 @@ void ae_engine::accept(int m) {
 }
 
 int ae_engine::verify_tree(const int * toks, const int * parents, int n, int * out) {
+    tk_n = 0;
     if (n < 1 || n > mk::WMAX) throw std::runtime_error("verify_tree: 1..WMAX nodes");
     if (parents[0] != -1) throw std::runtime_error("verify_tree: parents[0] must be -1");
     bool is_lin = true;
@@ -2075,6 +2093,7 @@ void ae_engine::accept_tree(const int * path, int m) {
             throw std::runtime_error("accept_tree: path must be strictly increasing");
         tp.idx[i] = path[i];
     }
+    settle_tree(w_pos0, last_nt, m - 1);
     const double t0 = now();
     const int s_in = w_sslot0, s_out = (w_sslot0 + 1) % mk::NSL;
     const int nch = 2 * ssm_nk * ssm_dk + ssm_nv * ssm_dk;
@@ -2455,6 +2474,7 @@ void ae_engine::load_draft(const std::string & path) {
 }
 
 void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor) {
+    tk_n = 0;
     if (n_inj <= 0 && nb <= 0) return;
     din->n_inj = n_inj; din->inj_pos = inj_pos; din->nb = nb; din->pos = pos; din->anchor = anchor;
     if (nb > 0) {
@@ -2634,6 +2654,16 @@ int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * paren
     if (max_nodes <= 1) return 1;
 
     static const bool use_tree = !(getenv("AE_DDTREE") && atoi(getenv("AE_DDTREE")) == 0);
+    // The selector is overconfident: of the candidates it gives 0.55, 0.40 stand; of those at 0.75, 0.53. Taken at face
+    // value that buys verify tokens which do not pay. How much depends on the text (German prose a lot, code hardly), so
+    // the logistic correction of each edge (fitted on 1800 draft launches) is applied at a strength dt_f that follows
+    // predicted minus observed acceptances (settle_tree): docs/decisions/ADR-0007. AE_DF_CALIB=0: raw probabilities.
+    static const bool calib = !(getenv("AE_DF_CALIB") && atoi(getenv("AE_DF_CALIB")) == 0);
+    const float c1 = 1.f - 0.32f * dt_f, c0 = -0.747f * dt_f, ct = -0.036f * dt_f;
+    auto calibrated = [&](float lp, int t) -> float {
+        const float p = std::min(expf(lp), 1.f - 1e-6f);
+        return -log1pf(expf(-(c1 * (lp - log1pf(-p)) + c0 + ct * t)));
+    };
     const int T = max_nodes - 1;
     int cands[mk::WMAX][D::TOPK];
     float lprobs[mk::WMAX][D::TOPK][D::TOPK];
@@ -2648,7 +2678,7 @@ int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * paren
             float z = 0.f;
             for (int j = 0; j < D::TOPK; ++j) z += expf(sc[j] - mx);
             const float lz = mx + logf(z);
-            for (int j = 0; j < D::TOPK; ++j) lprobs[t][k][j] = sc[j] - lz;
+            for (int j = 0; j < D::TOPK; ++j) lprobs[t][k][j] = calib ? calibrated(sc[j] - lz, t) : sc[j] - lz;
         }
     }
 
@@ -2730,11 +2760,13 @@ int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * paren
         if (parents_out[k - 1] != k - 2) lin = false;
         gain += node_p[k - 1];
         const float r = gain / vcost(k, lin);
-        if (node_p[k - 1] >= 0.04f && r > best_rate) {
+        if ((calib || node_p[k - 1] >= 0.04f) && r > best_rate) {
             best_rate = r;
             best_k = k;
         }
     }
+    dt_H = calib && best_k > 1 ? H : -1; dt_n = best_k; dt_pred = 0.f;
+    for (int i = 1; i < best_k; ++i) dt_pred += node_p[i];
     return best_k;
 }
 
@@ -2830,6 +2862,7 @@ void ae_engine::apply_table_updates() {
 
 // n tokens at positions history.size() ..; logits (and arg-max) for the last n_out tokens; returns the arg-max of the last
 int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool save_rb) {
+    tk_n = 0;
     if (n <= 0) return -1;
     if (n > nb) throw std::runtime_error("batch larger than AE_UBATCH");
     if (n_out < 0 || n_out > std::min(n, nb_out)) throw std::runtime_error("too many logit rows requested");
@@ -3102,13 +3135,32 @@ const float * ae_debug_res(ae_engine * e, float * host) {  // the hc residual [h
     HC(hipMemcpy(host, e->res, sizeof(float) * e->hc * e->n_embd, hipMemcpyDeviceToHost));
     return host;
 }
+// Sampling walks the rows of a verify until a draft falls: the first call computes the next rows too (one
+// synchronisation instead of one per row) and the later ones read them from tk_keys. Every launch that writes logits
+// drops the held rows (tk_n = 0).
 int ae_topk(ae_engine * e, int K, float temp, int * ids, float * logits, float * lse) {
     if (K < 1 || K > 64 || !(temp > 0.f)) return -1;
-    k::launch_topk(e->st, e->lsel, e->n_vocab, K, temp, e->tk_keys, e->tk_lse, e->tk_scratch);
-    unsigned long long keys[64];
-    HC(hipMemcpyAsync(keys, e->tk_keys, K * 8, hipMemcpyDeviceToHost, e->st));
-    HC(hipMemcpyAsync(lse, e->tk_lse, 4, hipMemcpyDeviceToHost, e->st));
-    HC(hipStreamSynchronize(e->st));
+    int r = -1;
+    if (e->tk_K == K && e->tk_temp == temp)
+        for (int i = 0; i < e->tk_n; ++i) if (e->tk_row[i] == e->lsel) { r = i; break; }
+    if (r < 0) {
+        const char * base = e->last_wide ? (const char *) e->w_logits : (const char *) e->mg.logits;
+        const size_t stride = e->last_wide ? (size_t) e->n_vocab * sizeof(float) : (size_t) e->mg.tsb;
+        int i0 = -1;   // the row of the unaccepted verify that is selected (-1: a single row, e.g. of a step)
+        if (e->last_nt > 1 && stride > 0)
+            for (int i = 0; i < e->last_nt; ++i) if ((const float *) (base + (size_t) i * stride) == e->lsel) { i0 = i; break; }
+        const int m = i0 < 0 ? 1 : std::min(ae_engine::TKR, e->last_nt - i0);
+        e->tk_n = 0;
+        for (int i = 0; i < m; ++i) {
+            const float * x = i0 < 0 ? e->lsel : (const float *) (base + (size_t) (i0 + i) * stride);
+            k::launch_topk(e->st, x, e->n_vocab, K, temp, e->tk_keys + 64 * i, e->tk_lse + i, e->tk_scratch);
+            e->tk_row[i] = x;
+        }
+        HC(hipStreamSynchronize(e->st));
+        e->tk_n = m; e->tk_K = K; e->tk_temp = temp; r = 0;
+    }
+    const unsigned long long * keys = e->tk_keys + 64 * r;
+    *lse = e->tk_lse[r];
     for (int i = 0; i < K; ++i) {
         unsigned u = (unsigned) (keys[i] >> 32); u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
         float v; memcpy(&v, &u, 4);
@@ -3191,6 +3243,7 @@ int ae_batch_select(ae_engine * e, int i) {   // logits row i of the last batch 
     e->lsel = e->b_logits + (size_t) i * e->n_vocab;
     return 0;
 }
+// Runs the pending cache bookkeeping first, so only the thread that drives the engine may call this.
 void ae_stats(ae_engine * e, double * out) {
     e->flush_cache_step();
     out[0] = (double) e->x_hits; out[1] = (double) e->x_miss; out[2] = (double) e->x_prom; out[3] = e->x_steps; out[4] = e->n_hot; out[5] = e->n_cold;

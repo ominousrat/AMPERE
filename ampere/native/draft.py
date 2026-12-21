@@ -53,7 +53,17 @@ class NgramDraft:
 class SamDraft:
     """SAM-Decoding (Suffix Automaton) prompt-lookup drafter: O(1) amortized per token, matches arbitrarily long
     exact suffixes of the history (not capped at n=6) and returns the continuation following the latest occurrence.
-    Bucketed match length `last_n = min(match_len, 8)` integrates directly with HybridDraft / AdaptiveDraft."""
+    The match-length bucket `last_n` (3..8, then 16 for 16-31 and 32 for longer matches) is what HybridDraft and
+    AdaptiveDraft track acceptance by."""
+
+    LONG = (32, 16)   # buckets beyond bucket_max: a 60-token verbatim match says far more than an 8-token one
+
+    @classmethod
+    def bucket(cls, n, bucket_max=8):
+        for b in cls.LONG:
+            if n >= b > bucket_max:
+                return b
+        return min(n, bucket_max)
 
     def __init__(self, n_min=3, max_draft=31, bucket_max=8):
         self.n_min = n_min
@@ -148,14 +158,14 @@ class SamDraft:
             for i in range(start, L):
                 self._extend(hist[i - 1], i - 1)
                 self._advance_match(hist[i])
-            self.seq = list(hist)
+            self.seq.extend(hist[old_L:])   # not a copy: it costs 0.2 ms at 60k tokens
         if self.m_len >= self.n_min:
             end = self.endpos[self.m_state]
             if 0 <= end < L - 1:
                 follow = hist[end + 1:end + 1 + self.max_draft]
                 if follow:
                     self.last_len = self.m_len
-                    self.last_n = min(self.m_len, self.bucket_max)
+                    self.last_n = self.bucket(self.m_len, self.bucket_max)
                     return follow
         self.last_n = 0
         self.last_len = 0
@@ -200,6 +210,22 @@ class LaunchCost:
         self.n[i] += 1
         self.ms[i] = ms if self.ms[i] is None else self.ms[i] + self.alpha * (ms - self.ms[i])
 
+    MEGA_MAX = 8   # launches beyond this many tokens run on the batched path, whose cost is close to linear in n
+
+    def _wide_fit(self):
+        """(ms at 0, ms per token) of the batched path, least squares over its measured lengths. Most lengths have one
+        or two noisy samples; read one by one, the cheapest-looking length won and drafts stuck to it."""
+        pts = [(i + 1, self.ms[i], min(self.n[i], 10)) for i in range(self.MEGA_MAX, len(self.ms)) if self.ms[i] is not None]
+        if len(pts) < 2:
+            return None
+        w = sum(p[2] for p in pts)
+        mx = sum(p[0] * p[2] for p in pts) / w; my = sum(p[1] * p[2] for p in pts) / w
+        var = sum(p[2] * (p[0] - mx) ** 2 for p in pts)
+        if var < 16 * w:   # lengths too close together to give a slope
+            return None
+        k = min(max(sum(p[2] * (p[0] - mx) * (p[1] - my) for p in pts) / var, 0.0), my / mx)
+        return my - k * mx, k
+
     def relative(self):
         b = self.ms[0]
         if not b:
@@ -209,9 +235,12 @@ class LaunchCost:
             if not ref:
                 return self.default
             b = sum(m / d for m, d in ref) / len(ref)
+        fit = self._wide_fit()
         out = [1.0]
         for i in range(1, len(self.ms)):
-            if self.ms[i] is not None:
+            if fit and i >= self.MEGA_MAX:
+                out.append((fit[0] + fit[1] * (i + 1)) / b)
+            elif self.ms[i] is not None:
                 out.append(self.ms[i] / b)
             else:
                 out.append(self.default[min(i, len(self.default) - 1)])
@@ -323,8 +352,13 @@ class HybridDraft:
 
     Acceptance is tracked per n-gram match length (exponential average). Below min_p a match is passed over, but every
     `probe`-th one is still tried, so a single rejection (a renamed variable in a code edit) cannot switch n-gram
-    drafting off for the rest of the session: one standing probe lifts the estimate back over min_p. max_skip tokens
-    without a DFlash2 call force one (it keeps the draft's KV in step with the target)."""
+    drafting off for the rest of the session: one standing probe lifts the estimate back over min_p.
+
+    max_skip tokens of n-gram drafts on the megakernels force a DFlash2 call, before the engine's feature ring (64
+    positions) drops what the draft's KV still misses. A wide verify (more than WIDE tokens, the batched path) brings
+    that KV up to date itself, so it needs no such call and restarts the count."""
+
+    WIDE = 8   # a launch of more tokens than this always runs on the batched path
 
     def __init__(self, dflash2, ngram=None, min_p=0.70, alpha=0.20, prior=0.85, max_skip=48, probe=6, max_draft=None,
                  priors=None):
@@ -334,7 +368,7 @@ class HybridDraft:
         self.ngram = ngram if ngram is not None else SamDraft(n_min=3, max_draft=self.max_draft)
         self.min_p, self.alpha, self.prior, self.max_skip, self.probe = min_p, alpha, prior, max_skip, probe
         # short matches start below min_p: only probed until they have proven themselves; long 8+ SAM matches start high
-        self.priors = {3: 0.6, 8: 0.95} if priors is None else dict(priors)
+        self.priors = {3: 0.6, 8: 0.95, 16: 0.97, 32: 0.98} if priors is None else dict(priors)
         self.cost = None
         self.p = {}
         self.last_src = None
@@ -363,16 +397,16 @@ class HybridDraft:
         # always advance the incremental n-gram index so a turn to repetitive text is caught at once
         d = self.ngram(hist)
         n = getattr(self.ngram, "last_n", 0)
-        if d and self.since_sync < self.max_skip:
+        if d:
             p = self._p(n)
             if p >= self.min_p:
                 k = self._len(p, len(d), n)
             else:
                 self.cold += 1
                 k = 0
-                if self.cold >= self.probe:
+                if self.cold >= self.probe and self.since_sync < self.max_skip:
                     k = min(len(d), self.n_max); self.probes += 1
-            if k:
+            if k and (self.since_sync < self.max_skip or k + 1 > self.WIDE):
                 self.cold = 0
                 self.last_src = "ngram"
                 self.last_n = n
@@ -386,8 +420,11 @@ class HybridDraft:
             tries = min(proposed, accepted + 1)
             obs = accepted / tries
             p = self._p(self.last_n)
-            self.p[self.last_n] = p + self.alpha * (obs - p)
-            self.since_sync += 1 + accepted
+            # a long match ends somewhere in every edit: weigh it by the tokens tested, so a miss on the first one
+            # (one token of evidence) does not undo the hundreds that stood
+            a = self.alpha * min(1.0, tries / 8) if self.last_n >= 16 else self.alpha
+            self.p[self.last_n] = p + a * (obs - p)
+            self.since_sync = 0 if proposed + 1 > self.WIDE else self.since_sync + 1 + accepted
         elif self.last_src == "dflash2":
             self.dflash2.feedback(proposed, accepted)
         self.last_src = None

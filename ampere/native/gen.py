@@ -190,6 +190,8 @@ class GenSession:
             return True
         vmax = getattr(e, "verify_max", 1)
         set_cost = getattr(gen.spec, "set_cost", None)
+        # tokens before a sampled position: only built when the sampler reads them
+        past = (lambda *new: gen.hist + [t for part in new for t in part]) if self.sampler.needs_history else (lambda *new: ())
         for _ in range(max(1, max_launches)):
             if self.should_stop and self.should_stop():
                 r.finish_reason = "cancelled"; self._finish(); return False
@@ -201,7 +203,11 @@ class GenSession:
                 if room > 0:
                     if set_cost:
                         set_cost(gen.cost.relative())
-                    prop = gen.spec(gen.hist + [tok])
+                    gen.hist.append(tok)   # lent to the drafter, not copied
+                    try:
+                        prop = gen.spec(gen.hist)
+                    finally:
+                        gen.hist.pop()
                     if hasattr(prop, "parents") and hasattr(prop, "toks"):
                         if len(prop.toks) > 1:
                             lim = min(len(prop.toks), room + 1)
@@ -217,7 +223,7 @@ class GenSession:
                 cur = 0
                 while True:
                     e.verify_select(cur)
-                    y = self.sampler.sample(e, out[cur], gen.hist + [ttoks[0]] + acc)
+                    y = self.sampler.sample(e, out[cur], past([ttoks[0]], acc))
                     nxt = -1
                     for i in range(cur + 1, len(ttoks)):
                         if tpars[i] == cur and ttoks[i] == y:
@@ -249,7 +255,7 @@ class GenSession:
                 acc = []
                 for i in range(len(drafts) + 1):
                     e.verify_select(i)
-                    y = self.sampler.sample(e, out[i], gen.hist + [tok] + acc)
+                    y = self.sampler.sample(e, out[i], past([tok], acc))
                     if i < len(drafts) and y == drafts[i]:
                         acc.append(y); continue
                     break

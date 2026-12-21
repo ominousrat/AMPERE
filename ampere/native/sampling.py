@@ -33,6 +33,11 @@ class Sampler:
         self.p = params
         self.rng = random.Random(params.seed)
 
+    @property
+    def needs_history(self):
+        """only penalties read the history; callers skip building it otherwise (a copy costs 0.2 ms at 60k tokens)"""
+        return self._penalised(None)
+
     def _penalised(self, history):
         p = self.p
         return p.presence_penalty != 0 or p.frequency_penalty != 0 or (p.repeat_penalty != 1.0 and p.repeat_last_n != 0) or bool(p.logit_bias)

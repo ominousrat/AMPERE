@@ -506,6 +506,35 @@ class TestMultiUserScheduler(unittest.TestCase):
         self.assertEqual(rA2.tokens, _ref_tokens(pA2, 4))
         self.assertEqual(rB2.tokens, _ref_tokens(pB2, 4))
 
+    def test_http_stats_does_not_enter_the_engine(self):
+        # reading the counters makes the engine run its cache bookkeeping: a race when an HTTP thread does it mid-launch
+        import json, threading, types, urllib.request
+        from http.server import ThreadingHTTPServer
+        from ampere.native.server import Scheduler, make_handler
+        eng, gens, lock, stopping, _ = self._make_sched(n_slots=1, delay=0.002)
+        callers = []
+        def stats():
+            callers.append(threading.current_thread().name)
+            return {"expert_hits": 3 * len(callers), "expert_misses": len(callers), "promotions": 0}
+        eng.stats, eng.info = stats, lambda: {}
+        sched = Scheduler(None, eng, gens, lock, stopping, gpumon=None, quantum=2, prefill_chunk=4)
+        self.assertEqual(len(callers), 1)                # read once before the first request, so /stats always has an answer
+        M = types.SimpleNamespace(eng=eng, sched=sched, lock=lock, name="m", requests=0, n_slots=1, last={})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(M))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            job = threading.Thread(target=self._run_job, args=(sched, [1, 2, 3, 4, 5]), kwargs={"max_tokens": 14}); job.start()
+            seen = []
+            while job.is_alive() or not seen:
+                with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/stats", timeout=5) as r:
+                    seen.append(json.load(r))
+            job.join(timeout=5.0)
+        finally:
+            sched.stop(timeout=5.0); httpd.shutdown(); httpd.server_close()
+        self.assertGreater(len(callers), 1)
+        self.assertEqual(set(callers[1:]), {"ae-sched"})
+        self.assertEqual({s["expert_cache_hit_rate"] for s in seen}, {0.75})
+
     def test_cancel_one_user_keeps_other_alive(self):
         import threading
         eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)
@@ -821,6 +850,67 @@ class TestHybridDraftRecovery(unittest.TestCase):
         h(seq); self.assertEqual(h.last_src, "ngram")
 
 
+class TestHybridDraftWideSync(unittest.TestCase):
+    """a wide verify updates the DFlash2 KV itself: no forced DFlash2 call after it"""
+    def _hybrid(self, **kw):
+        from ampere.native.draft import HybridDraft
+
+        class DF:
+            n_max = 7
+            def __call__(self, hist): return [42]
+            def feedback(self, p, a): pass
+        h = HybridDraft(DF(), max_draft=31, **kw)
+        h.set_cost(tuple([1.0, 1.3, 1.45, 1.6, 1.9, 2.1, 2.2, 2.35] + [3.0 + 0.05 * i for i in range(24)]))
+        return h
+
+    def test_wide_launches_run_back_to_back(self):
+        h = self._hybrid()
+        text = list(range(1, 400))
+        L = 20
+        for _ in range(8):                       # 8 full wide verifies = 256 tokens, far beyond max_skip
+            d = h(text + [999] + text[:L])
+            self.assertEqual(h.last_src, "ngram"); self.assertGreater(len(d), h.WIDE)
+            h.feedback(len(d), len(d)); L += len(d) + 1
+            self.assertEqual(h.since_sync, 0)
+
+    def test_small_launches_still_sync(self):
+        h = self._hybrid(max_skip=16)
+        h.max_draft = h.n_max                    # megakernel-sized drafts only: these skip the draft KV
+        text = list(range(1, 200)); L = 20; srcs = []
+        for _ in range(4):
+            d = h(text + [999] + text[:L]); srcs.append(h.last_src); h.feedback(len(d), len(d)); L += len(d) + 1
+        self.assertEqual(srcs, ["ngram", "ngram", "dflash2", "ngram"])
+
+    def test_long_match_survives_one_miss(self):
+        h = self._hybrid()
+        h.last_src, h.last_n = "ngram", 32
+        h.feedback(31, 0)                        # the copy ends right at the edit
+        self.assertGreater(h.p[32], 0.9)
+        h.last_src, h.last_n = "ngram", 5        # a short match that fails says more about short matches
+        h.feedback(7, 0)
+        self.assertLess(h.p[5], h.min_p)
+
+
+class TestWideCostFit(unittest.TestCase):
+    def test_noisy_lengths_are_smoothed(self):
+        from ampere.native.draft import LaunchCost
+        c = LaunchCost(32); c.add(1, 10.0)
+        for n, noise in ((12, 1.5), (18, -1.5), (24, 1.0), (27, -3.0), (32, 1.0)):
+            c.add(n, 28 + 0.5 * n + noise)
+        r = c.relative()
+        self.assertTrue(all(b >= a for a, b in zip(r[8:], r[9:])))        # no cheapest-looking length to stick to
+        self.assertAlmostEqual(r[31], 4.4, delta=0.25)
+        c2 = LaunchCost(32); c2.add(1, 10.0); c2.add(31, 45.0); c2.add(32, 90.0)
+        self.assertAlmostEqual(c2.relative()[30], 4.5)                      # too close together for a slope: as measured
+
+
+class TestSamplerHistory(unittest.TestCase):
+    def test_history_only_when_penalised(self):
+        self.assertFalse(Sampler(SamplingParams(temperature=1.0)).needs_history)
+        self.assertTrue(Sampler(SamplingParams(repeat_penalty=1.1)).needs_history)
+        self.assertTrue(Sampler(SamplingParams(frequency_penalty=0.2)).needs_history)
+
+
 class TestLaunchCostNoSingle(unittest.TestCase):
     def test_scales_without_single_token_launches(self):
         from ampere.native.draft import LaunchCost, default_cost
@@ -859,6 +949,7 @@ class TestSamDraft(unittest.TestCase):
         self.assertEqual(out, list(range(200, 216)) + [888] + pat[:7])
         self.assertEqual(d.last_len, 12)
         self.assertEqual(d.last_n, 8)   # bucketed at bucket_max=8
+        self.assertEqual([SamDraft.bucket(n) for n in (3, 8, 15, 16, 31, 32, 90)], [3, 8, 8, 16, 16, 32, 32])
         # Incremental extension continues matching into 200..215
         out2 = d(hist + [200, 201])
         self.assertEqual(out2[:4], [202, 203, 204, 205])

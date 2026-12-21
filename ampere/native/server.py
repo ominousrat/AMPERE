@@ -124,6 +124,15 @@ class Scheduler:
         self.win_t0 = None
         self.win_tokens = 0
         self.last_agg = None
+        self.eng_stats = None
+        self._read_stats()
+
+    def _read_stats(self):
+        """Expert-cache counters. Reading them makes the engine run its pending cache bookkeeping, so only the thread that
+        drives the engine may do it. /stats is answered on other threads, from the copy kept here."""
+        if hasattr(self.eng, "stats"):
+            self.eng_stats = self.eng.stats()
+        return self.eng_stats
 
     def _ensure_worker(self):
         if self._worker is None:
@@ -296,7 +305,7 @@ class Scheduler:
                     was_decode = job.session.phase == "decode"
                     prev_n = job.session.result.predicted_n
                     t0 = self.eng.timing() if was_decode and hasattr(self.eng, "timing") else None
-                    s0 = self.eng.stats() if was_decode and hasattr(self.eng, "stats") else None
+                    s0 = self._read_stats() if was_decode else None
                     try:
                         more = job.session.step(prefill_chunk=pchunk, max_launches=mlaunches)
                     except Exception as ex:
@@ -327,7 +336,7 @@ class Scheduler:
                                 self.win_tokens = 0
                         if was_decode and job.t_acc is not None:
                             _accum_timing(job.t_acc, t0, self.eng.timing())
-                            _accum_stats(job.s_acc, s0, self.eng.stats())
+                            _accum_stats(job.s_acc, s0, self._read_stats())
             if more and not self.stopping.is_set():
                 with self.cv:
                     self.active.append(job)
@@ -556,7 +565,7 @@ def make_handler(M: Model):
                 return self._json(200, {"object": "list", "data": [{"id": M.name, "object": "model", "created": int(M.started), "owned_by": "ampere",
                                                                     "meta": {"n_ctx": M.eng.n_ctx, "n_vocab": M.eng.n_vocab, "engine": "ampere-native"}}]})
             if p in ("/stats", "/metrics"):
-                s = M.eng.stats(); tot = s["expert_hits"] + s["expert_misses"]
+                s = M.sched.eng_stats; tot = s["expert_hits"] + s["expert_misses"]
                 active = M.sched.active_count()
                 return self._json(200, {"model": M.name, "engine": "ampere-native", "n_ctx": M.eng.n_ctx, "requests": M.requests,
                                         "slots": M.n_slots, "active_slots": active, "queued": M.sched.queued_count(),
