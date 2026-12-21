@@ -85,6 +85,7 @@ struct ae_engine {
     float * res, * xn, * li_a, * li_f, * gate, * xm, * big, * conv_out, * gdn_o, * gdn_out, * blk_out, * qbuf, * part, * attn_out;
     float * logits_r, * wts, * h, * ffn_out, * logits; int * ids; unsigned * counts;
     Inputs * in = nullptr; Inputs * in_d = nullptr;
+    void * tabset_d = nullptr;   // per layer: the expert tables and the gate/up/down stride (apply_table_updates)
     std::vector<float> logits_host;
     unsigned long long * tk_keys = nullptr; float * tk_lse = nullptr; void * tk_scratch = nullptr;
     struct Ckpt { std::vector<std::vector<uint8_t>> bufs; std::vector<int> history; int df_done = 0; bool ok = false; };
@@ -2064,18 +2065,29 @@ void ae_engine::alloc_batch(int n) {
     if (ldli < n_expert + 1) throw std::runtime_error("router rows exceed the li stride");
 }
 
-// expert-table moves staged for the next megakernel step: a batch must see them too (the old pinned slot may be reused)
-void ae_engine::apply_table_updates() {
-    for (int i = 0; i < in->n_upd; ++i) {
-        const mk::TabUpd u = in->upd[i];
-        const Layer & l = L[u.layer];
-        const size_t sg = f.need("blk." + std::to_string(u.layer) + ".ffn_gate_exps.weight").nbytes / n_expert;
-        const uint8_t * b = (const uint8_t *) u.base, * ub = b + sg, * db = b + 2 * sg;
-        HC(hipMemcpyAsync((void *) (l.gtab + u.expert), &b, sizeof(void *), hipMemcpyHostToDevice, st));
-        HC(hipMemcpyAsync((void *) (l.utab + u.expert), &ub, sizeof(void *), hipMemcpyHostToDevice, st));
-        HC(hipMemcpyAsync((void *) (l.dtab + u.expert), &db, sizeof(void *), hipMemcpyHostToDevice, st));
-        HC(hipStreamSynchronize(st));   // the sources are stack values
+// expert-table moves staged for the next megakernel step: a batch must see them too (the old pinned slot may be reused).
+// One kernel applies the staged list from the mapped input block, as the megakernel's phase 0 does (it was 3 copies and
+// a stream sync per move: ~6 ms before a wide verify after a decode step's promotions). in->upd is rewritten only by the
+// next cache_step, after this batch's final sync.
+struct TabSet { const uint8_t ** g, ** u, ** d; unsigned long long sg; };
+__global__ void tab_upd_k(const mk::TabUpd * __restrict__ upd, int n, const TabSet * __restrict__ ts) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const mk::TabUpd u = upd[i];
+        const TabSet t = ts[u.layer];
+        const uint8_t * b = (const uint8_t *) u.base;
+        t.g[u.expert] = b; t.u[u.expert] = b + t.sg; t.d[u.expert] = b + 2 * t.sg;
     }
+}
+void ae_engine::apply_table_updates() {
+    if (in->n_upd == 0) return;
+    if (!tabset_d) {
+        std::vector<TabSet> h(n_layer);
+        for (int il = 0; il < n_layer; ++il)
+            h[il] = TabSet{(const uint8_t **) L[il].gtab, (const uint8_t **) L[il].utab, (const uint8_t **) L[il].dtab,
+                           (unsigned long long) (f.need("blk." + std::to_string(il) + ".ffn_gate_exps.weight").nbytes / n_expert)};
+        tabset_d = dupload(h.data(), h.size() * sizeof(TabSet));
+    }
+    tab_upd_k<<<1, 256, 0, st>>>(in_d->upd, in->n_upd, (const TabSet *) tabset_d);
     in->n_upd = 0;
 }
 
@@ -2086,7 +2098,12 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
     if (n_out < 0 || n_out > std::min(n, nb_out)) throw std::runtime_error("too many logit rows requested");
     const int pos0 = (int) history.size();
     if (pos0 + n > ctx) throw std::runtime_error("context full");
+    static const bool loopt = getenv("AE_LOOPT") && atoi(getenv("AE_LOOPT"));
+    using clk = std::chrono::steady_clock;
+    auto tms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const clk::time_point lt0 = clk::now();
     HC(hipStreamSynchronize(st));
+    const clk::time_point lt1 = clk::now();
     flush_cache_step();
     pre_tok = -1;
     if (!keep_overlay) ov_revert();   // the wide-verify arena does not overlap the overlay slots
@@ -2117,8 +2134,11 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
         }
     };
     P(7);
-    const bool gtest = getenv("AE_GRAPHTEST") && atoi(getenv("AE_GRAPHTEST"));   // timing experiment only (corrupts state)
-    if (gtest) { HC(hipStreamSynchronize(st)); HC(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed)); }
+    const bool gtest = n <= 16 && getenv("AE_GRAPHTEST") && atoi(getenv("AE_GRAPHTEST"));   // timing experiment only (corrupts state)
+    if (gtest) { bk::gemm_reserve(1 << 21); bk::attn_reserve(); }
+    auto gt0 = std::chrono::steady_clock::now();
+    if (loopt && n <= 16 && !gtest) { HC(hipStreamSynchronize(st)); gt0 = std::chrono::steady_clock::now(); }
+    if (gtest) { HC(hipStreamSynchronize(st)); gt0 = std::chrono::steady_clock::now(); HC(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed)); }
     bk::hc_init(st, b_res[0], b_emb, n, E, hc);
     for (auto & l : L) if (l.ple) G(l.ple_kv, b_ple, PD, b_plekv, ldkv, n);
     int cur = 0;
@@ -2195,16 +2215,29 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
         bk::moe_combine(st, b_dn, b_sh, b_w, b_ffn, E, n_used, n);
         add = b_ffn; inj = b_lif + hc_lo;
     }
+    clk::time_point lt3 = clk::now();
+    if (loopt && !gtest && n <= 16) { HC(hipStreamSynchronize(st)); lt3 = clk::now(); }
     if (gtest) {
-        hipGraph_t gr; hipGraphExec_t ge;
-        HC(hipStreamEndCapture(st, &gr)); HC(hipGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        static hipGraphExec_t ge = nullptr;
+        hipGraph_t gr;
+        HC(hipStreamEndCapture(st, &gr));
+        auto t1 = std::chrono::steady_clock::now();
+        const char * how = "update";
+        if (ge) {
+            hipGraphNode_t en = nullptr; hipGraphExecUpdateResult ur;
+            if (hipGraphExecUpdate(ge, gr, &en, &ur) != hipSuccess) { (void) hipGetLastError(); HC(hipGraphExecDestroy(ge)); ge = nullptr; how = "re-instantiate"; }
+        } else how = "instantiate";
+        if (!ge) HC(hipGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        auto t2 = std::chrono::steady_clock::now();
         size_t nn = 0; HC(hipGraphGetNodes(gr, nullptr, &nn));
         HC(hipGraphLaunch(ge, st)); HC(hipStreamSynchronize(st));
-        auto t0 = std::chrono::steady_clock::now();
+        auto t3 = std::chrono::steady_clock::now();
         HC(hipGraphLaunch(ge, st)); HC(hipStreamSynchronize(st));
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "ae graph n=%d: %zu nodes, replay %.2f ms\n", n, nn, ms);
-        HC(hipGraphExecDestroy(ge)); HC(hipGraphDestroy(gr));
+        auto t4 = std::chrono::steady_clock::now();
+        auto D = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+        fprintf(stderr, "ae graph n=%d: %zu nodes, capture %.2f, %s %.2f, launch+run %.2f, replay %.2f ms\n", n, nn, D(gt0, t1), how, D(t1, t2),
+                D(t2, t3), D(t3, t4));
+        HC(hipGraphDestroy(gr));
     }
     P(4);
     if (prof) {
@@ -2238,6 +2271,8 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay) {
     HC(hipMemcpyAsync(logits, b_logits + (size_t) (n_out - 1) * n_vocab, sizeof(float) * n_vocab, hipMemcpyDeviceToDevice, st));
     HC(hipMemcpyAsync(b_amax_h.data(), b_amax, sizeof(int) * n_out, hipMemcpyDeviceToHost, st));
     HC(hipStreamSynchronize(st));
+    if (loopt && n <= 16)
+        fprintf(stderr, "ae batch n=%d: wait-prev %.2f, pre %.2f, loop %.2f, post %.2f ms\n", n, tms(lt0, lt1), tms(lt1, gt0), tms(gt0, lt3), tms(lt3, clk::now()));
     if (x_ov_on && x_ov_n > 0) ov_kick(64);
     return b_amax_h[n_out - 1];
 }
