@@ -30,7 +30,7 @@ Agent-measured benchmark suite (`2026-12-21`, `--ctx 65536 --ubatch 4096 --vram-
 Additional agent-measured native numbers (RX 9060 XT, `UD-IQ4_XS`):
 - **QSA Lightning Indexer @ 16.6k context (`AE_QSA=1` vs `0`):** `wide24` **52.8 → 40.5 ms (−12.3 ms)**, `decode<4>` **18.3 → 16.5 ms**, `verify_tree` **22.9 → 21.8 ms**, `KL = 0.00024–0.00075`, 4/4 top-1 match (standalone `qsa_test`: **21.8×** attention speedup at 63k ctx).
 - **Opt-in SERE + MoE-Spec (`AE_SERE_COLD=1 AE_MOE_BUDGET=16`, exact anchor):** lifts short-ctx Tree code `182.1 → 193.3 t/s`, warm edit **503.4 t/s**, `decode8` `24.2 → 20.1–21.2 ms` (`med_kl = 0.012`).
-- **Prefill (`ubatch 2048–4096`):** ~920–1,170 t/s (`2026-12-21`).
+- **Prefill:** ~1,700–1,800 t/s with `ubatch 4096` (two users, 5–6k-token prompts, ctx 16384, `2026-12-21`, [ADR-0008](docs/decisions/ADR-0008-prompt-throughput.md)); ~920–1,170 t/s in earlier runs with `ubatch 2048–4096`.
 
 ### Legacy Vulkan comparison (llama.cpp + patch series)
 
@@ -145,6 +145,7 @@ Native engine environment variables:
 | `AE_DF_CONF` | `0.3` | DFlash2 walk confidence cutoff |
 | `AE_QUANTUM` | `4` | Decode launches per round-robin turn when `>1` users are active |
 | `AE_PREFILL_CHUNK` | `512` | Prefill chunk size when `>1` users are active |
+| `AE_PP_STREAM` | `896` | Prompt batches from this many tokens copy RAM experts into VRAM ahead of their layer ([ADR-0008](docs/decisions/ADR-0008-prompt-throughput.md); `0` = read them over PCIe) |
 | `AE_DEADLINE_MS` | `2000` | Megakernel watchdog deadline before aborting a stalled launch |
 | `AE_WIDE_VERIFY` | `32` | Wide verify width (set by `--wide-verify`, up to `32`) |
 | `AE_WIDE_REPLAY` | `fast` | Partial-accept rollback: `fast` (0.5–0.9 ms zero-replay GDN/PLE advance), `mega`, or `batch` |

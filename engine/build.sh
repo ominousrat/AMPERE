@@ -6,11 +6,12 @@ ROCM=${ROCM_PATH:-/opt/rocm}
 ARCH=${AE_ARCH:-gfx1200}
 mkdir -p build
 FLAGS="-O3 -std=c++20 --offload-arch=$ARCH -fPIC -Wall -Wno-unused-result ${AE_CFLAGS:-}"
-"$ROCM/bin/hipcc" $FLAGS -c src/kernels.hip -o build/kernels.o
-"$ROCM/bin/hipcc" $FLAGS -c src/engine.hip -o build/engine.o
-"$ROCM/bin/hipcc" $FLAGS -c src/mega.hip -o build/mega.o
-"$ROCM/bin/hipcc" $FLAGS -c src/mega8.hip -o build/mega8.o
-"$ROCM/bin/hipcc" $FLAGS -c src/batch.hip -o build/batch.o
+pids=()   # the units compile side by side (five hipcc runs, ~3 GB of RAM at the peak); AE_JOBS=1: one after the other
+for u in mega mega8 batch engine kernels; do
+    "$ROCM/bin/hipcc" $FLAGS -c "src/$u.hip" -o "build/$u.o" & pids+=($!)
+    [ "${AE_JOBS:-}" != 1 ] || wait "$!"
+done
+for p in "${pids[@]}"; do wait "$p"; done
 LINK="--offload-arch=$ARCH -fPIC"
 "$ROCM/bin/hipcc" $LINK -shared build/kernels.o build/engine.o build/mega.o build/mega8.o build/batch.o -o build/libampere_engine.so
 "$ROCM/bin/hipcc" -O2 -std=c++20 -fPIC -x c++ -c src/main.cpp -o build/main.o

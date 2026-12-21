@@ -328,6 +328,16 @@ struct ae_engine {
     }
     void ov_kick(int budget);
     void ov_revert();
+    // prompt streaming: while a batch computes the layers before it, a layer's experts that live in pinned RAM are copied into batch buffers
+    // that are idle by then (ps_*: a ring of expert-sized slots), and the batch's own expert tables point at the copies. The GEMMs re-read an
+    // expert once per 64 tokens, at ~10 GB/s in place over PCIe: ~470 of the ~860 ms the experts of a 4096-token batch took.
+    // Copies start with a layer's long kernel (GDN recurrence or attention): short launches beside a running copy can take 50 us longer each.
+    struct PsSlot { uint8_t * p; int rel; };   // rel: the slot is free from ps_go[rel] on
+    std::vector<PsSlot> ps_ring; size_t ps_head = 0; int ps_next = 0, ps_rec = -1, ps_min = 896; long ps_n = 0;
+    std::vector<hipEvent_t> ps_go, ps_ready;   // per layer: its long kernel starts (compute stream) | its experts are staged (copy stream)
+    const uint8_t ** ps_tab_h = nullptr, ** ps_tab_d = nullptr;   // [n_layer][gate, up, down][n_expert]
+    void ps_begin(int ncap);
+    void ps_pump(int must);
     void cache_step(int nt = 1);
     void flush_cache_step();
     // AE_WSTAT=1 (debug): distribution of the renormalised routing weights in the batched path
@@ -1182,6 +1192,7 @@ void ae_engine::place_experts(double reserve_gib) {
     if (getenv("AE_CACHE_INFLIGHT")) x_inflight = atoi(getenv("AE_CACHE_INFLIGHT"));
     if (getenv("AE_CACHE_DECAY")) x_decay = (float) atof(getenv("AE_CACHE_DECAY"));
     if (getenv("AE_CACHE_HYST")) x_hyst = (float) atof(getenv("AE_CACHE_HYST"));
+    if (getenv("AE_PP_STREAM")) ps_min = atoi(getenv("AE_PP_STREAM"));   // smallest streamed prompt batch; 0: read cold experts in place
     std::vector<char> hot((size_t) n_layer * n_expert, 0);
     for (long i = 0; i < nh - spare; ++i) hot[order[i]] = 1;
     n_hot = (int) (nh - spare); n_cold = n_layer * n_expert - n_hot;
@@ -1334,6 +1345,65 @@ void ae_engine::ov_kick(int budget) {
         HC(hipMemcpyAsync(x_ov_ptr(slot), x_cold_h + (size_t) x_pslot[id] * x_per, x_per, hipMemcpyHostToDevice, x_cs));
         HC(hipEventRecord(ev, x_cs));
         x_ov_pend.push_back(OvPend{id, slot, ev});
+    }
+}
+
+// start of a streamed prompt batch: the ring holds b_emb and the tail of b_ple (idle once the inputs are consumed; the first ncap rows of b_ple
+// collect the DFlash2 features) and b_plekv (idle after the PLE layer), in the order they become free
+void ae_engine::ps_begin(int ncap) {
+    if (ps_go.empty()) {
+        ps_go.resize(n_layer); ps_ready.resize(n_layer);
+        for (auto & e : ps_go) HC(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+        for (auto & e : ps_ready) HC(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+        const size_t nt = (size_t) n_layer * 3 * n_expert;
+        HC(hipHostMalloc((void **) &ps_tab_h, nt * sizeof(void *), 0)); host_allocs.push_back(ps_tab_h);
+        ps_tab_d = dalloc<const uint8_t *>(nt);
+    }
+    ps_ring.clear(); ps_head = 0; ps_next = 0; ps_rec = -1;
+    auto area = [&](float * p, size_t skip, size_t cnt, int rel) {
+        uint8_t * b = (uint8_t *) p + (skip * sizeof(float) + 255) / 256 * 256, * end = (uint8_t *) (p + cnt);
+        for (; b + x_per <= end; b += x_per) ps_ring.push_back({b, rel});
+    };
+    area(b_emb, 0, (size_t) nb * n_embd, 0);
+    area(b_ple, (size_t) ncap * n_embd, (size_t) nb * ple_heads * ple_dim, 0);
+    area(b_plekv, 0, (size_t) nb * (hc * n_embd + n_embd), ple_layer);
+}
+
+// stage layers in order as far as their slots are free by the last recorded ps_go event, which the copies wait for; layer `must` is next to
+// run: stage what fits and leave the rest in RAM. The compute stream waits for ps_ready[il] before it reads layer il's experts.
+void ae_engine::ps_pump(int must) {
+    const uint8_t * lo = x_cold_d, * hi = x_cold_d + (size_t) n_cold * x_per;
+    for (; ps_next < n_layer; ++ps_next) {
+        const int il = ps_next;
+        std::vector<int> cold;
+        for (int e = 0; e < n_expert; ++e) if (h_gtab[il][e] >= lo && h_gtab[il][e] < hi) cold.push_back(e);
+        size_t room = 0;
+        while (room < std::min(cold.size(), ps_ring.size()) && ps_ring[(ps_head + room) % ps_ring.size()].rel <= ps_rec) ++room;
+        if (room < std::min(cold.size(), ps_ring.size()) && il != must && il != 0) return;
+        if (room < cold.size()) {   // the most used ones first
+            std::stable_sort(cold.begin(), cold.end(), [&](int a, int b) { return x_score[il * n_expert + a] > x_score[il * n_expert + b]; });
+            cold.resize(room);
+        }
+        std::sort(cold.begin(), cold.end(), [&](int a, int b) { return h_gtab[il][a] < h_gtab[il][b]; });
+        const uint8_t ** tab = ps_tab_h + (size_t) il * 3 * n_expert;
+        std::copy(h_gtab[il].begin(), h_gtab[il].end(), tab);
+        std::copy(h_utab[il].begin(), h_utab[il].end(), tab + n_expert);
+        std::copy(h_dtab[il].begin(), h_dtab[il].end(), tab + 2 * n_expert);
+        if (!cold.empty()) HC(hipStreamWaitEvent(x_cs, ps_go[ps_rec], 0));
+        for (size_t i = 0; i < cold.size();) {   // one copy per run of experts that are neighbours on both sides
+            uint8_t * dst = ps_ring[(ps_head + i) % ps_ring.size()].p; const uint8_t * src = h_gtab[il][cold[i]];
+            size_t m = 0;
+            for (; i + m < cold.size(); ++m) {
+                PsSlot & s = ps_ring[(ps_head + i + m) % ps_ring.size()]; const int e = cold[i + m];
+                if (s.p != dst + m * x_per || h_gtab[il][e] != src + m * x_per) break;
+                s.rel = il + 1; tab[e] = s.p; tab[n_expert + e] = s.p + x_layer_sg[il]; tab[2 * n_expert + e] = s.p + 2 * x_layer_sg[il];
+            }
+            HC(hipMemcpyAsync(dst, x_cold_h + (src - x_cold_d), m * x_per, hipMemcpyHostToDevice, x_cs));
+            i += m;
+        }
+        ps_head += cold.size(); ps_n += (long) cold.size();
+        HC(hipMemcpyAsync(ps_tab_d + (size_t) il * 3 * n_expert, tab, 3 * n_expert * sizeof(void *), hipMemcpyHostToDevice, x_cs));
+        HC(hipEventRecord(ps_ready[il], x_cs));
     }
 }
 
@@ -2917,6 +2987,9 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
     // DFlash2: the draft sees the last WIN positions only, so only the batch's last ncap tokens are injected; their fc
     // projection accumulates tap by tap in b_ple (free once the PLE projections above are done)
     const int ncap = df_on ? std::min(n, mk::df::WIN) : 0, c0 = n - ncap;
+    const bool stream = ps_min > 0 && n >= ps_min && !keep_overlay && x_cs && n_cold > 0;
+    if (stream) ps_begin(ncap);
+    auto go = [&](int il) { if (stream) { HC(hipEventRecord(ps_go[il], st)); ps_rec = il; ps_pump(-1); } };
     for (int il = 0; il < n_layer; ++il) {
         Layer & l = L[il];
         if (l.ple) {
@@ -2950,6 +3023,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
             float * sba = ri >= 0 ? rb_gdn_ba + (size_t) ri * rb_cap * (2 * ssm_nv) : nullptr;
             bk::gdn_conv(st, b_big, ldb, cs, cn, l.conv_w, b_conv, nch, n, sx, sba, ssm_nv, ssm_nv * ssm_dk);
             const size_t sz = (size_t) ssm_nv * ssm_dk * ssm_dk;
+            go(il);
             bk::gdn_rec(st, b_conv, nch, b_big, ldb, l.dt, l.ssm_a, l.state + sslot * sz, l.state + ((sslot + 1) % mk::NSL) * sz, l.ssm_norm, b_go,
                         ssm_nk, ssm_nv, eps, n);
             P(2);
@@ -2971,6 +3045,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
                     n_sel = mk::QSA_TOPP * mk::QSA_KPOOL + (pos0 + n - (pos0 / mk::QSA_KPOOL) * mk::QSA_KPOOL);
                 }
             }
+            go(il);
             bk::attn(st, b_q, l.kc, l.vc, kv_k, kv_v, b_big, ldb, b_att, pos0, n, n_head, n_kv, head_dim, sel_p, n_sel);
             P(3);
             G(l.wo, b_att, n_head * head_dim, b_blk, E, n);
@@ -2986,13 +3061,18 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
         if (wstat_on) wstat_add(il, n);
         bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
         P(5);
+        const uint8_t * const * gtab = l.gtab, * const * utab = l.utab, * const * dtab = l.dtab;
+        if (stream) {
+            ps_pump(il); HC(hipStreamWaitEvent(st, ps_ready[il], 0));
+            gtab = ps_tab_d + (size_t) il * 3 * n_expert; utab = gtab + n_expert; dtab = utab + n_expert;
+        }
         if (l.te_gu == k::HQ3) bk::wht32(st, b_xm, E, n);
-        bk::gemm_moe(st, l.te_gu, l.gtab, l.utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper, n);
+        bk::gemm_moe(st, l.te_gu, gtab, utab, l.rbe_gu, E, n_ff_exp, m_off, m_list, n_expert, b_xm, E, n_used, b_gu, 2 * n_ff_exp, maxper, n);
         if (l.te_d == k::HQ3) {
-            bk::swiglu_wht32_gemm_moe(st, l.te_d, l.dtab, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_gu, b_act, b_dn, E, maxper, n * n_used);
+            bk::swiglu_wht32_gemm_moe(st, l.te_d, dtab, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_gu, b_act, b_dn, E, maxper, n * n_used);
         } else {
             bk::swiglu(st, b_gu, b_act, n_ff_exp, n * n_used);
-            bk::gemm_moe(st, l.te_d, l.dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper, n * n_used);
+            bk::gemm_moe(st, l.te_d, dtab, nullptr, l.rbe_d, n_ff_exp, E, m_off, m_list, n_expert, b_act, n_ff_exp, 1, b_dn, E, maxper, n * n_used);
         }
         P(1);
         G(l.sh_gate, b_xm, E, b_shgu, 2 * n_ff_sh, n);

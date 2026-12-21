@@ -11,6 +11,13 @@
 namespace bk {
 using namespace k;
 
+// The RX 9060 XT notices the end of a launch of 128 k or 128 k - 1 blocks (k <= 5) only at the next ~14 us poll, or ~60 us beside a running host
+// copy, whatever the kernel computes; 126 or 129 blocks are seen at once [verified 2026-12-21, ADR-0008]. So avoid those counts: kernels that
+// return at once for blocks past their range get one more column.
+static bool slow_blocks(size_t n) { return n < 768 && (n + 1) % 128 <= 1; }
+static unsigned pad1(size_t n) { while (slow_blocks(n)) ++n; return (unsigned) n; }
+static dim3 pad_x(unsigned x, unsigned y) { return dim3(slow_blocks((size_t) x * y) ? x + 1 : x, y); }
+
 // ---------------------------------------------------------------- tiled GEMM with dequantization
 constexpr int TM = 64, TK = 64;
 
@@ -247,7 +254,7 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
         const bool q8_ok = type == Q4_K || type == Q5_K || type == IQ4_XS || type == Q8_0R || type == Q6_KR || type == HQ3;
         const int nb = K >> 5;
         if (q8_ok && ensure_xq(st, (size_t) n * nb)) {
-            wq8::quant_x32_k<<<(unsigned) (((size_t) n * nb + 31) / 32), 256, 0, st>>>(X, ldx, g_xq, nb, n);
+            wq8::quant_x32_k<<<pad1(((size_t) n * nb + 31) / 32), 256, 0, st>>>(X, ldx, g_xq, nb, n);
 #define CQ(TT) case TT: \
     if (K == 256)      wq8::gemm_dot4_xq_k<TT, 4, 8><<<(rows + 31) / 32, 128, 0, st>>>(W, rb, K, rows, g_xq, Y, ldy, n, alpha, beta); \
     else if (K == 512) wq8::gemm_dot4_xq_k<TT, 8, 8><<<(rows + 15) / 16, 128, 0, st>>>(W, rb, K, rows, g_xq, Y, ldy, n, alpha, beta); \
@@ -280,7 +287,7 @@ void gemm(hipStream_t st, int type, const uint8_t * W, size_t rb, int K, int row
 #undef C
     if (grid.z > 1) {
         const size_t tot = (size_t) n * rows;
-        split_sum_k<<<(unsigned) ((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha, beta);
+        split_sum_k<<<pad1((tot + 255) / 256), 256, 0, st>>>(g_part, (int) grid.z, n, rows, Y, ldy, alpha, beta);
     }
 }
 
@@ -302,14 +309,16 @@ void gemm_moe(hipStream_t st, int type, const uint8_t * const * ta, const uint8_
         const bool q8_ok = type == HQ3 || type == Q4_K || type == Q5_K || type == IQ4_XS || type == Q8_0R || type == Q6_KR;
         const int nb = K >> 5;
         if (q8_ok && ensure_xq(st, (size_t) nx * nb)) {
-            wq8::quant_x32_k<<<(unsigned) (((size_t) nx * nb + 31) / 32), 256, 0, st>>>(X, ldx, g_xq, nb, nx);
+            wq8::quant_x32_k<<<pad1(((size_t) nx * nb + 31) / 32), 256, 0, st>>>(X, ldx, g_xq, nb, nx);
             dim3 grid(((tb ? 2 : 1) * rows + 63) / 64, n_expert);
 #define CM(TT) case TT: wq8::gemm_moe_q8_k<TT><<<grid, 128, 0, st>>>(ta, tb, rb, K, rows, off, list, g_xq, xdiv, Y, ldy); return;
             switch (type) { BK_Q8_TYPES(CM) default: break; }
 #undef CM
         }
     }
-    const bool small = max_per_expert <= 16;
+    // 64-token tiles from ~9 tokens per expert on average (n >= 288): 16-token tiles decode the weights 4x as often
+    // [verified 2026-12-21: 288..512 tokens +19..28%, 256 tokens -1%]
+    const bool small = max_per_expert <= 8;
     dim3 grid(((tb ? 2 : 1) * rows + TM - 1) / TM, n_expert);
 #define C(TT) case TT: if (small) gemm_moe_k<TT, 16><<<grid, 256, 0, st>>>(ta, tb, rb, K, rows, off, list, X, ldx, xdiv, Y, ldy); \
                        else gemm_moe_k<TT, 64><<<grid, 256, 0, st>>>(ta, tb, rb, K, rows, off, list, X, ldx, xdiv, Y, ldy); break;
@@ -353,7 +362,7 @@ __global__ void hc_mix_k(const float * __restrict__ xn, const float * __restrict
     xm[(size_t) t * E + d] = a / HC;
 }
 void hc_mix(hipStream_t st, const float * xn, const float * gate, float * xm, int n, int E, int HC) {
-    hc_mix_k<<<dim3((E + 255) / 256, n), 256, 0, st>>>(xn, gate, xm, E, HC);
+    hc_mix_k<<<pad_x((E + 255) / 256, n), 256, 0, st>>>(xn, gate, xm, E, HC);
 }
 
 __global__ void hc_init_k(float * __restrict__ res, const float * __restrict__ emb, int E, int HC) {
@@ -362,7 +371,7 @@ __global__ void hc_init_k(float * __restrict__ res, const float * __restrict__ e
     const float v = emb[(size_t) t * E + d];
     for (int s = 0; s < HC; ++s) res[((size_t) t * HC + s) * E + d] = v;
 }
-void hc_init(hipStream_t st, float * res, const float * emb, int n, int E, int HC) { hc_init_k<<<dim3((E + 255) / 256, n), 256, 0, st>>>(res, emb, E, HC); }
+void hc_init(hipStream_t st, float * res, const float * emb, int n, int E, int HC) { hc_init_k<<<pad_x((E + 255) / 256, n), 256, 0, st>>>(res, emb, E, HC); }
 
 // ---------------------------------------------------------------- gated delta net
 // window (oldest first) cs[0..2][ch] -> outputs for n tokens -> final window to cn (may alias cs: read before written)
@@ -1212,7 +1221,7 @@ __global__ void swiglu_k(const float * __restrict__ gu, float * __restrict__ act
     if (j >= nff) return;
     act[(size_t) i * nff + j] = silu(gu[(size_t) i * 2 * nff + j]) * gu[(size_t) i * 2 * nff + nff + j];
 }
-void swiglu(hipStream_t st, const float * gu, float * act, int nff, int n) { swiglu_k<<<dim3((nff + 255) / 256, n), 256, 0, st>>>(gu, act, nff); }
+void swiglu(hipStream_t st, const float * gu, float * act, int nff, int n) { swiglu_k<<<pad_x((nff + 255) / 256, n), 256, 0, st>>>(gu, act, nff); }
 
 __global__ __launch_bounds__(256) void swiglu_wht32_k(const float * __restrict__ gu, float * __restrict__ act, int nff, int nb, int nx) {
     const int blk = blockIdx.x * 32 + (threadIdx.x >> 3), sub = threadIdx.x & 7;
@@ -1229,7 +1238,7 @@ __global__ __launch_bounds__(256) void swiglu_wht32_k(const float * __restrict__
 void swiglu_wht32(hipStream_t st, const float * gu, float * act, int nff, int n) {
     if (n <= 0 || nff <= 0) return;
     const int nb = nff >> 5;
-    swiglu_wht32_k<<<(unsigned) (((size_t) n * nb + 31) / 32), 256, 0, st>>>(gu, act, nff, nb, n);
+    swiglu_wht32_k<<<pad1(((size_t) n * nb + 31) / 32), 256, 0, st>>>(gu, act, nff, nb, n);
 }
 void swiglu_wht32_gemm_moe(hipStream_t st, int type, const uint8_t * const * tab_d, size_t rb, int K, int rows,
                            const int * off, const int * list, int n_expert, const float * gu, float * act, float * Y, int ldy,
@@ -1238,7 +1247,7 @@ void swiglu_wht32_gemm_moe(hipStream_t st, int type, const uint8_t * const * tab
         const bool q8_ok = type == HQ3 || type == Q4_K || type == Q5_K || type == IQ4_XS || type == Q8_0R || type == Q6_KR;
         const int nb = K >> 5;
         if (q8_ok && ensure_xq(st, (size_t) nx * nb)) {
-            wq8::swiglu_wht32_quant_k<<<(unsigned) (((size_t) nx * nb + 31) / 32), 256, 0, st>>>(gu, g_xq, K, nb, nx);
+            wq8::swiglu_wht32_quant_k<<<pad1(((size_t) nx * nb + 31) / 32), 256, 0, st>>>(gu, g_xq, K, nb, nx);
             dim3 grid((rows + 63) / 64, n_expert);
 #define CM(TT) case TT: wq8::gemm_moe_q8_k<TT><<<grid, 128, 0, st>>>(tab_d, nullptr, rb, K, rows, off, list, g_xq, 1, Y, ldy); return;
             switch (type) { BK_Q8_TYPES(CM) default: break; }
@@ -1259,7 +1268,7 @@ __global__ void moe_combine_k(const float * __restrict__ dn, const float * __res
     out[(size_t) t * E + d] = a + wt[k] * sh[(size_t) t * E + d];
 }
 void moe_combine(hipStream_t st, const float * dn, const float * sh, const float * w, float * out, int E, int k, int n) {
-    moe_combine_k<<<dim3((E + 255) / 256, n), 256, 0, st>>>(dn, sh, w, out, E, k);
+    moe_combine_k<<<pad_x((E + 255) / 256, n), 256, 0, st>>>(dn, sh, w, out, E, k);
 }
 
 // ---------------------------------------------------------------- PLE
@@ -1395,7 +1404,7 @@ void wht32(hipStream_t st, float * X, int K, int n) {
     if (n <= 0 || K <= 0) return;
     const size_t nblk = (size_t) n * (size_t) (K >> 5);
     const size_t nt = nblk * 8;
-    wht32_k<<<(unsigned) ((nt + 255) / 256), 256, 0, st>>>(X, nblk);
+    wht32_k<<<pad1((nt + 255) / 256), 256, 0, st>>>(X, nblk);
 }
 
 // ---------------------------------------------------------------- DFlash2 injection (prefill)
