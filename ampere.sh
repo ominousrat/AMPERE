@@ -16,11 +16,14 @@
 #   ./ampere.sh quantize <model.gguf> [--to q4_K|iq4_xs|iq4_nl|q4_0] [--groups dense,output,experts,mtp] [--imatrix F] [--dry-run]
 #                                              re-quantize chosen weight groups to 4 bit (lossy; new file in ~/models-ampere)
 #   ./ampere.sh dflash2                         download + convert the DFlash2 draft for Qwen4-35B-A3B (~0.4 GB, ~/models-ampere)
+#   ./ampere.sh vision                          image input: download the vision file for Qwen4-35B-A3B (~0.9 GB, ~/models-ampere)
+#                                              and build the image encoder (CPU); later starts use it by themselves
+#   ./ampere.sh vision-build                   only build the image encoder
 #   ./ampere.sh imatrix <model.gguf> [text]    importance matrix for quantize, written to ~/models-ampere (GPU; default text: llama.cpp's docs)
 #   ./ampere.sh ppl <model.gguf> [text]        perplexity on a text file (default: AMPERE's docs), to compare a quant with its original
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
-# Options for run/plan (see README): --experts-per-token N  --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --kv-type-k/--kv-type-v f16|q8_0|q4_0  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh
+# Options for run/plan (see README): --experts-per-token N  --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --kv-type-k/--kv-type-v f16|q8_0|q4_0  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh  --mmproj FILE|auto|off  --image-max-tokens N
 #                                    --backend native (default) | vulkan|cuda|hip|cpu (legacy llama.cpp)  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
 # Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
@@ -122,6 +125,17 @@ build_engine() {   # the native engine (engine/: HIP, no llama.cpp); rebuilt whe
     fi
 }
 
+build_vision() {   # the image encoder of the native engine: llama.cpp's libmtmd on the CPU + engine/vision/vision.cpp
+    local out=build/cpu lib=build/cpu/bin/libampere_vision.so
+    if [ -f "$lib" ] && [ -f "$out/bin/libmtmd.so" ] && [ ! engine/vision/vision.cpp -nt "$lib" ] && [ ! "$out/bin/libmtmd.so" -nt "$lib" ]; then return; fi
+    check_deps cpu; sync_llama
+    [ -f "$out/CMakeCache.txt" ] || cmake -S "$LLAMA" -B "$out" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF >/dev/null
+    say "building the image encoder ($lib)"
+    cmake --build "$out" -j"$(nproc)" --target mtmd 2>&1 | grep -E "error" || true
+    c++ -O2 -std=c++17 -fPIC -shared -I"$LLAMA/include" -I"$LLAMA/ggml/include" -I"$LLAMA/tools/mtmd" engine/vision/vision.cpp -o "$lib" \
+        -L"$out/bin" -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,'$ORIGIN' || die "the image encoder did not build, see: cmake --build $out --target mtmd"
+}
+
 build() {
     local f=${1:-vulkan} args=() src=$LLAMA out
     [ "$f" = native ] && { build_engine; return; }
@@ -167,6 +181,8 @@ case $cmd in
         model=$(find_model "$@")
         opts=(); for a in "$@"; do [ "$a" = "$model" ] || opts+=("$a"); done
         [ "$cmd" = run ] && build "$(backend_of "${opts[@]+"${opts[@]}"}")"
+        if [ "$cmd" = run ] && [ "$(backend_of "${opts[@]+"${opts[@]}"}")" = native ] && [[ " ${opts[*]-} " != *" --mmproj off "* ]] &&
+           { [[ " ${opts[*]-} " == *" --mmproj "* ]] || [ -n "$(python3 -m ampere.vision find --model "$model")" ]; }; then build_vision; fi
         if [ "$cmd" = run ] && { pgrep -x llama-server >/dev/null || pgrep -f "ampere.native serve" >/dev/null; }; then
             die "a server is already running (one at a time: GPU memory). Stop it first"
         fi
@@ -174,6 +190,8 @@ case $cmd in
     build) build "${1:-$(backend_of)}" ;;
     engine-build) build_engine; say "engine/build/libampere_engine.so is up to date" ;;
     dflash2) sync_llama; exec python3 -m ampere.dflash2 setup "$@" ;;
+    vision) build_vision; exec python3 -m ampere.vision setup "$@" ;;
+    vision-build) build_vision; say "build/cpu/bin/libampere_vision.so is up to date" ;;
     sync)  sync_llama; say "llama.cpp and $PATCH are in sync" ;;
     save)  git -C "$LLAMA" rev-parse -q --verify HEAD >/dev/null 2>&1 || die "no complete $LLAMA checkout (run './ampere.sh sync')"
            tree_diff > "$PATCH"; sha < "$PATCH" > "$MARK"; say "saved: $(git -C "$LLAMA" diff --shortstat)"; git status --short patches/ ;;
@@ -206,6 +224,6 @@ i = p.flags.index('-ngl'); print('\n'.join(p.flags[i:i+5] if '--moe-cache-mib' i
         env HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 "build/$backend/bin/llama-$([ "$cmd" = ppl ] && echo perplexity || echo imatrix)" -m "$model" -f "$text" -c 512 -b 512 \
             -fa on "${gpu[@]}" $([ "$cmd" = imatrix ] && echo "-o $imat --output-frequency 1000") ;;
     clean) rm -rf build; say "removed build/" ;;
-    -h|--help|help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
-    *) die "unknown command '$cmd' (run|plan|build|engine-build|sync|save|test|bench|quantize|imatrix|ppl|clean|help)" ;;
+    -h|--help|help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$cmd' (run|plan|build|engine-build|vision|vision-build|sync|save|test|bench|quantize|imatrix|ppl|clean|help)" ;;
 esac

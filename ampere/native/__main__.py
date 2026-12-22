@@ -40,6 +40,8 @@ def add_args(s):
     s.add_argument("--loop-guard", default="on", choices=["on", "off"],
                    help="when an agent repeats the same reply and gets the same result, add a note to the last message so it "
                         "tries something else (default on)")
+    s.add_argument("--mmproj", default=None, metavar="FILE", help="vision file of the model: enables images in chat messages (encoded on the CPU)")
+    s.add_argument("--image-max-tokens", type=int, default=1024, metavar="N", help="scale larger images down to N tokens (default 1024, about 1 megapixel)")
     s.add_argument("--experts-per-token", type=int, default=None, metavar="N",
                    help="run the best N experts per token, 1 to 16 (default: the model's own number, 8 for Qwen4); fewer = faster, lossy; "
                         "more = slower, little or no gain in quality")
@@ -89,21 +91,24 @@ def open_model(o):
     d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
     return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off",
                  dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, users=max(1, o.users),
-                 n_ckpt=max(1, o.prompt_ckpts), loop_guard=o.loop_guard != "off")
+                 n_ckpt=max(1, o.prompt_ckpts), loop_guard=o.loop_guard != "off", mmproj=o.mmproj,
+                 image_max_tokens=o.image_max_tokens)
 
 
 def main(argv=None):
     a = argparse.ArgumentParser(prog="ampere.native"); sub = a.add_subparsers(dest="cmd", required=True)
     add_args(sub.add_parser("serve"))
     c = sub.add_parser("chat"); add_args(c); c.add_argument("prompt"); c.add_argument("-n", type=int, default=1024)
+    c.add_argument("--image", action="append", default=[], metavar="FILE", help="add an image to the prompt (needs --mmproj; repeatable)")
     o = a.parse_args(argv)
     M = open_model(o)
     if o.cmd == "serve":
         from ampere.native.server import serve
         serve(M, o.host, o.port)
         return 0
-    text, thinking, _ = M.chat_prompt({"messages": [{"role": "user", "content": o.prompt}]})
-    ids = M.tok.encode(text)
+    import base64
+    parts = [{"type": "image_url", "image_url": {"url": "data:;base64," + base64.b64encode(open(f, "rb").read()).decode()}} for f in o.image]
+    ids, images, thinking, _ = M.chat_ids({"messages": [{"role": "user", "content": parts + [{"type": "text", "text": o.prompt}]}]})
     from ampere.native.chat import StreamSplitter
     sp = StreamSplitter(thinking)
     shown = {"reasoning": False}
@@ -121,7 +126,7 @@ def main(argv=None):
         if t is None:
             for k, p in sp.finish():
                 out(k, p)
-    r = M.gen.generate(ids, M.params({}), max_tokens=o.n, on_token=on)
+    r = M.gen.generate(ids, M.params({}), max_tokens=o.n, on_token=on, images=images)
     print("\x1b[0m")
     print(json.dumps(r.timings()), file=sys.stderr)
     M.eng.close()

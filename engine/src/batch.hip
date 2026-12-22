@@ -679,7 +679,8 @@ void gdn_rec(hipStream_t st, const float * conv, int nch, const float * big, int
 // ---------------------------------------------------------------- attention
 __global__ __launch_bounds__(256) void attn_prep_k(const float * __restrict__ qkv, int ld, const float * __restrict__ qnw,
                                                    const float * __restrict__ knw, float * __restrict__ qo, uint8_t * __restrict__ kc,
-                                                   uint8_t * __restrict__ vc, int tk, int tv, int pos0, int nh, int nkv, int nrot, float base, float eps) {
+                                                   uint8_t * __restrict__ vc, int tk, int tv, int pos0, int nh, int nkv, int nrot, float base, float eps,
+                                                   const int * __restrict__ rp) {
     constexpr int HD = 256;
     __shared__ float red[32]; __shared__ float buf[HD];
     const int t = blockIdx.x, b = blockIdx.y, d = threadIdx.x, pos = pos0 + t;
@@ -697,7 +698,7 @@ __global__ __launch_bounds__(256) void attn_prep_k(const float * __restrict__ qk
     __syncthreads();
     if (d < nrot) {
         const int half = nrot / 2, i = d % half;
-        const float th = pos * powf(base, -2.0f * i / nrot);
+        const float th = (rp ? rp[3 * t + i % 3] : pos) * powf(base, -2.0f * i / nrot);
         float sn, cs; sincosf(th, &sn, &cs);
         const float x0 = buf[i], x1 = buf[i + half];
         v = d < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
@@ -706,9 +707,9 @@ __global__ __launch_bounds__(256) void attn_prep_k(const float * __restrict__ qk
     else kv_store(kc + ((size_t) pos * nkv + (b - nh)) * kv_row_bytes(tk), tk, d, v);
 }
 void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, uint8_t * kc, uint8_t * vc,
-               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps) {
+               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps, const int * rp) {
     if (hd != 256) abort();
-    attn_prep_k<<<dim3(n, nh + 2 * nkv), 256, 0, st>>>(qkv, ld, qnw, knw, q, kc, vc, tk, tv, pos0, nh, nkv, nrot, base, eps);
+    attn_prep_k<<<dim3(n, nh + 2 * nkv), 256, 0, st>>>(qkv, ld, qnw, knw, q, kc, vc, tk, tv, pos0, nh, nkv, nrot, base, eps, rp);
 }
 
 // one wave per (head, token): online softmax over the cache positions [0, pos0 + t]
@@ -922,7 +923,8 @@ void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * v
 namespace {
 constexpr int QSA_H = 4, QSA_D = 128, QSA_KP = 4, QSA_TOPP = 512, QSA_RAW = 64;
 
-__device__ __forceinline__ float qsa_rms_rope128(float v, const float * nw, int t, int pos, int nrot, float base, float eps, float * sh) {
+__device__ __forceinline__ float qsa_rms_rope128(float v, const float * nw, int t, int pos, int nrot, float base, float eps, float * sh,
+                                                 const int * rp = nullptr) {
     float sq = v * v;
     sq += __shfl_xor(sq, 1, 32); sq += __shfl_xor(sq, 2, 32);
     sq += __shfl_xor(sq, 4, 32); sq += __shfl_xor(sq, 8, 32); sq += __shfl_xor(sq, 16, 32);
@@ -935,7 +937,7 @@ __device__ __forceinline__ float qsa_rms_rope128(float v, const float * nw, int 
     __syncthreads();
     if (t < nrot) {
         const int half = nrot / 2, i = t % half;
-        const float th = (float) pos * powf(base, -2.0f * (float) i / (float) nrot);
+        const float th = (float) (rp ? rp[i % 3] : pos) * powf(base, -2.0f * (float) i / (float) nrot);
         float sn, cs; sincosf(th, &sn, &cs);
         const float x0 = sh[4 + i], x1 = sh[4 + i + half];
         v = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
@@ -947,18 +949,19 @@ __device__ __forceinline__ float qsa_rms_rope128(float v, const float * nw, int 
 
 __global__ __launch_bounds__(128)
 void qsa_q_norm_rope_k(float * __restrict__ qk, int ld, const float * __restrict__ qn,
-                       int pos0, int n, int nrot, float base, float eps) {
+                       int pos0, int n, int nrot, float base, float eps, const int * __restrict__ rp) {
     __shared__ float sh[4 + QSA_D];
     const int b = blockIdx.x, tok = b / QSA_H, h = b % QSA_H, t = threadIdx.x;
     if (tok >= n) return;
     float * row = qk + (size_t) tok * ld + h * QSA_D;
-    row[t] = qsa_rms_rope128(row[t], qn, t, pos0 + tok, nrot, base, eps, sh);
+    row[t] = qsa_rms_rope128(row[t], qn, t, pos0 + tok, nrot, base, eps, sh, rp ? rp + 3 * tok : nullptr);
 }
 
 __global__ __launch_bounds__(128)
 void qsa_pool_update_k(const float * __restrict__ qk, int ld, const float * __restrict__ kn,
                        __half * __restrict__ kp, const __half * __restrict__ kraw,
-                       int pos0, int n, int p_first, int n_new_p, int nrot, float base, float eps) {
+                       int pos0, int n, int p_first, int n_new_p, int nrot, float base, float eps,
+                       const int * __restrict__ rp) {
     __shared__ float sh[4 + QSA_D];
     const int pi = blockIdx.x, t = threadIdx.x;
     if (pi >= n_new_p) return;
@@ -970,7 +973,7 @@ void qsa_pool_update_k(const float * __restrict__ qk, int ld, const float * __re
         if (pos >= pos0) sum += qk[(size_t) (pos - pos0) * ld + QSA_H * QSA_D + t];
         else sum += __half2float(kraw[(size_t) (pos & (QSA_RAW - 1)) * QSA_D + t]);
     }
-    const float v = qsa_rms_rope128(sum * 0.25f, kn, t, p * QSA_KP, nrot, base, eps, sh);
+    const float v = qsa_rms_rope128(sum * 0.25f, kn, t, p * QSA_KP, nrot, base, eps, sh, rp ? rp + 3 * (p * QSA_KP - pos0) : nullptr);
     kp[(size_t) p * QSA_D + t] = __float2half(v);
 }
 
@@ -983,20 +986,20 @@ void qsa_save_raw_k(const float * __restrict__ qk, int ld, __half * __restrict__
 }
 
 void qsa_prep_pool(hipStream_t st, float * idx_qk, int ld, const float * qn, const float * kn, __half * kp, __half * kraw,
-                   int pos0, int n, int nrot, float base, float eps) {
+                   int pos0, int n, int nrot, float base, float eps, const int * rp) {
     if (n <= 0) return;
     // 1. Finalize any pools whose 4th member (4p+3) lies in [pos0, pos0 + n) BEFORE overwriting kraw ring
     const int p_first = pos0 / QSA_KP;
     const int p_end = (pos0 + n) / QSA_KP;
     const int n_new_p = p_end - p_first;
     if (n_new_p > 0)
-        qsa_pool_update_k<<<n_new_p, 128, 0, st>>>(idx_qk, ld, kn, kp, kraw, pos0, n, p_first, n_new_p, nrot, base, eps);
+        qsa_pool_update_k<<<n_new_p, 128, 0, st>>>(idx_qk, ld, kn, kp, kraw, pos0, n, p_first, n_new_p, nrot, base, eps, rp);
     // 2. Save up to last QSA_RAW raw keys into kraw ring
     const int keep = std::min(n, QSA_RAW);
     qsa_save_raw_k<<<keep, 128, 0, st>>>(idx_qk, ld, kraw, pos0, n, n - keep);
     // 3. Norm + RoPE idx_q in place (needed when scoring wide verify)
     if (pos0 / QSA_KP > QSA_TOPP && n <= 64)
-        qsa_q_norm_rope_k<<<n * QSA_H, 128, 0, st>>>(idx_qk, ld, qn, pos0, n, nrot, base, eps);
+        qsa_q_norm_rope_k<<<n * QSA_H, 128, 0, st>>>(idx_qk, ld, qn, pos0, n, nrot, base, eps, rp);
 }
 
 __global__ __launch_bounds__(256)
@@ -1133,7 +1136,7 @@ void qsa_select(hipStream_t st, const float * idx_q, int ld, const __half * kp, 
 }
 
 __global__ __launch_bounds__(128)
-void qsa_compact_k(QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps) {
+void qsa_compact_k(QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps, int roff) {
     __shared__ float sh[4 + QSA_D];
     const int a = blockIdx.x, t = threadIdx.x;
     if (a >= ql.n_attn) return;
@@ -1151,13 +1154,13 @@ void qsa_compact_k(QsaLayers ql, int pos0, TreePath path, int nrot, float base, 
 #pragma unroll
         for (int j = 0; j < QSA_KP; ++j)
             sum += __half2float(kraw[(size_t) ((p * QSA_KP + j) & (QSA_RAW - 1)) * QSA_D + t]);
-        kp[(size_t) p * QSA_D + t] = __float2half(qsa_rms_rope128(sum * 0.25f, kn, t, p * QSA_KP, nrot, base, eps, sh));
+        kp[(size_t) p * QSA_D + t] = __float2half(qsa_rms_rope128(sum * 0.25f, kn, t, p * QSA_KP + roff, nrot, base, eps, sh));
     }
 }
 
-void qsa_compact(hipStream_t st, QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps) {
+void qsa_compact(hipStream_t st, QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps, int roff) {
     if (ql.n_attn <= 0 || path.m <= 0) return;
-    qsa_compact_k<<<ql.n_attn, 128, 0, st>>>(ql, pos0, path, nrot, base, eps);
+    qsa_compact_k<<<ql.n_attn, 128, 0, st>>>(ql, pos0, path, nrot, base, eps, roff);
 }
 
 // ---------------------------------------------------------------- MoE

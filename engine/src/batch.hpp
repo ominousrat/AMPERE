@@ -56,8 +56,10 @@ void gdn_split_mode(int m);
 
 // attention: q/k norm + rope, k/v into the cache at pos0 + t; causal attention over the cache; * sigmoid(gate)
 // (kc / vc: cache rows of k::kv_row_bytes(tk / tv) bytes, kv.hpp layouts)
+// rp (attn_prep, qsa_prep_pool): null = text, rotary position = cache position. Else 3 ints per token (time, row, column) from token 0 on,
+// and rp[-9 .. -1] for the 3 tokens before it; rotary frequency i turns by component i % 3 (Qwen's interleaved M-RoPE)
 void attn_prep(hipStream_t st, const float * qkv, int ld, const float * qnw, const float * knw, float * q, uint8_t * kc, uint8_t * vc,
-               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps);
+               int tk, int tv, int pos0, int n, int nh, int nkv, int hd, int nrot, float base, float eps, const int * rp = nullptr);
 void attn(hipStream_t st, const float * q, const uint8_t * kc, const uint8_t * vc, int tk, int tv, const float * qkv, int ld, float * out,
           int pos0, int n, int nh, int nkv, int hd, const int * sel_pos = nullptr, int n_sel = 0);
 // QSA Lightning Indexer (batched prefill / wide-verify / tree accept)
@@ -68,10 +70,10 @@ struct QsaLayers {
     __half * kraw[16];
 };
 void qsa_prep_pool(hipStream_t st, float * idx_qk, int ld, const float * qn, const float * kn, __half * kp, __half * kraw,
-                   int pos0, int n, int nrot, float base, float eps);
+                   int pos0, int n, int nrot, float base, float eps, const int * rp = nullptr);
 void qsa_select(hipStream_t st, const float * idx_q, int ld, const __half * kp, float * scores, unsigned * hist,
                 int * sel_pos, int * n_sel_d, int pos0, int n);
-void qsa_compact(hipStream_t st, QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps);
+void qsa_compact(hipStream_t st, QsaLayers ql, int pos0, TreePath path, int nrot, float base, float eps, int roff = 0);
 // attn's split-KV path (<= 16 tokens over >= 1024 cache positions): -1 auto (default), 0 never, 1 always (tests)
 void attn_split_mode(int m);
 // GQA-grouped attention kernels (8 query heads per kv head): -1 from AE_ATTN_GROUP (default on), 0 off, 1 on (tests)

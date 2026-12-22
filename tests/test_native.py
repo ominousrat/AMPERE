@@ -1088,3 +1088,145 @@ class TestTreeDraftVerify(unittest.TestCase):
         self.assertTrue(e.accepted_paths)
         self.assertEqual(e.accepted_paths[0], [0, 2, 4])
         self.assertEqual(r.tokens[1:4], [20, 30, 40])
+
+
+class FakeImageEngine(FakePoolEngine):
+    """checks what the real engine demands: images registered before their positions are fed, only by batch, with the image token"""
+    IMG = 63; n_embd = 4
+
+    def __init__(self):
+        super().__init__(); self.imgs, self.bad, self.saved = [], [], {}
+
+    def image(self, pos, gw=0, gh=0, emb=None):
+        self.imgs = [i for i in self.imgs if i[0] < pos]
+        if emb is not None:
+            self.imgs.append((pos, gw * gh, float(emb[0, 0])))
+
+    def _feed(self, t):
+        p = len(self.seq)
+        im = next((i for i in self.imgs if i[0] <= p < i[0] + i[1]), None)
+        if (im is not None) != (t == self.IMG):
+            self.bad.append((p, t))
+        super()._feed(t if im is None else 1000 + im[2])   # the state depends on the image's content
+
+    def step(self, t, want=True):
+        if self.imgs and len(self.seq) // 4 * 4 < self.imgs[-1][0] + self.imgs[-1][1]:
+            self.bad.append(("step", len(self.seq)))
+        return super().step(t, want)
+
+    def reset(self): super().reset(); self.imgs = []
+    def save(self, i): self.saved[i] = list(self.imgs); return super().save(i)
+    def load(self, i): self.imgs = list(self.saved.get(i, [])); return super().load(i)
+
+
+class TestImages(unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n"
+
+    def _image(self, v, gw=3, gh=2):
+        import hashlib, numpy as np
+        from ampere.native.vision import Image
+        return Image(hashlib.sha256(bytes([v])).hexdigest(), gw, gh, np.full((gw * gh, 4), v, dtype=np.float32))
+
+    def _msg(self, data):
+        import base64
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}
+
+    def test_reads_images_from_messages(self):
+        from ampere.native.vision import message_images
+        a, b = self.PNG + b"a", self.PNG + b"b"
+        msgs = [{"role": "system", "content": "x"}, {"role": "user", "content": [self._msg(a), {"type": "text", "text": "and"}, self._msg(b)]}]
+        self.assertEqual(message_images(msgs), [a, b])
+        for url in ("http://10.0.0.1/x.png", "file:///etc/passwd", "data:image/png;base64,@@", "data:image/png;base64,aGFsbG8=", ""):
+            with self.assertRaises(ValueError, msg=url):
+                message_images([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}])
+
+    def test_place(self):
+        from ampere.native.vision import IMG_BASE, place
+        a, b = self._image(1), self._image(2, 2, 2)
+        ids, spans = place([5, 63, 6, 63, 7], [a, b], 63)
+        self.assertEqual([p for p, _ in spans], [1, 8]); self.assertEqual(len(ids), 13)
+        self.assertTrue(all(t >= IMG_BASE for t in ids[1:7] + ids[8:12])); self.assertNotEqual(ids[1:5], ids[8:12])
+        with self.assertRaises(ValueError):
+            place([5, 63, 63], [a], 63)
+
+    def _gen(self):
+        e = FakeImageEngine()
+        return e, Generator(e, FakeAlphaTok(), stop_ids={99}, boundary_ids={60}, ckpt_gap=2, image_token=63)
+
+    def _prompt(self, image, tail=(1, 2, 3, 4, 5)):
+        from ampere.native.vision import place
+        return place([60, 8, 9, 63] + list(tail), [image], 63)
+
+    def test_feeds_images_and_reuses_only_the_same_one(self):
+        P = SamplingParams(temperature=0)
+        def fresh(ids, im):
+            e, g = self._gen(); r = g.generate(ids, P, max_tokens=4, images=im); self.assertEqual(e.bad, []); return r.tokens
+        e, g = self._gen()
+        ids1, im1 = self._prompt(self._image(1)); ids2, im2 = self._prompt(self._image(2))
+        r1 = g.generate(ids1, P, max_tokens=4, images=im1)
+        more = ids1 + r1.tokens + [60, 11, 12, 13, 14]          # the same chat goes on: the image is not fed again
+        r = g.generate(more, P, max_tokens=4, images=im1)
+        self.assertGreaterEqual(r.cached, len(ids1) - 1); self.assertEqual(r.tokens, fresh(more, im1))
+        r = g.generate(ids2, P, max_tokens=4, images=im2)       # another image of the same size
+        self.assertLessEqual(r.cached, 3); self.assertEqual(r.tokens, fresh(ids2, im2)); self.assertNotEqual(r.tokens, r1.tokens)
+        r = g.generate([60, 1, 2, 3, 4, 5, 6, 7], P, max_tokens=4)   # text after an image chat
+        self.assertEqual(r.tokens, fresh([60, 1, 2, 3, 4, 5, 6, 7], [])); self.assertEqual(e.bad, [])
+
+    def test_small_prefill_chunks(self):
+        P = SamplingParams(temperature=0); ids, im = self._prompt(self._image(1))
+        a, g = self._gen(); want = g.generate(ids, P, max_tokens=4, images=im).tokens
+        for k in (1, 2, 5):
+            e, g = self._gen(); s = g.start(ids, P, max_tokens=4, images=im)
+            while s.step(prefill_chunk=k):
+                pass
+            self.assertEqual(s.result.tokens, want); self.assertEqual(e.bad, [])
+
+    def test_cancelled_image_prompt_leaves_nothing_behind(self):
+        P = SamplingParams(temperature=0); e, g = self._gen()
+        ids, im = self._prompt(self._image(1)); s = g.start(ids, P, max_tokens=4, images=im)
+        s.step(prefill_chunk=2); s.should_stop = lambda: True; s.step()
+        text = ids[:2] + [20, 21, 22, 23, 24, 25, 26]
+        g.generate(text, P, max_tokens=4); self.assertEqual(e.bad, []); self.assertEqual(e.imgs, [])
+
+    def test_text_must_follow(self):
+        ids, im = self._prompt(self._image(1), tail=(1, 2))
+        with self.assertRaises(ValueError):
+            self._gen()[1].start(ids, SamplingParams(), images=im)
+
+    def test_drafts_stop_before_an_image(self):
+        e, _ = self._gen(); e.verify_max = 8; seen = []
+        g = Generator(e, FakeAlphaTok(), stop_ids={99}, image_token=63, spec=lambda h: h[1:7])
+        e.verify = lambda t: (seen.append(t), [e.step(x) for x in t])[1]
+        e.verify_select = lambda i: None; e.accept = lambda m: e.seq.__delitem__(slice(len(e.seq) - len(seen[-1]) + m, None))
+        ids, im = self._prompt(self._image(1)); g.generate(ids, SamplingParams(temperature=0), max_tokens=8, images=im)
+        self.assertTrue(seen); self.assertTrue(all(len(t) == 3 for t in seen[:1])); self.assertEqual(e.bad, [])
+
+    def test_penalties_skip_image_ids(self):
+        p = SamplingParams(temperature=0, repeat_penalty=2.0, presence_penalty=5)
+        self.assertEqual(Sampler(p).sample(FakeEngine(), 0, [0] + self._image(1).ids()), 1)
+
+    @unittest.skipUnless(MODEL, "no Qwen4 GGUF in /home/rat/models")
+    def test_real_template_places_images_in_order(self):
+        from ampere.native.gguf_meta import read_kv
+        from ampere.native.tokenizer import Tokenizer
+        from ampere.native.vision import place
+        kv = read_kv(MODEL); tok = Tokenizer(kv)
+        s = ChatTemplate(kv["tokenizer.chat_template"]).render([{"role": "user", "content": [self._msg(b"a"), {"type": "text", "text": "x"}, self._msg(b"b")]}])
+        ids, im = place(tok.encode(s, special=True), [self._image(1), self._image(2)], tok.id("<|image_pad|>"))
+        self.assertEqual(kv["qwen4exp.ple.image_token_id"], tok.id("<|image_pad|>"))
+        self.assertEqual([i.emb[0, 0] for _, i in im], [1, 2])
+        for p, i in im:
+            self.assertEqual((ids[p - 1], ids[p + i.n]), (tok.id("<|vision_start|>"), tok.id("<|vision_end|>")))
+        self.assertGreaterEqual(len(ids) - im[-1][0] - im[-1][1].n, 4)
+
+
+class TestVisionFile(unittest.TestCase):
+    def test_choose(self):
+        from ampere.profiles.registry import load_profiles
+        from ampere.vision import choose
+        ps = load_profiles(); q = ps["qwen4_35b_a3b"]
+        self.assertIsNone(choose(q, "/nowhere/m.gguf", "off")); self.assertIsNone(choose(ps["generic"], "/nowhere/m.gguf", "auto"))
+        for prof, f in ((q, "/nowhere/mmproj.gguf"), (ps["generic"], __file__)):
+            with self.assertRaises(ValueError):
+                choose(prof, "/nowhere/m.gguf", f)
+        self.assertEqual(choose(q, "/nowhere/m.gguf", __file__), __file__)

@@ -63,6 +63,7 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 # Once: build the native HIP engine and download/convert the Qwen4 DFlash2 draft (~0.8 GB)
 ./ampere.sh engine-build
 ./ampere.sh dflash2
+./ampere.sh vision      # optional: image input (~0.9 GB, runs on the CPU, no VRAM)
 
 # Single-user recommended run (native HIP engine)
 ./ampere.sh run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -91,6 +92,17 @@ Useful commands:
 ```
 
 Requirements: Python 3.10+, ROCm (`rocm-hip-sdk`) for the native HIP engine; Vulkan headers + `shaderc` for legacy Vulkan; CUDA toolkit for legacy NVIDIA. Model files are not included.
+
+## Images
+
+After `./ampere.sh vision`, Qwen4-35B-A3B accepts pictures (JPEG, PNG, BMP, GIF):
+- **Web UI:** the Image button, paste, or drag & drop.
+- **API:** the usual OpenAI format, with the picture inside the request: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`. Links to pictures are refused.
+- **Terminal:** `python3 -m ampere.native chat MODEL.gguf "question" --mmproj VISION.gguf --image FILE`.
+
+A new picture takes about 2 s (960x640) to 4 s (1 megapixel and more) on the CPU before the answer starts. Follow-up questions reuse it. Works on the native engine and
+on Vulkan. The native engine's default compression sometimes makes the model "read" text that is not in the picture; `AE_EXP_QUANT=off` avoided this in our test, but keeps fewer
+experts in VRAM ([ADR-0011](docs/decisions/ADR-0011-image-input.md)).
 
 ## Several Users at Once (`--users N`)
 
@@ -129,6 +141,8 @@ Common `ampere run` flags:
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (uses online $O(1)$ `SamDraft` suffix automaton in native; combine with `--dflash2` for code edits).
 - `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off).
 - `--loop-guard on|off` — native: when an agent sends the same reply again and gets the same result, the server adds a short note to the last message so the model tries something else (default `on`; the log says when it happens).
+- `--mmproj auto|off|FILE` — image input: `auto` (default) uses the vision file from `./ampere.sh vision` if it is there.
+- `--image-max-tokens N` — largest size of a picture in tokens (default `1024`, about 1 megapixel); larger pictures are scaled down.
 - `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
 - `--learn` — native: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them.
 - `--temp T`, `--top-k K`, `--top-p P` — default sampling (requests can override). `--temp 0` = greedy, which gets the most out of drafts.

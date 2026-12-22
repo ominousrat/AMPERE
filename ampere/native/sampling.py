@@ -90,13 +90,14 @@ class Sampler:
             for t, b in p.logit_bias.items():
                 if 0 <= int(t) < x.size:
                     x[int(t)] += float(b)
-        if history:
-            h = np.asarray(history[-p.repeat_last_n:] if p.repeat_last_n > 0 else history, dtype=np.int64)
+        if len(history):
+            history = np.asarray(history, dtype=np.int64); history = history[history < x.size]   # without images (vision.IMG_BASE)
+            h = history[-p.repeat_last_n:] if p.repeat_last_n > 0 else history
             if p.repeat_penalty != 1.0 and h.size:
                 u = np.unique(h)
                 v = x[u]; x[u] = np.where(v > 0, v / p.repeat_penalty, v * p.repeat_penalty)
             if p.presence_penalty or p.frequency_penalty:
-                u, c = np.unique(np.asarray(history, dtype=np.int64), return_counts=True)
+                u, c = np.unique(history, return_counts=True)
                 x[u] -= p.presence_penalty + p.frequency_penalty * c
         if p.greedy:
             return int(np.argmax(x))

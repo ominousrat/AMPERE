@@ -14,7 +14,7 @@ Re-derive with: `python3 tools/gguf_dump.py /home/rat/models/Qwen4-35B-A3B-UD-Q4
 | "each token reads ~16 rows" | Correct: `ngram_size=3` gives (3−1) orders × `heads_per_ngram=8` = **16 heads**. Each head hashes the bi/trigram (`layer_multipliers`, prime `head_vocab_sizes` ≈ 10M) into its own row range (`head_offsets`). A row is 128 values in IQ4_NL = **72 bytes**, so **~1.1 KB of reads per token**. **Row ids depend only on token ids**, so they can be computed and prefetched as soon as the token is sampled, before layer 0 runs. |
 | "MTP head 2B params" | blk.40: dense 0.05B params plus its own 256 routed experts (0.81B params, 0.52 GiB). Unsloth: acceptance 0.89 / 0.68 / ~0.5 at depth 1/2/3. **Depth 2 is optimal; 3–4 is slower.** |
 | MoE 256 + top-8 + 1 shared | Correct. `expert_feed_forward_length = 512`, shared FFN 512. |
-| — | Context 1,048,576. `rope.dimension_sections` means M-RoPE (multimodal; vision needs an mmproj, which isn't downloaded). |
+| — | Context 1,048,576. `rope.dimension_sections` means M-RoPE (multimodal). Vision needs a separate mmproj file; `./ampere.sh vision` downloads it ([ADR-0011](../decisions/ADR-0011-image-input.md)). |
 
 ## Sizes by component (this quant)
 

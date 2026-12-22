@@ -15,6 +15,7 @@ from ampere.native.gpumon import GpuMonitor
 from ampere.native.gguf_meta import read_kv
 from ampere.native.sampling import SamplingParams
 from ampere.native.tokenizer import Tokenizer
+from ampere.native.vision import VisionEncoder, message_images, place
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EFFORT_MAP = {"none": "off", "minimal": "low", "medium": "high"}   # OpenAI names -> Qwen4 levels
@@ -81,7 +82,8 @@ def _accum_stats(acc, s0, s1):
 
 
 class _Job:
-    def __init__(self, task, ids, params, max_tokens, stop, cache):
+    def __init__(self, task, ids, params, max_tokens, stop, cache, images=()):
+        self.images = images
         self.task = task
         self.ids = ids
         self.params = params
@@ -139,7 +141,7 @@ class Scheduler:
             self._worker = threading.Thread(target=self._loop, name="ae-sched", daemon=True)
             self._worker.start()
 
-    def submit(self, ids, params, max_tokens, stop, cache):
+    def submit(self, ids, params, max_tokens, stop, cache, images=()):
         if not ids:
             raise ValueError("empty prompt")
         if len(ids) + 1 >= self.eng.n_ctx:
@@ -148,7 +150,7 @@ class Scheduler:
             self._next_task += 1
             if self.model is not None:
                 self.model.requests = self._next_task
-            job = _Job(self._next_task, ids, params, max_tokens, stop, cache)
+            job = _Job(self._next_task, ids, params, max_tokens, stop, cache, images)
             if self.stopping.is_set():
                 r = Result(prompt_total=len(ids), finish_reason="cancelled")
                 job.out_q.put(("done", r))
@@ -271,7 +273,7 @@ class Scheduler:
                 job.ids, job.params, max_tokens=job.max_tokens, stop=job.stop,
                 on_token=make_on_token(job), cache=job.cache,
                 should_stop=lambda j=job: j.cancelled.is_set() or self.stopping.is_set(),
-                on_event=make_on_event(job, s),
+                on_event=make_on_event(job, s), images=job.images,
             )
             self.active.append(job)
             self.burst_reqs += 1
@@ -364,7 +366,7 @@ class Scheduler:
 
 class Model:
     def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
-                 dflash2_n_max=DFLASH2_N_MAX, users=1, n_ckpt=4, loop_guard=True):
+                 dflash2_n_max=DFLASH2_N_MAX, users=1, n_ckpt=4, loop_guard=True, mmproj=None, image_max_tokens=1024):
         self.loop_guard = loop_guard
         self.path = path
         self.kv = read_kv(path)
@@ -385,6 +387,17 @@ class Model:
             env["AE_USERS"] = str(int(users))
         self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
         self.gpumon = GpuMonitor(self.eng.pci_bus_id())
+        self.image_token = self.tok.id("<|image_pad|>")
+        self.vision = None
+        if mmproj:
+            if not getattr(self.eng, "has_images", False):
+                raise SystemExit("ampere-native: this engine library has no image input, run ./ampere.sh engine-build")
+            try:
+                self.vision = VisionEncoder(mmproj, path, self.eng.n_embd, max_tokens=image_max_tokens)
+            except ValueError as ex:
+                print(f"WARNING: {ex}; images are refused", flush=True)
+            else:
+                print(f"image input: {os.path.basename(mmproj)} on the CPU, up to {self.vision.max_tokens} tokens per image", flush=True)
         if dflash2:   # DFlash2 block drafts (optionally preceded by high-confidence n-gram lookup)
             extra = " + n-gram" if spec_ngram else ""
             print(f"speculative decoding: DFlash2{extra}, {max(1, min(int(dflash2_n_max), self.eng.draft_max))} draft tokens per step ({os.path.basename(dflash2)})", flush=True)
@@ -400,7 +413,8 @@ class Model:
         shared_cost = LaunchCost(vmax)
         im_start = self.tok.id("<|im_start|>")
         bounds = (im_start,) if im_start is not None else ()
-        self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost, n_ckpt=n_ckpt, boundary_ids=bounds)
+        self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost, n_ckpt=n_ckpt, boundary_ids=bounds,
+                               image_token=self.image_token)
                      for s in range(self.n_slots)]
         self.gen = self.gens[0]
         d = SamplingParams()
@@ -452,6 +466,17 @@ class Model:
         text = self.template.render(msgs, tools=tools, add_generation_prompt=True, **kw)
         thinking = text.rstrip().endswith("<think>")
         return text, thinking, tools
+
+    def chat_ids(self, body):
+        """-> (token ids, images as [(position, Image)], prompt ends in an open <think>, tools)"""
+        files = message_images(body.get("messages"))
+        if files and self.vision is None:
+            raise ValueError("this server has no image input: run ./ampere.sh vision once, then start it again (without --mmproj off)")
+        text, thinking, tools = self.chat_prompt(body)
+        ids = self.tok.encode(text, special=True); images = []
+        if files:
+            ids, images = place(ids, [self.vision.encode(b) for b in files], self.image_token)
+        return ids, images, thinking, tools
 
 
 # llama-server style log lines
@@ -580,6 +605,7 @@ def make_handler(M: Model):
                                         "placement": M.eng.info(), "memory": _sysfs_mem()})
             if p in ("/props",):
                 return self._json(200, {"default_generation_settings": {"n_ctx": M.eng.n_ctx}, "total_slots": M.n_slots, "model_path": M.path,
+                                        "modalities": {"vision": M.vision is not None, "audio": False},
                                         "chat_template": M.kv.get("tokenizer.chat_template", "")})
             if p in ("/", "/index.html"):
                 b = open(os.path.join(HERE, "webui.html"), "rb").read()
@@ -617,8 +643,8 @@ def make_handler(M: Model):
                     return
 
         # ------------------------------------------------------------ generation
-        def _run(self, ids, params, max_tokens, stop, cache, on_piece):
-            job = M.sched.submit(ids, params, max_tokens=max_tokens, stop=stop, cache=cache)
+        def _run(self, ids, params, max_tokens, stop, cache, on_piece, images=()):
+            job = M.sched.submit(ids, params, max_tokens=max_tokens, stop=stop, cache=cache, images=images)
             while True:
                 item = job.out_q.get()
                 kind = item[0]
@@ -640,8 +666,7 @@ def make_handler(M: Model):
             self.close_connection = True
 
         def chat(self, body):
-            text, thinking, tools = M.chat_prompt(body)
-            ids = M.tok.encode(text, special=True)
+            ids, images, thinking, tools = M.chat_ids(body)
             params = M.params(body)
             max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or body.get("n_predict") or (M.eng.n_ctx - len(ids) - 1))
             stop = body.get("stop") or []
@@ -649,7 +674,7 @@ def make_handler(M: Model):
             cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
             cache = body.get("cache_prompt", True)
             if not body.get("stream"):
-                r = self._run(ids, params, max_tokens, stop, cache, None)
+                r = self._run(ids, params, max_tokens, stop, cache, None, images)
                 reasoning, content, tc = split_reply(r.text, thinking)
                 calls = parse_tool_calls(tc, tools) if tc and tools else []
                 if tc and not calls:
@@ -688,7 +713,7 @@ def make_handler(M: Model):
                 except (BrokenPipeError, ConnectionResetError):
                     return False
                 return True
-            r = self._run(ids, params, max_tokens, stop, cache, on_piece)
+            r = self._run(ids, params, max_tokens, stop, cache, on_piece, images)
             if r.finish_reason == "cancelled":
                 return
             for kind, piece in sp.finish():

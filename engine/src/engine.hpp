@@ -21,6 +21,12 @@ int           ae_state_save(ae_engine * e, int slot);
 int           ae_state_load(ae_engine * e, int slot);   // -1 if the slot is empty
 int           ae_state_drop(ae_engine * e, int slot);   // frees a checkpoint (ids 0..4095)
 int           ae_n_ctx(ae_engine * e);
+// images: the next prompt has one at cache positions pos .. pos + gw * gh - 1 of the active slot; emb [gw * gh][n_embd] (copied) are the
+// vision encoder's rows, top to bottom, gw per line. Call it before those positions are fed, in order of position; their tokens (the
+// model's image token id) and at least 3 text tokens after them go through ae_batch. Images from pos on are forgotten first; emb = NULL:
+// only that. Checkpoints and slots keep their images. 0 on success
+int           ae_image(ae_engine * e, int pos, int gw, int gh, const float * emb);
+int           ae_n_embd(ae_engine * e);
 int           ae_n_slots(ae_engine * e);
 int           ae_slot_select(ae_engine * e, int slot);  // 0 on success, -1 on error
 // batched path: n tokens in one pass (prompt prefill, draft verification); logits for the last n_out (<= 16) tokens.

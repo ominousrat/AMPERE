@@ -23,6 +23,12 @@
   details { color:var(--muted); font-size:13px; margin-bottom:6px; } details pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
   form { display:flex; gap:8px; padding:12px max(20px, calc(50% - 400px)); border-top:1px solid var(--line); background:var(--panel); }
   form textarea { resize:none; height:64px; }
+  #thumbs { display:flex; gap:8px; flex-wrap:wrap; padding:0 max(20px, calc(50% - 400px)); background:var(--panel); }
+  #thumbs:not(:empty) { padding-top:10px; border-top:1px solid var(--line); } #thumbs:not(:empty) + form { border-top:0; }
+  #thumbs button { padding:0; background:none; line-height:0; } #thumbs img { height:56px; border-radius:6px; }
+  .msg img { display:block; max-width:min(100%, 360px); max-height:280px; border-radius:8px; margin-bottom:8px; }
+  main.drop { outline:2px dashed var(--accent); outline-offset:-6px; }
+  #attach { background:transparent; color:var(--muted); border:1px solid var(--line); padding:0 12px; }
   button { font:inherit; border:0; border-radius:6px; padding:0 18px; background:var(--accent); color:#fff; cursor:pointer; }
   button.ghost { background:transparent; color:var(--muted); border:1px solid var(--line); padding:6px 10px; width:100%; margin-top:12px; }
   table { width:100%; font-size:12px; border-collapse:collapse; margin-top:6px; } td { padding:2px 0; } td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
@@ -46,19 +52,45 @@
 </aside>
 <main>
   <div id="log"></div>
-  <form id="f"><textarea id="q" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea><button id="send">Send</button></form>
+  <div id="thumbs"></div>
+  <form id="f"><button type="button" id="attach" hidden>Image</button><input type="file" id="file" accept="image/*" multiple hidden><textarea id="q" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea><button id="send">Send</button></form>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let msgs = [], busy = false, ctrl = null;
-function add(role, text) {
+let msgs = [], busy = false, ctrl = null, pics = [], vision = false;
+function add(role, text, images) {
   const d = document.createElement('div'); d.className = 'msg ' + role; d.textContent = text; $('log').appendChild(d);
+  for (const u of (images || []).slice().reverse()) { const i = document.createElement('img'); i.src = u; i.alt = 'attached image'; d.prepend(i); }
   $('log').scrollTop = $('log').scrollHeight; return d;
 }
+// any format the browser can show, turned upright (phone photos) and at most 2048 pixels wide or high; PNG stays PNG (sharp text)
+async function addPic(file) {
+  if (!vision || !file.type.startsWith('image/')) return;
+  try {
+    const b = await createImageBitmap(file), k = Math.min(1, 2048 / Math.max(b.width, b.height)), c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(b.width * k)); c.height = Math.max(1, Math.round(b.height * k));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(b, 0, 0, c.width, c.height);
+    pics.push(file.type === 'image/png' ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', 0.92)); thumbs();
+  } catch (e) { alert('This image could not be read: ' + file.name); }
+}
+function thumbs() {
+  $('thumbs').replaceChildren(...pics.map((u, n) => {
+    const b = document.createElement('button'), i = document.createElement('img'); b.type = 'button'; b.title = 'Remove this image'; i.src = u; i.alt = 'image to send';
+    b.append(i); b.onclick = () => { pics.splice(n, 1); thumbs(); }; return b;
+  }));
+}
+$('attach').onclick = () => $('file').click();
+$('file').onchange = async () => { for (const f of [...$('file').files]) await addPic(f); $('file').value = ''; };
+$('q').onpaste = e => { const f = [...e.clipboardData.files].filter(x => x.type.startsWith('image/')); if (vision && f.length) { e.preventDefault(); f.forEach(addPic); } };
+document.querySelector('main').ondragover = e => { if (vision) { e.preventDefault(); e.currentTarget.classList.add('drop'); } };
+document.querySelector('main').ondragleave = e => e.currentTarget.classList.remove('drop');
+document.querySelector('main').ondrop = e => { e.currentTarget.classList.remove('drop'); if (vision) { e.preventDefault(); [...e.dataTransfer.files].forEach(addPic); } };
+fetch('/props').then(r => r.json()).then(p => { vision = !!(p.modalities && p.modalities.vision); $('attach').hidden = !vision; }).catch(() => {});
 function num(id) { const v = $(id).value; return v === '' ? undefined : Number(v); }
-async function send(text) {
+async function send(text, images) {
   busy = true; $('send').textContent = 'Stop';
-  msgs.push({role: 'user', content: text}); add('user', text);
+  msgs.push({role: 'user', content: images.length ? images.map(u => ({type: 'image_url', image_url: {url: u}})).concat(text ? [{type: 'text', text}] : []) : text});
+  add('user', text, images);
   const box = add('assistant', ''); const det = document.createElement('details'); const pre = document.createElement('pre');
   det.appendChild(document.createElement('summary')).textContent = 'Reasoning'; det.appendChild(pre);
   const body = document.createElement('span'); const meta = document.createElement('div'); meta.className = 'meta';
@@ -102,7 +134,7 @@ async function send(text) {
   msgs.push(Object.assign({role: 'assistant', content}, reasoning ? {reasoning_content: reasoning} : {}));
   busy = false; $('send').textContent = 'Send'; ctrl = null; tele();
 }
-$('f').onsubmit = e => { e.preventDefault(); if (busy) { ctrl && ctrl.abort(); return; } const t = $('q').value.trim(); if (!t) return; $('q').value = ''; send(t); };
+$('f').onsubmit = e => { e.preventDefault(); if (busy) { ctrl && ctrl.abort(); return; } const t = $('q').value.trim(), p = pics; if (!t && !p.length) return; $('q').value = ''; pics = []; thumbs(); send(t, p); };
 $('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('f').requestSubmit(); } };
 $('clear').onclick = () => { if (!busy) { msgs = []; $('log').innerHTML = ''; } };
 async function tele() {

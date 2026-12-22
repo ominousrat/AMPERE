@@ -12,7 +12,7 @@ class EngineError(RuntimeError):
 class Engine:
     _CALLS = frozenset(("step", "batch", "verify", "verify_tree", "accept", "accept_tree", "verify_select", "select", "select_slot",
                         "logits", "topk", "n_past", "reset", "save", "load", "drop", "stats", "info", "timing", "pci_bus_id",
-                        "draft", "draft_tree", "draft_stats"))
+                        "draft", "draft_tree", "draft_stats", "image"))
     def __init__(self, model, ctx=32768, reserve_gib=2.5, lib=None, env=None):
         # the RX 9060 XT only: ROCm also enumerates the iGPU (callers may pin another device first)
         os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
@@ -78,11 +78,18 @@ class Engine:
             self._slots = True
         except AttributeError:
             self._slots = False
+        try:   # image input
+            L.ae_image.restype = c_int; L.ae_image.argtypes = [vp, c_int, c_int, c_int, vp]
+            L.ae_n_embd.restype = c_int; L.ae_n_embd.argtypes = [vp]
+            self.has_images = True
+        except AttributeError:
+            self.has_images = False
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
         self.n_vocab = L.ae_n_vocab(self.e)
         self.n_ctx = L.ae_n_ctx(self.e)
+        self.n_embd = L.ae_n_embd(self.e) if self.has_images else 0
         self.n_slots = L.ae_n_slots(self.e) if self._slots else 1
         self.active_slot = 0
         self.batch_max = L.ae_batch_max(self.e)
@@ -116,6 +123,14 @@ class Engine:
                 m = self.lib.ae_batch_argmax(self.e, am)
                 out = list(am[:m])
         return out
+
+    # the prompt about to be fed has an image at positions pos .. pos + gw * gh - 1 (emb: float32 [gw * gh][n_embd], copied);
+    # images from pos on are forgotten first, and emb None does only that. See ae_image in engine/src/engine.hpp
+    def image(self, pos, gw=0, gh=0, emb=None):
+        if emb is not None and (emb.shape != (gw * gh, self.n_embd) or emb.dtype.name != "float32" or not emb.flags["C_CONTIGUOUS"]):
+            raise EngineError("image: embeddings of the wrong shape or type")
+        if self.lib.ae_image(self.e, int(pos), int(gw), int(gh), None if emb is None else emb.ctypes.data) != 0:
+            raise EngineError("ae_image failed (see the log above)")
 
     # draft verification: one launch over toks (<= verify_max: the megakernel up to 4 tokens, the batched path on its
     # own arena beyond, AE_WIDE_VERIFY); returns the arg-max after each token. Every row's

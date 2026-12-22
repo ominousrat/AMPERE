@@ -712,7 +712,7 @@ __device__ AE_PH void gdn8(int nt, const LayerD & l) {
 }
 
 // ---------------------------------------------------------------- attention (WMMA mattn::attn<8>, supports tree RoPE + ancestor mask)
-__device__ AE_PH void attn_prep8(int nt, const LayerD & l, int pos0) {
+__device__ AE_PH void attn_prep8(int nt, const LayerD & l, int pos0, int roff) {
     AE_G8;
     const int t = tid(), nh = g.n_head, nkv = g.n_kv, nu = nh + 2 * nkv;
     const int tk = uni(g.kv_k), tv = uni(g.kv_v);
@@ -720,7 +720,7 @@ __device__ AE_PH void attn_prep8(int nt, const LayerD & l, int pos0) {
     const unsigned kb = kv_row_bytes(tk), vb = kv_row_bytes(tv);
     for (int u = VB8; u < nt * nu; u += VG8) {
         const int n = u / nu, b = u % nu, pos = pos0 + n;
-        const int rpos = is_tree ? (pos0 + g.in->depth[n]) : pos;
+        const int rpos = (is_tree ? (pos0 + g.in->depth[n]) : pos) + roff;
         const float * big = TN8(g.big, n);
         if (b >= nh + nkv) {
             const int gg = b - nh - nkv;
@@ -774,7 +774,7 @@ __device__ __forceinline__ float qsa_rms_rope128_8(float v, AE_GL const float * 
     return v;
 }
 
-__device__ AE_PH void qsa_prep8(int nt, const LayerD & l, int pos0) {
+__device__ AE_PH void qsa_prep8(int nt, const LayerD & l, int pos0, int roff) {
     AE_G8;
     const int t = tid();
     const bool is_tree = uni(g.in->is_tree) != 0;
@@ -800,11 +800,11 @@ __device__ AE_PH void qsa_prep8(int nt, const LayerD & l, int pos0) {
                     else sum += __half2float(l.idx_kraw[(size_t) (pos & (QSA_RAW - 1)) * QSA_D + t]);
                 }
             }
-            const float v = qsa_rms_rope128_8(sum * 0.25f, l.idx_kn, t, p * QSA_KPOOL, g.n_rot, g.rope_base, g.eps);
+            const float v = qsa_rms_rope128_8(sum * 0.25f, l.idx_kn, t, p * QSA_KPOOL + roff, g.n_rot, g.rope_base, g.eps);
             if (t < QSA_D) l.idx_kp[(size_t) p * QSA_D + t] = __float2half(v);
         } else {
             const int qi = u - nt - n_new_p, tok = qi / QSA_H, h = qi % QSA_H;
-            const int rpos = is_tree ? (pos0 + g.in->depth[tok]) : (pos0 + tok);
+            const int rpos = (is_tree ? (pos0 + g.in->depth[tok]) : (pos0 + tok)) + roff;
             float v = t < QSA_D ? TN8(g.idx_buf, tok)[h * QSA_D + t] : 0.f;
             v = qsa_rms_rope128_8(v, l.idx_qn, t, rpos, g.n_rot, g.rope_base, g.eps);
             if (t < QSA_D) TN8(g.idx_buf, tok)[h * QSA_D + t] = v;
@@ -1422,7 +1422,7 @@ __device__ AE_PH void output8(int nt) {
 __device__ __forceinline__ void run8(int nt, int want_head) {
     AE_G8;
     unsigned target = 0;
-    const int pos0 = g.in->pos;
+    const int pos0 = g.in->pos, roff = g.in->rope_off;
     AE_GL float * res[2] = {g.res0, g.res1};
     int cur = 0;
     int pl = -1;
@@ -1485,8 +1485,8 @@ __device__ __forceinline__ void run8(int nt, int want_head) {
             const bool has_qsa = uni(g.qsa_on) != 0 && l.idx_kp != nullptr && uni(l.idx_qk.rows) > 0;
             mv_seg8(nt, l.wqkv, g.xm, g.big, has_qsa ? &l.idx_qk : nullptr, g.idx_buf);
             gsync(target, PH_QKV);
-            attn_prep8(nt, l, pos0);
-            if (has_qsa) qsa_prep8(nt, l, pos0);
+            attn_prep8(nt, l, pos0, roff);
+            if (has_qsa) qsa_prep8(nt, l, pos0, roff);
             gsync(target, PH_APREP);
             const bool use_qsa = has_qsa && (pos0 / QSA_KPOOL) > QSA_TOPP;
             if (use_qsa) {

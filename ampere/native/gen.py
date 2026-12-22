@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from ampere.native.draft import LaunchCost
 from ampere.native.sampling import Sampler, SamplingParams
 from ampere.native.tokenizer import StreamDecoder
+from ampere.native.vision import IMG_BASE
 
 
 def lcp(a, b):
@@ -43,8 +44,9 @@ class GenSession:
     """One in-flight generation on a Generator slot. step() advances one quantum and returns True while more work remains."""
 
     def __init__(self, gen, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True,
-                 should_stop=None, on_event=None):
+                 should_stop=None, on_event=None, images=()):
         self.gen = gen
+        self.images = list(images)   # [(position in ids, vision.Image)]
         self.ids = list(ids)
         self.params = params
         self.max_tokens = max_tokens
@@ -141,6 +143,12 @@ class GenSession:
                         gen._forget(src); reuse = 0
             if reuse == 0 and gen.hist:
                 e.reset(); gen.hist = []
+            if self.images or gen.had_images:
+                e.image(reuse)   # forget images of an abandoned prompt beyond the reused part
+                for pos, im in self.images:
+                    if pos + im.n > reuse:
+                        e.image(pos, im.gw, im.gh, im.emb)
+                gen.had_images = True
             todo = self.ids[reuse:]
             self.pending_head = todo[:-1]
             self.last_prompt_tok = todo[-1]
@@ -161,8 +169,9 @@ class GenSession:
                 chunk = self.pending_head[:k]
                 self.pending_head = self.pending_head[k:]
                 pos = len(gen.hist)
-                if len(chunk) >= 4 and hasattr(e, "batch"):
-                    e.batch(chunk, n_out=0)
+                # images only go through the batched path, as do the few tokens after them
+                if self.images or (len(chunk) >= 4 and hasattr(e, "batch")):
+                    e.batch([t if t < IMG_BASE else gen.image_token for t in chunk] if self.images else chunk, n_out=0)
                     gen.hist.extend(chunk)
                 else:
                     for t in chunk:
@@ -214,6 +223,8 @@ class GenSession:
                             tree = (list(prop.toks[:lim]), list(prop.parents[:lim]))
                     else:
                         drafts = list(prop)[:room]
+                        if gen.had_images:   # a prompt-lookup draft may run into an image of the history
+                            drafts = drafts[:next((i for i, t in enumerate(drafts) if t >= IMG_BASE), len(drafts))]
             tl = time.perf_counter()
             if tree is not None:
                 ttoks, tpars = tree
@@ -294,8 +305,11 @@ class Generator:
     LIVE = object()
     ID_STRIDE = 64          # engine checkpoint ids slot_id * 64 + j
 
-    def __init__(self, eng, tok, stop_ids=(), spec=None, slot_id=0, cost=None, n_ckpt=4, boundary_ids=(), ckpt_gap=32):
+    def __init__(self, eng, tok, stop_ids=(), spec=None, slot_id=0, cost=None, n_ckpt=4, boundary_ids=(), ckpt_gap=32,
+                 image_token=None):
         self.eng, self.tok = eng, tok
+        self.image_token = image_token
+        self.had_images = False   # this slot's engine state may hold images
         self.slot_id = int(slot_id)
         # speculative decoding: drafter(history) -> list of proposed next tokens (verified in one engine launch)
         self.spec = spec
@@ -407,23 +421,25 @@ class Generator:
         c = r.launches.setdefault(n, [0, 0.0]); c[0] += 1; c[1] += ms
 
     def start(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None,
-              on_event=None):
+              on_event=None, images=()):
         """Create a steppable GenSession; validates prompt length immediately."""
         if not ids:
             raise ValueError("empty prompt")
         if len(ids) + 1 >= self.eng.n_ctx:
             raise ValueError(f"prompt of {len(ids)} tokens does not fit the context of {self.eng.n_ctx}")
+        if images and images[-1][0] + images[-1][1].n + 4 > len(ids):
+            raise ValueError("at least 4 tokens of text must follow an image")
         sess = GenSession(self, ids, params, max_tokens=max_tokens, stop=stop, on_token=on_token, cache=cache,
-                          should_stop=should_stop, on_event=on_event)
+                          should_stop=should_stop, on_event=on_event, images=images)
         self.live = sess.result
         return sess
 
     def generate(self, ids, params: SamplingParams, max_tokens=512, stop=(), on_token=None, cache=True, should_stop=None,
-                 on_event=None):
+                 on_event=None, images=()):
         """on_event(kind, result) for logs: 'prefill' after the prompt, 'progress' every few seconds while generating"""
         """on_token(token_id, text_piece) -> False to cancel; stop: strings that end generation (not included)"""
         sess = self.start(ids, params, max_tokens=max_tokens, stop=stop, on_token=on_token, cache=cache,
-                          should_stop=should_stop, on_event=on_event)
+                          should_stop=should_stop, on_event=on_event, images=images)
         while sess.step(prefill_chunk=None, max_launches=64):
             pass
         return sess.result

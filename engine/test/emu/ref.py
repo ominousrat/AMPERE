@@ -2,6 +2,7 @@
 """ref.py <out dir> [engine/src]: copies device code out of the engine's sources for the tests in engine/test:
 ref.hpp    the production kernels of batch.hip the prompt kernels are compared with (namespace ref)
 route.hpp  the expert routing: route() of mega.hip (mk::r4), route8() of mega8.hip (mk::r8), topk_k of batch.hip (mk::rb)
+rope.hpp   what turns queries, keys and indexer keys by their rotary position: mega.hip (mk::r4), mega8.hip (mk::r8), batch.hip (mk::rb)
 moe.hpp    the whole expert step of the decode kernels: staging, routing, gate / up, down (mk::r4, mk::r8)"""
 import os, re, sys
 
@@ -11,7 +12,7 @@ text = {f: open(os.path.join(SRC, f)).read() for f in ("batch.hip", "mega.hip", 
 
 def func(f, name):   # the first definition wins: of the two tile_gemm versions that is the matrix-core one
     src = text[f]
-    m = re.search(r"^(?:template <[^\n]*>\n)?__(?:global|device)__[^\n]*\b" + name + r"\(", src, re.M)
+    m = re.search(r"^(?:template <[^\n]*>\n)?__(?:global|device)__[^\n]*(?:\nvoid )?\b" + name + r"\(", src, re.M)
     if not m: sys.exit(f"ref.py: {name} not found in {f}")
     depth, end = 1, m.end()
     while depth: depth += {"(": 1, ")": -1}.get(src[end], 0); end += 1          # the parameter list
@@ -66,3 +67,9 @@ m8 = [upto("mega8.hip", "__constant__ Glob gk8;", "__device__ __forceinline__ in
       upto("mega8.hip", "template <class XPF> __device__ __forceinline__ void stage8(", "template <class OUT>"),
       upto("mega8.hip", "// ---------------------------------------------------------------- MoE", "// ---------------------------------------------------------------- PLE")]
 write("moe.hpp", head + [opaque(s) for s in m4] + ["}  // namespace r4", "namespace r8 {", "using namespace k;"] + [opaque(s) for s in m8] + ["}  // namespace r8", "}  // namespace mk"])
+
+p4 = [m4[0]] + [func("mega.hip", n) for n in ("bsum", "attn_prep", "qsa_rms_rope128", "qsa_prep")]
+p8 = [m8[0], uni] + [func("mega8.hip", n) for n in ("bsum", "attn_prep8", "qsa_rms_rope128_8", "qsa_prep8")]
+pb = [func("batch.hip", "attn_prep_k"), line("batch.hip", "constexpr int QSA_H = ")] + [func("batch.hip", n) for n in ("qsa_rms_rope128", "qsa_q_norm_rope_k", "qsa_pool_update_k", "qsa_save_raw_k", "qsa_compact_k")]
+write("rope.hpp", head[:2] + ['#include "batch.hpp"'] + head[2:] + [opaque(s) for s in p4] + ["}  // namespace r4", "namespace r8 {", "using namespace k;"] + [opaque(s) for s in p8]
+      + ["}  // namespace r8", "namespace rb {", "using namespace k;", "using bk::QsaLayers; using bk::TreePath;"] + pb + ["}  // namespace rb", "}  // namespace mk"])

@@ -83,3 +83,13 @@ n_max_default = 4            # block is 8 (n_max <= 7); 4 is fastest on average 
 n_ubatch = 128               # draft ubatch: 1024 (= -ub) reserves a 979 MiB full-vocab compute buffer, 128 needs 123 MiB; same t/s
 ctx_gib = 0.24               # VRAM besides the draft weights: KV 11 + compute 123 + feature buffer 80 + target capture 33 MiB (measured)
 kv_mib_per_seq = 11          # the draft KV part of ctx_gib (sliding window); each extra --users slot adds it
+
+[vision]
+# Image input. The encoder runs on the CPU (RAM 0.9 GB, loaded at the first image), so it takes no VRAM from the expert cache.
+supported = true
+name = "Qwen4-35B-A3B-mmproj-BF16.gguf"      # in ~/models-ampere, fetched by ./ampere.sh vision
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+file = "mmproj-BF16.gguf"
+sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+image_max_tokens = 1024                      # larger images are scaled down to it: 1024 tokens = about 1 megapixel

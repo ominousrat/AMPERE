@@ -34,6 +34,10 @@ def run_native(o, prof, kv, experts=None):
     n_max = o.dflash2_n_max or DFLASH2_N_MAX
     if draft and not 1 <= n_max <= 7:
         print(f"WARNING: the native engine drafts at most 7 tokens per step (--dflash2-n-max {n_max} -> 7)"); n_max = min(max(n_max, 1), 7)
+    from ampere.vision import choose
+    try: mmproj = choose(prof, o.gguf, o.mmproj)
+    except ValueError as e: print(f"ampere: {e}", file=sys.stderr); return 1
+    img_max = o.image_max_tokens or prof.get("vision", {}).get("image_max_tokens", 1024)
     kv_k = o.kv_type_k or o.kv_type_v; kv_v = o.kv_type_v or o.kv_type_k
     ignored = [k for k, v in pending.items() if v]
     reserve = 2.5 if o.vram_reserve is None else o.vram_reserve
@@ -43,6 +47,8 @@ def run_native(o, prof, kv, experts=None):
           + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "") + (f", experts per token {experts}" if experts else "")
           + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else "")
           + (f", wide verify {o.wide_verify}" if o.wide_verify is not None else "") + (f", {o.prompt_ckpts} prompt checkpoints" if o.prompt_ckpts is not None else ""))
+    if mmproj: print(f"images: {mmproj} (on the CPU, up to {img_max} tokens per image)")
+    elif prof.get("vision", {}).get("supported") and o.mmproj == "auto": print("images: off, no vision file (./ampere.sh vision fetches it, 0.9 GB)")
     if ignored:
         print("WARNING: not implemented in the native engine yet, ignored: " + ", ".join(ignored))
     if o.host in ("0.0.0.0", "::"):
@@ -65,6 +71,7 @@ def run_native(o, prof, kv, experts=None):
     if o.requant != "auto": argv += ["--requant", o.requant]
     for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
         if v is not None: argv += [flag, str(v)]
+    if mmproj: argv += ["--mmproj", mmproj, "--image-max-tokens", str(img_max)]
     if o.learn: argv += ["--learn"]
     if o.loop_guard == "off": argv += ["--loop-guard", "off"]
     if o.wide_verify is not None: argv += ["--wide-verify", str(o.wide_verify)]
@@ -118,6 +125,10 @@ def main():
         s.add_argument("--loop-guard", default="on", choices=["on", "off"],
                        help="native engine: when an agent repeats the same reply and gets the same result, add a note to the last message so it "
                             "tries something else (default on)")
+        s.add_argument("--mmproj", default="auto", metavar="FILE|auto|off",
+                       help="vision file for images in chat messages; auto (default): the one ./ampere.sh vision fetched, if there is one")
+        s.add_argument("--image-max-tokens", type=int, default=0, metavar="N",
+                       help="scale larger images down to N tokens (default 1024, about 1 megapixel); more = finer detail, slower")
         s.add_argument("--learn", action="store_true",
                        help="native engine: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them")
         s.add_argument("--temp", type=float, default=None, metavar="T",
@@ -162,6 +173,10 @@ def main():
             experts_mode=o.experts, ngram_force=o.force_ngram, experts_force=o.force_experts, users=o.users, kv_type_k=o.kv_type_k, kv_type_v=o.kv_type_v), o.gguf)
     except ValueError as e:
         print(f"ampere: {e}", file=sys.stderr); return 1
+    from ampere.vision import choose
+    try: mmproj = choose(prof, o.gguf, o.mmproj)
+    except ValueError as e: print(f"ampere: {e}", file=sys.stderr); return 1
+    if mmproj: plan.flags += ["--mmproj", mmproj, "--no-mmproj-offload", "--image-max-tokens", str(o.image_max_tokens or prof["vision"].get("image_max_tokens", 1024))]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if o.moe_cache_cpu_share is not None:
         if not 0 <= o.moe_cache_cpu_share <= 1: print("--moe-cache-cpu-share must be 0..1", file=sys.stderr); return 1

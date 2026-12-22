@@ -2,8 +2,23 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-22 (`--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
+**Last updated:** 2026-12-22 (image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## Image input (2026-12-22, [ADR-0011](decisions/ADR-0011-image-input.md))
+
+Owner request: "please add image capability". Pictures in chat, for both engines. The encoder runs on the CPU and takes no VRAM. Branch `image-input`.
+- **Use:** `./ampere.sh vision` once (0.9 GB, already done on this PC), then start as usual. Web UI: button, paste, drag & drop. API: `image_url` with a `data:` URL.
+  Terminal: `python3 -m ampere.native chat MODEL.gguf "question" --mmproj VISION.gguf --image FILE`. `--mmproj off` turns it off.
+- **llama.cpp, Vulkan: works** `[verified 2026-12-22]`: five requests (one or two pictures, large picture, follow-up, no picture), all answered correctly.
+- **Native engine: works, run on the GPU with the owner's OK** `[verified 2026-12-22]`. Text results are bit-identical to before (274 rows, `AE_QSA=0`) and just as fast.
+  Same picture questions answered correctly at 145 to 216 t/s. Compared with llama.cpp token by token, the picture path adds no error of its own.
+- **Known weakness:** with the default compression (3-bit experts + Q4_K dense) one question about a picture without text got an invented caption in 3 of 4 tries. Not seen with
+  llama.cpp or with `AE_EXP_QUANT=off`. Numbers in the ADR.
+- Unit tests 118 of 118, emulator suite 50 of 50, `rope_test` 162 of 162 on the GPU.
+- **llama.cpp's web UI** (Brave still opens it from its offline cache for `localhost:8080`) takes pictures too, reported by the owner 2026-12-22. It reads the server's abilities only
+  when the page loads: after a restart with other options, reload the page.
+- **Open:** AMPERE's own web UI not tried in a browser; photos and small print not measured. The reserve is still not kept (see below): 1.67 GiB free instead of 2.5 at ctx 16384.
 
 ## `--experts-per-token` up to 16 (2026-12-22, [ADR-0010](decisions/ADR-0010-more-experts-per-token.md))
 

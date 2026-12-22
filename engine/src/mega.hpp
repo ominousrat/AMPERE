@@ -49,6 +49,7 @@ struct Inputs {        // pinned, device-mapped: written by the host before each
     unsigned anc_mask[WMAX];
     int8_t conv_src[WMAX][4];   // GDN conv1d source indices in -3..7 (-3..-1 = conv_state[0..2], 0..7 = node x)
     int8_t ple_src[WMAX][3];    // PLE dilated conv tap indices (< 0: hin[hl + src], >= 0: node xnb[src])
+    int rope_off;               // rotary position minus cache position (<= 0: an image takes fewer rotary positions than tokens)
 };
 
 struct MatD { const uint8_t * d; int type, K, rows; unsigned rb; };
