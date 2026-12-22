@@ -5,6 +5,16 @@
 **Last updated:** 2026-12-22 (GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
+## Long re-reads of the prompt in `pi` (2026-12-22)
+
+Owner report: a short message re-reads tens of thousands of tokens. From the `pi` session logs; no AMPERE code changed.
+- **Main cause, client side:** the `ponytail` extension adds or removes its section of the system prompt depending on the words of each message. `pi` rewrote the start of the chat for that,
+  so only the 2,601 tokens of tool definitions were reused (28k to 74k tokens read again each time).
+- **Fix:** `supportsMidConvoSystemMessages: true` in the owner's `~/.pi/agent` (`models.json`, `extensions/ampere-context.ts`): `pi` then appends the change. Checked with real `pi` against a fake
+  server and the Qwen4 template: every prompt fully extends the previous one `[verified 2026-12-22]`. Not yet run on the GPU, effect on answers not measured.
+- **Open:** with one slot, a second chat overwrites the attention KV of the first, which is then read again (seen once, 42k tokens). Idea: park an idle chat's KV in RAM.
+- Compaction and a server restart also cause a full read; that is expected.
+
 ## GSQ-RCO files on the native engine (2026-12-22)
 
 Owner report: `Qwen4-35B-A3B-GSQ-RCO-TH-IQ3_S` did not start. Host code only, no kernel changed.
