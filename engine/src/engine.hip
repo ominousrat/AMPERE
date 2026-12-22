@@ -1052,8 +1052,12 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
             l.ple_kv = mat({p + "ple_key.weight", p + "ple_value.weight"});
             l.ple_nk = f32(p + "ple_norm_key.weight"); l.ple_nq = f32(p + "ple_norm_query.weight"); l.ple_nc = f32(p + "ple_norm_conv.weight");
             const auto & cw = f.need(p + "ple_conv1d.weight");
-            if (cw.type != gguf::F16) throw std::runtime_error("ple_conv1d is not F16");
-            l.ple_cw = (__half *) dupload(cw.data, cw.nbytes);
+            if (cw.type != gguf::F16 && cw.type != gguf::BF16 && cw.type != gguf::F32) throw std::runtime_error("ple_conv1d is not F16, BF16 or F32");
+            const int nw = (int) (cw.ne[0] * cw.nrows());
+            std::vector<float> wf(nw); std::vector<uint16_t> wh(nw);   // the kernel reads F16
+            hq::deq_row(cw.type, cw.data, wf.data(), nw);
+            for (int i = 0; i < nw; ++i) wh[i] = hq::f32_to_fp16(wf[i]);
+            l.ple_cw = (__half *) dupload(cw.type == gguf::F16 ? (const void *) cw.data : wh.data(), (size_t) nw * 2);
             l.ple_hist = dalloc<float>((size_t) mk::NSL * (ple_kern - 1) * ple_ngram * hc * n_embd);
         }
     }

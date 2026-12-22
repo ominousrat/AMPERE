@@ -2,8 +2,21 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-22 (DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
+**Last updated:** 2026-12-22 (GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## GSQ-RCO files on the native engine (2026-12-22)
+
+Owner report: `Qwen4-35B-A3B-GSQ-RCO-TH-IQ3_S` did not start. Host code only, no kernel changed.
+- **Missing second shard:** it holds only the n-gram table. `ampere/splits.py` now takes the table of another quantization of the same model (same name, tensor count and
+  n-gram settings) and links both into `~/models-ampere`. The table was equal in all 4 local files, 400 samples of 64 KiB each `[verified 2026-12-22]`.
+- **Formats:** the loader now decodes IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S experts (then compressed to HQ3 as usual) and takes a BF16 `ple_conv1d`.
+  Bit-identical to ggml's decoders on random blocks (unit test) and on rows of the real file `[verified 2026-12-22]`.
+- **Importance matrix and hot map:** a file without its own uses the ones of another quantization of the same model, with a note in the log.
+- **No gain over UD-IQ4_XS on this engine:** the experts become HQ3 (12.19 GiB) either way, here from a source that is already 1.6 to 3.4 bits. `AE_EXP_QUANT=off` cannot run these formats.
+- **Run on the GPU with the owner's options** (ctx 131072, reserve 1.2, without `--learn`) `[verified 2026-12-22]`: 6 of 6 answers correct, 85 to 238 t/s, a 9,762-token prompt at
+  1,425 t/s. First start about 4 minutes (compression, cached: 13.9 GB in `~/.cache/ampere`), later starts 8 s. Quality against UD-IQ4_XS not measured.
+- **The reserve is still not kept** (known, see below): about 0.25 GiB of VRAM free instead of 1.2 with these options.
 
 ## DFlash2 acceptance (2026-12-22, [ADR-0012](decisions/ADR-0012-draft-size-and-vocabulary.md))
 

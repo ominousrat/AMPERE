@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "iqgrid.hpp"
 
 namespace hq {
 
@@ -111,6 +112,82 @@ inline void deq_iq4_xs(const uint8_t * b, float * y, int n) {
     }
 }
 
+// The codebook formats IQ1_M .. IQ3_S: every group of 4 or 8 values is an entry of a grid (iqgrid.hpp) times signs times a scale.
+inline float iq_sign(uint8_t s, int j) { return (s >> j) & 1 ? -1.f : 1.f; }
+inline uint8_t iq_sign7(uint32_t s) { s &= 127; return (uint8_t) (s | ((uint32_t) (__builtin_popcount(s) & 1) << 7)); }   // the 8th sign makes the parity even
+template <class G> inline void iq_group(const G * grid, uint8_t signs, int s0, float d, float * y) {
+    const uint8_t * g = (const uint8_t *) grid;
+    for (int j = 0; j < (int) sizeof(G); ++j) y[j] = d * g[j] * iq_sign(signs, s0 + j);
+}
+
+inline void deq_iq2_xxs(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 66) {
+        const float d = rd16(b);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b + 2 + 8 * ib; uint32_t s; memcpy(&s, q + 4, 4);
+            const float db = d * (0.5f + (s >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l, y += 8) iq_group(iq2xxs_grid + q[l], iq_sign7(s >> 7 * l), 0, db, y);
+        }
+    }
+}
+
+inline void deq_iq2_xs(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 74) {
+        const float d = rd16(b);
+        for (int g = 0; g < 32; ++g, y += 8) {
+            uint16_t q; memcpy(&q, b + 2 + 2 * g, 2);
+            const int sc = (b[66 + g / 4] >> (g % 4 < 2 ? 0 : 4)) & 0xf;
+            iq_group(iq2xs_grid + (q & 511), iq_sign7(q >> 9), 0, d * (0.5f + sc) * 0.25f, y);
+        }
+    }
+}
+
+inline void deq_iq2_s(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 82) {
+        const float d = rd16(b);
+        const uint8_t * qs = b + 2, * signs = b + 34, * qh = b + 66, * scales = b + 74;
+        for (int g = 0; g < 32; ++g, y += 8) {
+            const int l = g % 4, sc = (scales[g / 4] >> (l < 2 ? 0 : 4)) & 0xf;
+            iq_group(iq2s_grid + (qs[g] | ((qh[g / 4] << (8 - 2 * l)) & 0x300)), signs[g], 0, d * (0.5f + sc) * 0.25f, y);
+        }
+    }
+}
+
+inline void deq_iq3_xxs(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 98) {
+        const float d = rd16(b);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b + 2 + 8 * ib; uint32_t s; memcpy(&s, b + 66 + 4 * ib, 4);
+            const float db = d * (0.5f + (s >> 28)) * 0.5f;
+            for (int g = 0; g < 8; ++g, y += 4) iq_group(iq3xxs_grid + q[g], iq_sign7(s >> 7 * (g / 2)), 4 * (g % 2), db, y);
+        }
+    }
+}
+
+inline void deq_iq3_s(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 110) {
+        const float d = rd16(b);
+        const uint8_t * qs = b + 2, * qh = b + 66, * signs = b + 74, * scales = b + 106;
+        for (int g = 0; g < 64; ++g, y += 4) {
+            const int ib = g / 8, sc = (scales[ib / 2] >> (4 * (ib % 2))) & 0xf;
+            iq_group(iq3s_grid + (qs[g] | (((qh[ib] >> (g % 8)) & 1) << 8)), signs[g / 2], 4 * (g % 2), d * (1 + 2 * sc), y);
+        }
+    }
+}
+
+inline void deq_iq1_m(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 56) {
+        const uint8_t * qs = b, * qh = b + 32; uint16_t sc[4]; memcpy(sc, b + 48, 8);
+        const float d = fp16_to_f32((uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
+        for (int g = 0; g < 32; ++g, y += 8) {
+            const int h = (qh[g / 2] >> (4 * (g % 2))) & 0xf, s = (sc[g / 8] >> (3 * ((g / 2) % 4))) & 7;
+            const int8_t * p = (const int8_t *) (iq1s_grid + (qs[g] | ((h & 7) << 8)));
+            const float dl = d * (2 * s + 1), delta = h & 8 ? -0.125f : 0.125f;
+            for (int j = 0; j < 8; ++j) y[j] = dl * (p[j] + delta);
+        }
+    }
+}
+
 inline void deq_hq3(const uint8_t * b, float * y, int n);
 // one row of n values of GGUF type t
 inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
@@ -122,7 +199,13 @@ inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
         case 12: deq_q4_k(src, y, n); return;
         case 13: deq_q5_k(src, y, n); return;
         case 14: deq_q6_k(src, y, n); return;
+        case 16: deq_iq2_xxs(src, y, n); return;
+        case 17: deq_iq2_xs(src, y, n); return;
+        case 18: deq_iq3_xxs(src, y, n); return;
         case 20: deq_iq4_nl(src, y, n); return;
+        case 21: deq_iq3_s(src, y, n); return;
+        case 22: deq_iq2_s(src, y, n); return;
+        case 29: deq_iq1_m(src, y, n); return;
         case 23: deq_iq4_xs(src, y, n); return;
         case 123: deq_hq3(src, y, n); return;
         default: throw std::runtime_error("host dequant: unsupported ggml type " + std::to_string(t));
@@ -620,6 +703,9 @@ inline int dense_layout(int type, int K, size_t rows, size_t rb_src, const uint8
     return type;
 }
 
-inline bool deq_supported(uint32_t t) { return t == 0 || t == 1 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23; }
+inline bool deq_supported(uint32_t t) {
+    return t == 0 || t == 1 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23 ||
+           t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M
+}
 
 }  // namespace hq

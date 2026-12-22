@@ -399,6 +399,52 @@ class TestNemoChonk(unittest.TestCase):
         self.assertAlmostEqual(gguf_sizes(m)["all_experts"] / 2**30, 44.62, delta=0.01)   # both shards counted
 
 
+class TestBorrowedTable(unittest.TestCase):
+    """A model without its second shard uses the n-gram table of another quantization of the same model."""
+    def _shard(self, path, kv, tensors):
+        import os, struct
+        def st(s): return struct.pack("<Q", len(s)) + s.encode()
+        def val(v):
+            if isinstance(v, str): return struct.pack("<I", 8) + st(v)
+            if isinstance(v, list): return struct.pack("<IIQ", 9, 4, len(v)) + struct.pack(f"<{len(v)}I", *v)
+            return struct.pack("<II", 4, v)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv)) + b"".join(st(k) + val(v) for k, v in kv.items()))
+            f.write(b"".join(st(t) + struct.pack("<IQIQ", 1, 1, 0, 0) for t in tensors))
+
+    def _model(self, root, name, base="Q", sizes=(7, 11), second=("per_layer_token_embd.weight",), total=3):
+        import os
+        first = os.path.join(root, name, f"{name}-00001-of-00002.gguf")
+        self._shard(first, {"general.architecture": "qwen4exp", "general.name": base, "qwen4exp.ple.head_vocab_sizes": list(sizes),
+                            "split.count": 2, "split.tensors.count": total}, ["a", "b"])
+        if second: self._shard(first.replace("-00001-", "-00002-"), {"split.no": 1, "split.count": 2}, second)
+        return first
+
+    def _resolve(self, first, out):
+        import contextlib, io
+        from ampere.splits import resolve_split
+        with contextlib.redirect_stderr(io.StringIO()): return resolve_split(first, out)
+
+    def test_same_model(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root, out = os.path.join(d, "models"), os.path.join(d, "out")
+            donor = self._model(root, "donor"); m = self._model(root, "m", second=None)
+            r = self._resolve(m, out)
+            self.assertEqual(os.path.realpath(r), os.path.realpath(m))
+            self.assertEqual(os.path.realpath(r.replace("-00001-", "-00002-")), os.path.realpath(donor.replace("-00001-", "-00002-")))
+            self.assertEqual(self._resolve(donor, out), donor)   # a complete model is left alone
+
+    def test_refused(self):
+        import os, tempfile
+        for donor, own in (({"base": "other"}, {}), ({"sizes": (7, 13)}, {}), ({"second": ("c",)}, {}), ({"total": 4}, {"total": 4})):
+            with tempfile.TemporaryDirectory() as d:
+                self._model(os.path.join(d, "models"), "donor", **donor)
+                m = self._model(os.path.join(d, "models"), "m", second=None, **own)
+                self.assertEqual(self._resolve(m, os.path.join(d, "out")), m)
+
+
 class TestExpertsPerToken(unittest.TestCase):
     """--experts-per-token N: checked against the model file, then handed to the native engine or to our llama.cpp patch."""
     _gguf = TestPrune._gguf

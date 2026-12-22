@@ -1,6 +1,6 @@
 """python3 -m ampere.native serve MODEL.gguf [options]   OpenAI-compatible server on the native engine
    python3 -m ampere.native chat  MODEL.gguf "prompt"     one chat turn on the terminal (streams)"""
-import argparse, json, os, sys
+import argparse, glob, json, os, sys
 
 from ampere.native.draft import DFLASH2_N_MAX
 from ampere.splits import resolve_split, model_in_dir
@@ -8,11 +8,28 @@ from ampere.splits import resolve_split, model_in_dir
 SUPPORTED_ARCH = {"qwen4exp"}
 
 
-def hot_map_for(path):
+def _stem(path):
+    return os.path.basename(path).replace("-00001-of-00002", "").removesuffix(".gguf")
+
+
+def _of_model(folder, prefix, stem, suffix, base):
+    """folder/<prefix><stem><suffix>, else that file of another quantization of the same model (its name starts with the model's name,
+    `base`; the newest one), else None. Only for files that describe the model's activations, not its weights."""
+    folder = os.path.expanduser(folder); own = os.path.join(folder, prefix + stem + suffix)
+    if os.path.exists(own):
+        return own
+    others = glob.glob(os.path.join(glob.escape(folder), glob.escape(f"{prefix}{base}-") + "*" + suffix)) if base and stem.startswith(base) else []
+    return max(others, key=os.path.getmtime) if others else None
+
+
+def hot_map_for(path, base=None):
     """the expert ranking learned by the earlier llama.cpp GPU mode, as a seed for the engine's VRAM bank"""
-    b = os.path.basename(path).replace("-00001-of-00002", "").removesuffix(".gguf")
-    p = os.path.expanduser(f"~/.cache/ampere/qwen4_35b_a3b-{b}-hot.bin")
-    return p if os.path.exists(p) else None
+    return _of_model("~/.cache/ampere", "qwen4_35b_a3b-", _stem(path), "-hot.bin", base)
+
+
+def imatrix_for(path, base=None):
+    """the importance matrix for the compression at load (./ampere.sh imatrix)"""
+    return _of_model("~/models-ampere", "", _stem(path), ".imatrix.gguf", base)
 
 
 def add_args(s):
@@ -60,9 +77,15 @@ def open_model(o):
     if arch not in SUPPORTED_ARCH:
         sys.exit(f"ampere-native: architecture {arch!r} is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))})")
     env = {}
-    hot = hot_map_for(path)
+    base = kv.get("general.basename") or kv.get("general.name")
+    hot = hot_map_for(path, base)
     if hot:
         env["AE_HOT_MAP"] = hot
+    im = imatrix_for(path, base)
+    if im and "AE_IMATRIX" not in os.environ:
+        env["AE_IMATRIX"] = im
+        if not os.path.basename(im).startswith(_stem(path) + "."):
+            print(f"note: no importance matrix for this file, using {im} (same model)", file=sys.stderr)
     if o.learn:
         env["AE_LEARN"] = "1"
     if o.kv_type_k:
