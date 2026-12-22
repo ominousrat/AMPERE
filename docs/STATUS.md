@@ -16,6 +16,9 @@ Owner report: `Qwen4-35B-A3B-GSQ-RCO-TH-IQ3_S` did not start. Host code only, no
 - **No gain over UD-IQ4_XS on this engine:** the experts become HQ3 (12.19 GiB) either way, here from a source that is already 1.6 to 3.4 bits. `AE_EXP_QUANT=off` cannot run these formats.
 - **Run on the GPU with the owner's options** (ctx 131072, reserve 1.2, without `--learn`) `[verified 2026-12-22]`: 6 of 6 answers correct, 85 to 238 t/s, a 9,762-token prompt at
   1,425 t/s. First start about 4 minutes (compression, cached: 13.9 GB in `~/.cache/ampere`), later starts 8 s. Quality against UD-IQ4_XS not measured.
+- **Own importance matrix** made on owner request (499 chunks, about 15 minutes) `[verified 2026-12-22]`: nearly the same as the borrowed UD-IQ4_XS one (cosine per tensor: median 0.9998,
+  lowest 0.9935). 75 of 10,240 experts got no data (66 in the other) and are compressed without weights. `./ampere.sh imatrix` / `ppl` picked the native engine, which has no such
+  tools; they now use Vulkan (`AMPERE_BACKEND` overrides) and refuse to start next to a running server. Speed and quality with the new matrix not measured.
 - **The reserve is still not kept** (known, see below): about 0.25 GiB of VRAM free instead of 1.2 with these options.
 
 ## DFlash2 acceptance (2026-12-22, [ADR-0012](decisions/ADR-0012-draft-size-and-vocabulary.md))

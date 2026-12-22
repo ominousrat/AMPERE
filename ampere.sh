@@ -212,9 +212,9 @@ case $cmd in
         fi
         outdir=${AMPERE_QUANT_DIR:-$HOME/models-ampere}; mkdir -p "$outdir"   # never write next to the original model
         imat="$outdir/$(basename "${model%.gguf}" | sed -E 's/-[0-9]{5}-of-[0-9]{5}$//').imatrix.gguf"
-        backend=$(backend_of); build "$backend"
+        { pgrep -x llama-server || pgrep -f -- "-m ampere run|ampere\.native serve"; } >/dev/null && die "stop the running server first (GPU memory)"
+        backend=${AMPERE_BACKEND:-vulkan}; build "$backend"   # llama.cpp's tools: the native engine has none for this
         model=$(python3 -c "import sys; from ampere.splits import resolve_split; print(resolve_split(sys.argv[1]))" "$model")
-        pgrep -x llama-server >/dev/null && die "stop the running llama-server first (GPU memory)"
         # the planner's GPU settings (expert cache, VRAM reserve), without MTP, at a 512-token context
         mapfile -t gpu < <(python3 -c "
 import sys; from ampere.hw.detect import detect; from ampere.profiles.registry import read_gguf_kv, resolve; from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, DEVICES
