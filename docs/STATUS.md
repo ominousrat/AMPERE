@@ -15,6 +15,12 @@ Owner report: "sometimes the AI gets stuck on a prompt". The log shows a loop, n
 - **With the guard** `[verified 2026-12-22]`: same test, it fired once and the model then told the user what blocks it. A second error text never triggered it.
 - **Limits:** results that differ in any character (a time stamp, a counter) count as new. Native engine only. The content of the owner's own session was not in the log, so that exact case is not tested.
 
+## Owner's own runs (2026-12-22)
+
+Reported by the owner, not measured by the agent; prompts, context length and settings not recorded.
+- **Code edit: 527.75 t/s** (2,798 tokens in 5.3 s, screenshot). Bench: 493 cold, 578 warm.
+- **New code: 275 t/s** (token count not given). Bench: 201.8.
+
 ## `--experts-per-token N` (2026-12-22, [ADR-0009](decisions/ADR-0009-experts-per-token.md))
 
 Owner request. Runs only the best N experts per token, 1 to the model's own number (Qwen4 8, NemoChonk 10; default, unchanged). Lossy. Unit tests: **105 of 105 pass**. Merged into `main` 2026-12-22.
