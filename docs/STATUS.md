@@ -5,6 +5,16 @@
 **Last updated:** 2026-12-22 (`--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
+## Agent loops: `--loop-guard` (2026-12-22)
+
+Owner report: "sometimes the AI gets stuck on a prompt". The log shows a loop, not a hang: the same 597-token reply for about 15 turns, 95 to 100% of the drafts accepted. Host code only. Unit tests: **108 of 108 pass**.
+- **Reproduced** `[verified 2026-12-22]`: an agent whose tool always returns the same error, temperature 0, effort off. The same 601-token call came 8 times in a row until the test ended.
+- **Cause:** at temperature 0, repeated exchanges in the context make the same reply ever more likely `[inferred]`. Temperature 1 is no reliable way out (1 of 8 tries still repeated).
+- **QSA is not cleared:** with `AE_QSA=0` the one run did not lock up, but it returned to an earlier reply. One run each, and QSA is not repeatable, so this proves nothing either way.
+- **Fix:** `break_loop` in `ampere/native/chat.py`. If the same reply got the same result twice in a row (or 3 times in 12 exchanges; 3 in a row if the results are user messages), the server adds a note to the last message of that request and logs `loop guard: ...`. `--loop-guard off` disables it.
+- **With the guard** `[verified 2026-12-22]`: same test, it fired once and the model then told the user what blocks it. A second error text never triggered it.
+- **Limits:** results that differ in any character (a time stamp, a counter) count as new. Native engine only. The content of the owner's own session was not in the log, so that exact case is not tested.
+
 ## `--experts-per-token N` (2026-12-22, [ADR-0009](decisions/ADR-0009-experts-per-token.md))
 
 Owner request. Runs only the best N experts per token, 1 to the model's own number (Qwen4 8, NemoChonk 10; default, unchanged). Lossy. Unit tests: **105 of 105 pass**. Merged into `main` 2026-12-22.

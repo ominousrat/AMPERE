@@ -37,6 +37,9 @@ def add_args(s):
                    help="verify n-gram drafts of up to N tokens in one batched pass (default 16; 0 or <= 4: off, megakernel only)")
     s.add_argument("--prompt-ckpts", type=int, default=4, metavar="N",
                    help="prompt-cache checkpoints per conversation slot (recurrent state, ~63 MiB of RAM each; default 4)")
+    s.add_argument("--loop-guard", default="on", choices=["on", "off"],
+                   help="when an agent repeats the same reply and gets the same result, add a note to the last message so it "
+                        "tries something else (default on)")
     s.add_argument("--experts-per-token", type=int, default=None, metavar="N",
                    help="run only the best N experts per token (default: the model's own number, 8 for Qwen4); fewer = faster, lossy")
     s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
@@ -85,7 +88,7 @@ def open_model(o):
     d = {"temperature": o.temp, "top_k": o.top_k, "top_p": o.top_p, "min_p": o.min_p, "presence_penalty": o.presence_penalty}
     return Model(path, o.ctx, o.vram_reserve, alias=o.alias, defaults=d, chat_kwargs=kw, env=env, spec_ngram=o.spec_ngram != "off",
                  dflash2=o.dflash2, dflash2_n_max=o.dflash2_n_max, users=max(1, o.users),
-                 n_ckpt=max(1, o.prompt_ckpts))
+                 n_ckpt=max(1, o.prompt_ckpts), loop_guard=o.loop_guard != "off")
 
 
 def main(argv=None):

@@ -7,7 +7,7 @@ Supports multiple concurrent users (--users N): one dedicated scheduler thread i
 import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
+from ampere.native.chat import ChatTemplate, StreamSplitter, break_loop, parse_tool_calls, split_reply
 from ampere.native.draft import DFLASH2_N_MAX, AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
 from ampere.native.engine import Engine
 from ampere.native.gen import Generator, Result
@@ -364,7 +364,8 @@ class Scheduler:
 
 class Model:
     def __init__(self, path, ctx, reserve_gib, alias=None, defaults=None, chat_kwargs=None, env=None, spec_ngram=True, dflash2=None,
-                 dflash2_n_max=DFLASH2_N_MAX, users=1, n_ckpt=4):
+                 dflash2_n_max=DFLASH2_N_MAX, users=1, n_ckpt=4, loop_guard=True):
+        self.loop_guard = loop_guard
         self.path = path
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
@@ -443,7 +444,12 @@ class Model:
         if kw.get("reasoning_effort") == "off":
             kw.pop("enable_thinking", None)
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
-        text = self.template.render(body.get("messages") or [], tools=tools, add_generation_prompt=True, **kw)
+        msgs = body.get("messages") or []
+        if self.loop_guard:
+            msgs, n = break_loop(msgs)
+            if n:
+                print(f"loop guard: the same reply got the same result {n} times, adding a note to the last message (--loop-guard off disables)", flush=True)
+        text = self.template.render(msgs, tools=tools, add_generation_prompt=True, **kw)
         thinking = text.rstrip().endswith("<think>")
         return text, thinking, tools
 

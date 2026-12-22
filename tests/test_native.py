@@ -1,5 +1,5 @@
 """Native engine front end: tokenizer pre-split, reply parsing, streaming splitter, chat template, sampler (no GPU needed)."""
-import glob, os, unittest
+import glob, json, os, unittest
 
 from ampere.native.chat import ChatTemplate, StreamSplitter, parse_tool_calls, split_reply
 from ampere.native.gen import Generator
@@ -176,6 +176,42 @@ class TestToolHistory(unittest.TestCase):
                          ["tool_calls"][0]["function"]["arguments"], {})
         self.assertEqual(normalize_messages([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "oops"}}]}])[0]
                          ["tool_calls"][0]["function"]["arguments"], {"arguments": "oops"})
+
+
+class TestLoopGuard(unittest.TestCase):
+    @staticmethod
+    def ex(arg, result, i=0, role="tool"):
+        a = {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "function": {"name": "f", "arguments": json.dumps({"x": arg})}}]}
+        return [a, {"role": role, "tool_call_id": f"c{i}", "content": result}]
+
+    def n(self, *exs):
+        from ampere.native.chat import repeated_exchange
+        return repeated_exchange([{"role": "user", "content": "go"}] + [m for e in exs for m in e])
+
+    def test_detects(self):
+        a, b = self.ex(1, "err", 1), self.ex(1, "err", 2)
+        self.assertEqual(self.n(a), 0)
+        self.assertEqual(self.n(a, b), 2)                                   # call ids differ, still the same
+        o = self.ex(2, "ok")
+        self.assertEqual(self.n(a, o, b), 0)                                # test, edit, test: normal work
+        self.assertEqual(self.n(a, o, a, o, a), 3)                          # going in circles
+        self.assertEqual(self.n(a, a, o), 0)                                # got out by itself
+
+    def test_leaves_normal_chats_alone(self):
+        self.assertEqual(self.n(self.ex(1, "10%"), self.ex(1, "20%"), self.ex(1, "30%")), 0)   # polling
+        u = self.ex(1, "again", role="user")
+        self.assertEqual(self.n(u, u), 0); self.assertEqual(self.n(u, u, u), 3)
+        from ampere.native.chat import break_loop
+        for m in ([], [{"role": "user", "content": "hi"}]):
+            self.assertIs(break_loop(m)[0], m)
+
+    def test_note(self):
+        from ampere.native.chat import break_loop
+        for c in ("err", [{"type": "text", "text": "err"}], None):
+            msgs = self.ex(1, c) * 2; before = json.dumps(msgs)
+            out, n = break_loop(msgs)
+            self.assertEqual(n, 2); self.assertEqual(json.dumps(msgs), before)   # the request is not changed
+            self.assertIn("Do not send it again", json.dumps(out[-1])); self.assertEqual(out[:-1], msgs[:-1])
 
 
 class TestAdaptiveDraft(unittest.TestCase):

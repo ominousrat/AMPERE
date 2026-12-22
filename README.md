@@ -128,6 +128,7 @@ Common `ampere run` flags:
 - `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..7`, default `7`; `4..7` automatically activates `decode8` + `DDTree` + `TreeWY`). `3` is 1–2% faster on prose and slower on code.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (uses online $O(1)$ `SamDraft` suffix automaton in native; combine with `--dflash2` for code edits).
 - `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off).
+- `--loop-guard on|off` — native: when an agent sends the same reply again and gets the same result, the server adds a short note to the last message so the model tries something else (default `on`; the log says when it happens).
 - `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
 - `--learn` — native: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them.
 - `--temp T`, `--top-k K`, `--top-p P` — default sampling (requests can override). `--temp 0` = greedy, which gets the most out of drafts.

@@ -75,6 +75,61 @@ def normalize_messages(messages):
     return out
 
 
+# ------------------------------------------------------------------ loop guard
+
+LOOP_WINDOW = 12   # exchanges looked at
+
+
+def _exchanges(messages):
+    """[(key, answered by tool messages)] per assistant message and everything sent back to it. Call ids are left out
+    (new ones every turn), the results are part of the key: polling that returns something new is no loop."""
+    out = []; cur = None
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            calls = [tc.get("function", tc) for tc in m.get("tool_calls") or [] if isinstance(tc, dict)]
+            cur = [[m.get("content") or "", [[f.get("name"), _parse_args(f.get("arguments"))] for f in calls]], [], False]
+            out.append(cur)
+        elif cur is not None:
+            cur[1].append([m.get("role"), m.get("content")]); cur[2] = cur[2] or m.get("role") == "tool"
+    return [(json.dumps([a, b], sort_keys=True, default=str), tool) for a, b, tool in out if b]
+
+
+def repeated_exchange(messages):
+    """How often the latest exchange (reply + what came back) already happened, if the conversation is stuck, else 0.
+    Stuck: twice in a row, or 3 times within LOOP_WINDOW (A B A B A); 3 in a row when a person or a text-only agent
+    answers with user messages, because people do ask the same thing twice."""
+    if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") not in ("tool", "user"):
+        return 0
+    ex = _exchanges(messages)[-LOOP_WINDOW:]
+    if not ex:
+        return 0
+    last, tool = ex[-1]
+    run = 0
+    for k, _ in reversed(ex):
+        if k != last:
+            break
+        run += 1
+    total = sum(k == last for k, _ in ex)
+    if tool:
+        return total if run >= 2 or total >= 3 else 0
+    return run if run >= 3 else 0
+
+
+def break_loop(messages):
+    """-> (messages, n). At temperature 0 a repeated exchange makes the same reply ever more likely, so an agent whose
+    tool keeps failing the same way never gets out. If it is stuck (n > 0), a copy with a note on the last message."""
+    n = repeated_exchange(messages)
+    if not n:
+        return messages, 0
+    note = (f"\n\n[Note from the server: you have sent this same reply {n} times and got the same result each time. Do not send "
+            "it again. Try a different approach, or tell the user what is blocking you.]")
+    m = dict(messages[-1]); c = m.get("content")
+    m["content"] = c + [{"type": "text", "text": note}] if isinstance(c, list) else (c or "") + note
+    return list(messages[:-1]) + [m], n
+
+
 # ------------------------------------------------------------------ reply parsing
 
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"

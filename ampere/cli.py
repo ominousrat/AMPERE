@@ -66,6 +66,7 @@ def run_native(o, prof, kv, fewer=None):
     for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
         if v is not None: argv += [flag, str(v)]
     if o.learn: argv += ["--learn"]
+    if o.loop_guard == "off": argv += ["--loop-guard", "off"]
     if o.wide_verify is not None: argv += ["--wide-verify", str(o.wide_verify)]
     if o.prompt_ckpts is not None: argv += ["--prompt-ckpts", str(o.prompt_ckpts)]
     return native_main(argv)
@@ -114,6 +115,9 @@ def main():
                        help="native engine: verify n-gram drafts of up to N tokens in one batched pass (default 16; 0 = off). Speeds up code edits / text that copies the prompt")
         s.add_argument("--prompt-ckpts", type=int, default=None, metavar="N",
                        help="native engine: prompt-cache checkpoints per conversation (~63 MiB RAM each, default 4); reuse after edited messages / shared system prompts")
+        s.add_argument("--loop-guard", default="on", choices=["on", "off"],
+                       help="native engine: when an agent repeats the same reply and gets the same result, add a note to the last message so it "
+                            "tries something else (default on)")
         s.add_argument("--learn", action="store_true",
                        help="native engine: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them")
         s.add_argument("--temp", type=float, default=None, metavar="T",
