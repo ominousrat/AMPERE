@@ -687,7 +687,13 @@ class TestMultiUserScheduler(unittest.TestCase):
                     l = f.readline()
                     if l.startswith(b"data: "): seen.append((time.perf_counter(), json.loads(l[6:])))
             job.join(timeout=5.0)
-            with urllib.request.urlopen(url, timeout=5) as f: self.assertEqual(json.load(f)["state"], "idle")
+            # done: the sample after the one with the last tokens is all zero, and so are the ones after it (panels reset)
+            n = sched.live.wait(-1)[0]
+            for k in (1, 2, 3):
+                n, d = sched.live.wait(n)
+                if k > 1:
+                    self.assertEqual((d["state"], d["prompt_per_second"], d["predicted_per_second"], d["active"]), ("idle", 0.0, 0.0, []))
+            with urllib.request.urlopen(url, timeout=5) as f: self.assertEqual(json.load(f)["predicted_per_second"], 0.0)
         finally:
             sched.stop(timeout=5.0); httpd.shutdown(); httpd.server_close()
         self.assertFalse(sched.live.thread.is_alive())
