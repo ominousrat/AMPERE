@@ -664,6 +664,41 @@ class TestMultiUserScheduler(unittest.TestCase):
         self.assertEqual((second["prompt_tokens"], second["total_tokens"]), (8, 9))
         self.assertEqual(off["prompt_tokens_details"], {"cached_tokens": 0, "cache_write_tokens": 0})
 
+    def test_live_speed_inside_a_long_prompt(self):
+        # one 1.6 s batch at 1,000 tokens/s: /live/stream must show it moving every half second, not only when it ends
+        import json, threading, time, types, urllib.request
+        from http.server import ThreadingHTTPServer
+        from ampere.native.server import make_handler
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=1, delay=0.0)
+        eng.n_ctx, state, batch = 4096, {"t": None, "done": 0}, eng.batch
+        def slow_batch(toks, n_out=1):
+            state["t"] = time.perf_counter(); time.sleep(len(toks) / 1000); state["t"] = None; state["done"] += len(toks)
+            return batch(toks, n_out)
+        eng.batch = slow_batch
+        eng.progress = lambda: state["done"] + (1000 * (time.perf_counter() - state["t"]) if state["t"] else 0)
+        M = types.SimpleNamespace(eng=eng, sched=sched, lock=lock, name="m", requests=0, n_slots=1, last={})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(M)); url = f"http://127.0.0.1:{httpd.server_address[1]}/live"
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        seen = []
+        try:
+            job = threading.Thread(target=self._run_job, args=(sched, [1 + i % 9 for i in range(1601)]), kwargs={"max_tokens": 4}); job.start()
+            with urllib.request.urlopen(url + "/stream", timeout=5) as f:
+                while len(seen) < 6:
+                    l = f.readline()
+                    if l.startswith(b"data: "): seen.append((time.perf_counter(), json.loads(l[6:])))
+            job.join(timeout=5.0)
+            with urllib.request.urlopen(url, timeout=5) as f: self.assertEqual(json.load(f)["state"], "idle")
+        finally:
+            sched.stop(timeout=5.0); httpd.shutdown(); httpd.server_close()
+        self.assertFalse(sched.live.thread.is_alive())
+        during = [d for _, d in seen if d["state"] == "prompt" and d["prompt_per_second"]]
+        self.assertGreaterEqual(len(during), 2)
+        for d in during: self.assertAlmostEqual(d["prompt_per_second"], 1000, delta=60)
+        done = [d["active"][0]["prompt_done"] for d in during]
+        self.assertEqual(done, sorted(set(done))); self.assertLess(done[-1], 1601)
+        gaps = [b[0] - a[0] for a, b in zip(seen[1:], seen[2:])]
+        self.assertTrue(all(0.3 < g < 0.8 for g in gaps), gaps)
+
     def test_cancel_one_user_keeps_other_alive(self):
         import threading
         eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)

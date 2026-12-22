@@ -8,6 +8,7 @@
 #include "batch.hpp"
 #include "kv.hpp"
 
+#include <mutex>
 #include <algorithm>
 #include <atomic>
 #include <fcntl.h>
@@ -584,6 +585,12 @@ struct ae_engine {
     void df_catch_up();
     void save_counts();
     std::string counts_path() const;
+    // prompt progress, readable from another thread while batch() runs: an event after each layer tells how far the GPU is
+    std::mutex pg_mu; std::vector<hipEvent_t> pg_ev; double pg_done = 0; int pg_n = 0, pg_rec = 0, pg_hit = 0;
+    void pg_begin(int n);
+    void pg_layer(int il);
+    void pg_end();
+    double progress();
 };
 
 std::string ae_engine::counts_path() const {
@@ -1397,6 +1404,26 @@ void ae_engine::ov_kick(int budget) {
 
 // start of a streamed prompt batch: the ring holds b_emb and the tail of b_ple (idle once the inputs are consumed; the first ncap rows of b_ple
 // collect the DFlash2 features) and b_plekv (idle after the PLE layer), in the order they become free
+void ae_engine::pg_begin(int n) {
+    std::lock_guard<std::mutex> g(pg_mu);
+    if (pg_ev.empty()) { pg_ev.resize(n_layer); for (auto & e : pg_ev) HC(hipEventCreateWithFlags(&e, hipEventDisableTiming)); }
+    pg_n = n; pg_rec = pg_hit = 0;
+}
+void ae_engine::pg_layer(int il) {
+    std::lock_guard<std::mutex> g(pg_mu);
+    HC(hipEventRecord(pg_ev[il], st)); pg_rec = il + 1;
+}
+void ae_engine::pg_end() {
+    std::lock_guard<std::mutex> g(pg_mu);
+    pg_done += pg_n; pg_n = pg_rec = pg_hit = 0;
+}
+// prompt tokens batch() has processed since the load; the running batch counts by the share of its layers the GPU has finished
+double ae_engine::progress() {
+    std::lock_guard<std::mutex> g(pg_mu);
+    while (pg_hit < pg_rec && hipEventQuery(pg_ev[pg_hit]) == hipSuccess) ++pg_hit;
+    return pg_done + (double) pg_n * pg_hit / n_layer;
+}
+
 void ae_engine::ps_begin(int ncap) {
     if (ps_go.empty()) {
         ps_go.resize(n_layer); ps_ready.resize(n_layer);
@@ -3085,6 +3112,8 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
     // projection accumulates tap by tap in b_ple (free once the PLE projections above are done)
     const int ncap = df_on ? std::min(n, mk::df::WIN) : 0, c0 = n - ncap;
     const bool stream = ps_min > 0 && n >= ps_min && !keep_overlay && x_cs && n_cold > 0;
+    const bool track = !keep_overlay && !gtest;   // prompts, not draft verification
+    if (track) pg_begin(n);
     if (stream) ps_begin(ncap);
     auto go = [&](int il) { if (stream) { HC(hipEventRecord(ps_go[il], st)); ps_rec = il; ps_pump(-1); } };
     for (int il = 0; il < n_layer; ++il) {
@@ -3179,6 +3208,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
         G(l.sh_down, b_shact, n_ff_sh, b_sh, E, n);
         bk::moe_combine(st, b_dn, b_sh, b_w, b_ffn, E, n_used, n);
         add = b_ffn; inj = b_lif + hc_lo;
+        if (track && n >= 256) pg_layer(il);
     }
     clk::time_point lt3 = clk::now();
     if (loopt && !gtest && n <= 16) { HC(hipStreamSynchronize(st)); lt3 = clk::now(); }
@@ -3222,7 +3252,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
     history.insert(history.end(), toks, toks + n);
     sslot = (sslot + 1) % mk::NSL; last_nt = 0; lsel = logits;
     b_last_out = n_out;
-    if (n_out == 0) { HC(hipStreamSynchronize(st)); if (x_ov_on && x_ov_n > 0) ov_kick(64); return -1; }
+    if (n_out == 0) { HC(hipStreamSynchronize(st)); if (track) pg_end(); if (x_ov_on && x_ov_n > 0) ov_kick(64); return -1; }
     const int t0 = n - n_out;
     bk::hc_pre(st, b_res[cur] + (size_t) t0 * HCE, b_res[cur ^ 1] + (size_t) t0 * HCE, add + (size_t) t0 * E, inj + (size_t) t0 * ldli, ldli,
                hc_head_norm, b_xn, n_out, E, hc, eps);
@@ -3236,6 +3266,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
     HC(hipMemcpyAsync(logits, b_logits + (size_t) (n_out - 1) * n_vocab, sizeof(float) * n_vocab, hipMemcpyDeviceToDevice, st));
     HC(hipMemcpyAsync(b_amax_h.data(), b_amax, sizeof(int) * n_out, hipMemcpyDeviceToHost, st));
     HC(hipStreamSynchronize(st));
+    if (track) pg_end();
     if (loopt && n <= 16)
         fprintf(stderr, "ae batch n=%d: wait-prev %.2f, pre %.2f, loop %.2f, post %.2f ms\n", n, tms(lt0, lt1), tms(lt1, gt0), tms(gt0, lt3), tms(lt3, clk::now()));
     if (x_ov_on && x_ov_n > 0) ov_kick(64);
@@ -3411,6 +3442,7 @@ int ae_batch(ae_engine * e, const int * toks, int n, int n_out) {
     catch (const std::exception & ex) { fprintf(stderr, "ae_batch: %s\n", ex.what()); return -2; }
 }
 int ae_batch_max(ae_engine * e) { return e->nb; }
+double ae_progress(ae_engine * e) { return e->progress(); }
 int ae_image(ae_engine * e, int pos, int gw, int gh, const float * emb) {
     try { e->add_image(pos, gw, gh, emb); return 0; }
     catch (const std::exception & ex) { fprintf(stderr, "ae_image: %s\n", ex.what()); return -2; }

@@ -33,6 +33,8 @@ int           ae_slot_select(ae_engine * e, int slot);  // 0 on success, -1 on e
 // Returns the arg-max after the last token (-1 if n_out == 0, -2 on error). ae_batch_max: the largest n (AE_UBATCH).
 int           ae_batch(ae_engine * e, const int * toks, int n, int n_out);
 int           ae_batch_max(ae_engine * e);
+// prompt tokens processed by ae_batch since the load, fractional while a batch runs. The one call that another thread may make meanwhile.
+double        ae_progress(ae_engine * e);
 int           ae_batch_argmax(ae_engine * e, int * out);   // arg-max of each of the n_out rows; returns n_out
 int           ae_batch_select(ae_engine * e, int i);       // make row i the logits ae_logits / ae_topk read
 // draft verification in one megakernel launch: n (<= ae_verify_max) tokens, out[i] = arg-max after toks[i]; every

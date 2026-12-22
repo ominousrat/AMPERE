@@ -47,6 +47,9 @@ class Result:
                 "prompt_tokens_details": {"cached_tokens": self.cached, "cache_write_tokens": self.prompt_n if cache else 0}}
 
 
+PROGRESS_LOG_S = 10.0   # console: one line per this many seconds of a running request
+
+
 class GenSession:
     """One in-flight generation on a Generator slot. step() advances one quantum and returns True while more work remains."""
 
@@ -76,6 +79,16 @@ class GenSession:
         self.t0 = 0.0
         self.t1 = 0.0
         self.t_note = 0.0
+        self.fed = (0, 0, None)   # prompt tokens done, tokens of the running batch, engine progress when it started
+
+    def prompt_done(self):
+        """prompt tokens processed so far, without the cached ones; read by other threads while a batch runs"""
+        if self.t1 > 0.0:
+            return self.result.prompt_n
+        done, n, p0 = self.fed
+        if p0 is not None:
+            done += min(n, max(0, int((self.gen.eng.progress() or 0) - p0)))
+        return done
 
     def _finish(self):
         if self.phase == "done":
@@ -115,7 +128,7 @@ class GenSession:
                 if self.on_token(tok, self.text[self.emitted:safe]) is False:
                     r.finish_reason = "cancelled"; self._finish(); return False
                 self.emitted = safe
-            if self.on_event and time.perf_counter() - self.t_note > 5.0:
+            if self.on_event and time.perf_counter() - self.t_note > PROGRESS_LOG_S:
                 self.t_note = time.perf_counter()
                 r.predicted_ms = 1000 * (self.t_note - self.t1); r.predicted_n = len(r.tokens)
                 self.on_event("progress", r)
@@ -176,6 +189,8 @@ class GenSession:
                 chunk = self.pending_head[:k]
                 self.pending_head = self.pending_head[k:]
                 pos = len(gen.hist)
+                fed, prog = self.fed[0], getattr(e, "progress", None)
+                self.fed = (fed, len(chunk), prog() if prog else None)
                 # images only go through the batched path, as do the few tokens after them
                 if self.images or (len(chunk) >= 4 and hasattr(e, "batch")):
                     e.batch([t if t < IMG_BASE else gen.image_token for t in chunk] if self.images else chunk, n_out=0)
@@ -183,6 +198,7 @@ class GenSession:
                 else:
                     for t in chunk:
                         e.step(t, False); gen.hist.append(t)
+                self.fed = (fed + len(chunk), 0, None)
                 gen._wrote(pos, chunk)
                 if self.save_at and self.save_at[0] == len(gen.hist):
                     gen._save()

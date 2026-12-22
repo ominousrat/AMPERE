@@ -1,7 +1,8 @@
 """OpenAI-compatible HTTP server for the native engine (no llama.cpp).
 
 Endpoints: POST /v1/chat/completions, /v1/completions, /completion (llama-server style, used by ampere.bench),
-/tokenize, /detokenize; GET /v1/models, /health, /stats (telemetry), / (web UI).
+/tokenize, /detokenize; GET /v1/models, /health, /stats (telemetry), /live and /live/stream (speeds,
+every 0.5 s), / (web UI).
 Supports multiple concurrent users (--users N): one dedicated scheduler thread interleaves turns across N slots.
 """
 import sys, collections, json, os, queue, threading, time, traceback, uuid
@@ -10,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ampere.native.chat import ChatTemplate, StreamSplitter, break_loop, parse_tool_calls, split_reply
 from ampere.native.draft import DFLASH2_N_MAX, AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
 from ampere.native.engine import Engine
-from ampere.native.gen import Generator, Result
+from ampere.native.gen import PROGRESS_LOG_S, Generator, Result
 from ampere.native.gpumon import GpuMonitor
 from ampere.native.gguf_meta import read_kv
 from ampere.native.sampling import SamplingParams
@@ -99,6 +100,93 @@ class _Job:
         self.s_acc = None
 
 
+class LiveSpeed:
+    """Speeds of the last half second, for dashboards (GET /live, /live/stream). A speed is tokens over the time the engine spent on that kind
+    of work, so a 100 ms prompt inside a 500 ms window is not reported at a fifth of its speed. Several users: their sum."""
+    INTERVAL = 0.5
+
+    def __init__(self, sched):
+        self.sched = sched
+        self.lock = threading.Lock()
+        self.busy = {"prompt": 0.0, "decode": 0.0}
+        self.kind, self.t = None, time.perf_counter()
+        self.closed = {"prompt": 0, "decode": 0}   # tokens of finished requests
+        self.jobs = {}
+        self.prev = dict(self._totals(self.t)[0])
+        self.cv = threading.Condition(); self.seq = 0
+        self.data = self._sample()
+        self.thread = None
+
+    def work(self, kind):
+        """the engine turns to "prompt", "decode" or None (idle)"""
+        with self.lock:
+            now = time.perf_counter()
+            if self.kind:
+                self.busy[self.kind] += now - self.t
+            self.kind, self.t = kind, now
+
+    def add(self, job):
+        with self.lock:
+            self.jobs[job.task] = job
+
+    def remove(self, job):
+        with self.lock:
+            if self.jobs.pop(job.task, None) is not None:
+                self.closed["prompt"] += job.session.prompt_done()
+                self.closed["decode"] += job.session.result.predicted_n
+
+    def _totals(self, now):
+        n, busy, rows = dict(self.closed), dict(self.busy), []
+        if self.kind:
+            busy[self.kind] += now - self.t
+        for j in self.jobs.values():
+            s, r = j.session, j.session.result
+            p, g, dec = s.prompt_done(), r.predicted_n, s.t1 > 0.0
+            n["prompt"] += p; n["decode"] += g
+            rows.append({"task": j.task, "slot": j.slot_id, "state": "decode" if dec else "prompt", "prompt_total": r.prompt_total,
+                         "prompt_cached": r.cached, "prompt_n": r.prompt_n, "prompt_done": p,
+                         "prompt_ms": r.prompt_ms if dec else 1000 * (now - s.t0) if s.t0 else 0.0,
+                         "predicted_n": g, "predicted_ms": 1000 * (now - s.t1) if dec else 0.0})
+        return {"n": n, "busy": busy}, rows
+
+    def _sample(self):
+        with self.lock:
+            now = time.perf_counter()
+            cur, rows = self._totals(now); prev, self.prev = self.prev, cur; kind = self.kind
+        def speed(k):
+            dn, dt = cur["n"][k] - prev["n"][k], cur["busy"][k] - prev["busy"][k]
+            return round(dn / dt, 2) if dn > 0 and dt > 1e-4 else 0.0
+        m = self.sched.model
+        return {"time": time.time(), "interval_ms": int(1000 * self.INTERVAL), "state": kind or "idle",
+                "prompt_per_second": speed("prompt"), "predicted_per_second": speed("decode"),
+                "active": rows, "queued": self.sched.queued_count(), "last": getattr(m, "last", None) or None}
+
+    def _run(self):
+        note = {}
+        while not self.sched.stopping.wait(self.INTERVAL):
+            d = self._sample()
+            with self.cv:
+                self.data = d; self.seq += 1; self.cv.notify_all()
+            for r in d["active"]:   # decoding requests log themselves (GenSession)
+                if r["state"] == "prompt" and r["prompt_ms"] - note.get(r["task"], 0.0) >= 1000 * PROGRESS_LOG_S:
+                    note[r["task"]] = r["prompt_ms"]
+                    _log(r["task"], ("update_slots", f"reading the prompt, {r['prompt_done']} of {r['prompt_n']} tokens, "
+                                                     f"{d['prompt_per_second']:.2f} tokens per second"), slot=r["slot"])
+            note = {k: v for k, v in note.items() if any(r["task"] == k for r in d["active"])}
+        with self.cv:
+            self.seq += 1; self.cv.notify_all()
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="ae-live", daemon=True); self.thread.start()
+
+    def wait(self, seq, timeout=5.0):
+        """the next sample after number seq -> (number, sample)"""
+        with self.cv:
+            self.cv.wait_for(lambda: self.seq > seq, timeout)
+            return self.seq, self.data
+
+
 class Scheduler:
     """Dedicated single-thread GPU scheduler: interleaves turns across N sequence slots with prefix-cache affinity."""
 
@@ -128,6 +216,8 @@ class Scheduler:
         self.last_agg = None
         self.eng_stats = None
         self._read_stats()
+        self.live = LiveSpeed(self)
+        self.live.start()
 
     def _read_stats(self):
         """Expert-cache counters. Reading them makes the engine run its pending cache bookkeeping, so only the thread that
@@ -187,6 +277,7 @@ class Scheduler:
 
     def _release_job(self, job, err=None):
         clk = None
+        self.live.remove(job)
         if job.gpumon_mark is not None and self.gpumon is not None:
             clk = self.gpumon.release(job.gpumon_mark)
             job.gpumon_mark = None
@@ -276,6 +367,7 @@ class Scheduler:
                 on_event=make_on_event(job, s), images=job.images,
             )
             self.active.append(job)
+            self.live.add(job)
             self.burst_reqs += 1
             self.burst_peak = max(self.burst_peak, len(self.active))
             if len(self.active) > 1 and self.win_t0 is None:
@@ -287,6 +379,7 @@ class Scheduler:
             with self.cv:
                 self._admit_locked()
                 if not self.active:
+                    self.live.work(None)
                     self.cv.wait(timeout=0.5)
                     continue
                 job = self.active.popleft()
@@ -306,6 +399,7 @@ class Scheduler:
                 else:
                     was_decode = job.session.phase == "decode"
                     prev_n = job.session.result.predicted_n
+                    self.live.work("decode" if was_decode else "prompt")
                     t0 = self.eng.timing() if was_decode and hasattr(self.eng, "timing") else None
                     s0 = self._read_stats() if was_decode else None
                     try:
@@ -324,7 +418,7 @@ class Scheduler:
                         if n_active > 1 and self.win_t0 is not None:
                             now = time.perf_counter()
                             dt = now - self.win_t0
-                            if dt >= 5.0 and self.win_tokens > 0:
+                            if dt >= PROGRESS_LOG_S and self.win_tokens > 0:
                                 tps = self.win_tokens / dt
                                 self.last_agg = {
                                     "tokens": self.win_tokens,
@@ -362,6 +456,8 @@ class Scheduler:
             self.cv.notify_all()
         if self._worker is not None and self._worker is not threading.current_thread():
             self._worker.join(timeout=timeout)
+        if self.live.thread is not threading.current_thread():   # it reads the engine's progress: gone before the engine is
+            self.live.thread.join(timeout=5.0)
 
 
 class Model:
@@ -603,6 +699,16 @@ def make_handler(M: Model):
                                         "busy": active > 0 or M.lock.locked(), "last": M.last, "aggregate": M.sched.last_agg,
                                         "expert_cache_hit_rate": s["expert_hits"] / tot if tot else None, "expert_stats": s,
                                         "placement": M.eng.info(), "memory": _sysfs_mem()})
+            if p == "/live":
+                return self._json(200, M.sched.live.data)
+            if p == "/live/stream":   # server-sent events, one per sample
+                self._stream_head(); seq = -1
+                try:
+                    while not M.sched.stopping.is_set():
+                        seq, d = M.sched.live.wait(seq); _sse(self, d)
+                except OSError:
+                    pass
+                return
             if p in ("/props",):
                 return self._json(200, {"default_generation_settings": {"n_ctx": M.eng.n_ctx}, "total_slots": M.n_slots, "model_path": M.path,
                                         "modalities": {"vision": M.vision is not None, "audio": False},

@@ -21,6 +21,17 @@ Owner report: `Qwen4-35B-A3B-GSQ-RCO-TH-IQ3_S` did not start. Host code only, no
   tools; they now use Vulkan (`AMPERE_BACKEND` overrides) and refuse to start next to a running server. Speed and quality with the new matrix not measured.
 - **The reserve is still not kept** (known, see below): about 0.25 GiB of VRAM free instead of 1.2 with these options.
 
+## Live speeds: `/live` and `/live/stream` (2026-12-22)
+
+Owner request: prompt and decode speed over the API every 0.5 s, in the console only every 10 s. **Not yet run on the GPU.**
+- `GET /live` returns the newest sample, `GET /live/stream` pushes every sample (server-sent events). Fields: `state` (`idle`, `prompt`, `decode`), `prompt_per_second`,
+  `predicted_per_second` (both for the last 0.5 s, 0 if that kind of work did not run), `active` (per request: `prompt_done` of `prompt_n`, `prompt_cached`, `predicted_n`, times),
+  `queued`, `last` (averages of the last finished request, as in `/stats`).
+- A speed is tokens over the time spent on that kind of work, without cached tokens. Inside a prompt batch (up to 4096 tokens, about 3 s) progress is the share of layers the GPU
+  has finished: one event per layer (`ae_progress`), no kernel changed.
+- Console: a running request logs one line per 10 s (was 5), now also while it reads a prompt.
+- Unit tests 124 of 124, one with a simulated 1.6 s batch. Open: accuracy and any slowdown on the GPU.
+
 ## Prompt cache shown in clients (2026-12-22)
 
 Owner report: cache read / write looked unused. The cache worked (a 44,506-token prompt answered in 0.8 s in the owner's `pi` session), but the API only reported it in `timings.cache_n`.

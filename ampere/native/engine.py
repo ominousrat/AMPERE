@@ -84,6 +84,11 @@ class Engine:
             self.has_images = True
         except AttributeError:
             self.has_images = False
+        try:   # prompt progress while a batch runs
+            L.ae_progress.restype = c_double; L.ae_progress.argtypes = [vp]
+            self._progress = True
+        except AttributeError:
+            self._progress = False
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
@@ -123,6 +128,10 @@ class Engine:
                 m = self.lib.ae_batch_argmax(self.e, am)
                 out = list(am[:m])
         return out
+
+    def progress(self):
+        """prompt tokens batch() has processed so far, fractional while one runs (safe on another thread); None: older library"""
+        return self.lib.ae_progress(self.e) if self._progress and self.e else None
 
     # the prompt about to be fed has an image at positions pos .. pos + gw * gh - 1 (emb: float32 [gw * gh][n_embd], copied);
     # images from pos on are forgotten first, and emb None does only that. See ae_image in engine/src/engine.hpp
