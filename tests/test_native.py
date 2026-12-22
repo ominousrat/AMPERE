@@ -360,8 +360,9 @@ class TestExpertsPerToken(unittest.TestCase):
     def test_handed_to_the_engine(self):
         self.assertEqual(self._env("--experts-per-token", "6")["AE_EXPERTS_PER_TOKEN"], "6")
         self.assertNotIn("AE_EXPERTS_PER_TOKEN", self._env())
-        with self.assertRaisesRegex(SystemExit, "choose 1 to 8"):
-            self._env("--experts-per-token", "9")
+        self.assertEqual(self._env("--experts-per-token", "12")["AE_EXPERTS_PER_TOKEN"], "12")
+        with self.assertRaisesRegex(SystemExit, "choose 1 to 16"):
+            self._env("--experts-per-token", "17")
 
     def test_info_reads_new_and_old_libraries(self):
         from types import SimpleNamespace

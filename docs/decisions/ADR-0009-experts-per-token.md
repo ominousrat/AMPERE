@@ -1,7 +1,7 @@
 # ADR-0009: `--experts-per-token N` for MoE models
 
 - **Date:** 2026-12-22
-- **Status:** accepted, measured on the llama.cpp backends and on the native engine.
+- **Status:** accepted, measured on the llama.cpp backends and on the native engine. **Values above the model's own number are allowed since [ADR-0010](ADR-0010-more-experts-per-token.md)**, which supersedes the limit described here.
 - **Scope:** `ampere run|plan`, `engine/src` (`route`, `route8`, `topk_k`), `patches/0002` (`build_moe_ffn`). Owner request: "add the command option to let the
   user set the amount of experts for MoE models".
 

@@ -43,7 +43,7 @@ constexpr int DK = 128;   // delta-net head dim
 constexpr int NFF = 512;  // expert ffn
 constexpr int LO = 256;   // hc low rank
 constexpr int HKS = 8, HKW = HC * E / HKS, HMR = mk::HC_MAXR;   // hc_down: K-slices, values per slice, max rows of W_di
-constexpr int XQB = TMAX * 9 * NFF;   // staged int8 inputs: TMAX x 4096 (dense) or TMAX x 9 slots x 512 (expert down)
+constexpr int XQB = TMAX * XSL * NFF;   // staged int8 inputs: TMAX x 4096 (dense) or TMAX x 9 slots x 512 (expert down)
 constexpr int XDB = XQB / 32;         // their (scale, sum) per 32 values
 constexpr int PCAP = 1024;            // deferred-reduction partials
 #ifndef AE_MATT_WMMA
@@ -52,21 +52,24 @@ constexpr int PCAP = 1024;            // deferred-reduction partials
 #ifndef AE_MATT_MIN
 #define AE_MATT_MIN 1024              // ... from this many cache positions (below, both take ~30 us a layer: short contexts
 #endif                                // keep the FMA loop's exact results)
-constexpr int MAXU = TMAX * 8 + 1;    // distinct experts of a launch + the shared one
+constexpr int MAXU = TMAX * MAXK + 1; // distinct experts of a launch + the shared one
 
 struct Smem {
     float red[64]; int ired[8];
     float sc[HC], gate[HC], ig[HC];
-    int ids[TMAX][8]; float wts[TMAX][9];
-    int nu; int umask[MAXU], uslot[MAXU][TMAX];
-    const uint8_t * ug[MAXU], * ud[MAXU];
+    int nu;
     int mark[256];
     unsigned long long tps[12]; int tp_ph, tp_n;
     int last;
     int tt;              // the token ple_apply works on
     unsigned long long t_dead;   // wall clock after which this launch is abandoned (desktop safety)
     union {   // per-phase scratch; the staged inputs are dead once every thread holds its chunks (mv8_t syncs before part)
-        struct { int8_t xq[XQB] __attribute__((aligned(16))); float2 xds[XDB] __attribute__((aligned(16))); };
+        struct {
+            int8_t xq[XQB] __attribute__((aligned(16))); float2 xds[XDB] __attribute__((aligned(16)));
+            // the routing of a layer, alive from route() to down_t(): behind the staged inputs, which are the only other scratch of these phases
+            // (and mv, which is smaller)
+            int ids[TMAX][MAXK]; float wts[TMAX][MAXK + 1]; int umask[MAXU], uslot[MAXU][TMAX]; const uint8_t * ug[MAXU], * ud[MAXU];
+        };
         struct { float part[PCAP]; int prow[PCAP]; } mv;
         struct { float q[TMAX][DK], k[TMAX][DK], v[TMAX][DK], o[TMAX][DK]; float beta[TMAX], decay[TMAX]; } gd;
         float sacc[8][HD];
@@ -1165,7 +1168,7 @@ __device__ AE_PH void route(int nt, int il, const LayerD & l) {
         const int n = t / nu, k = t % nu, e = s.ids[n][k];
         atomicOr(&s.mark[e], 1 << n);
         if (VB == 0) {
-            g.in->ids[n][il * 8 + k] = e;
+            g.in->ids[n][il * MAXK + k] = e;
             if (g.counts) atomicAdd(&g.counts[(size_t) il * ne + e], 1u);
         }
     }
@@ -1232,31 +1235,12 @@ __device__ AE_PH void gate_up(int nt, const LayerD & l) {
 // ffn_out[n][r] = sum over the union's experts u of token n: w[n][slot] * down_u[r] . act[n][slot] (+ the shared one).
 // act = silu(gate) * up, staged as int8 per (token, slot); thread = (row slot rs, chunk c of the 512 inputs); the
 // routing weight is folded into the input scales (0 for tokens that do not use u), so the sum over experts happens
-// in registers.
+// in registers. The LDS holds XSL slots of every token: with more experts than that the slots go in groups, one after the other.
 template <int TE, int TS, int N>
 __device__ AE_PH void down_t(int nt, const LayerD & l) {
     AE_G;
     const int ns = g.n_used + 1;
     constexpr int NB = NFF / 32;
-    // 8 threads cooperate per 32-value block: one coalesced 128B float4 load per 8 threads instead of
-    // 128B-strided loads across lanes (cuts down_t activation staging from ~9 us/layer)
-    const int tot = nt * ns * NB * 8;
-    for (int i = tid(); i < tot; i += NT) {
-        const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / ns, sl = pr % ns;
-        const float * hp = TN(g.h, n) + sl * 2 * NFF + 32 * b;
-        const float4 gv = ((const float4 *) hp)[sub], uv = ((const float4 *) (hp + NFF))[sub];
-        float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
-        if constexpr (TE == HQ3) wht32_8(v0, v1, v2, v3, sub);
-        const float am = dmax<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-        const float sm = dsum<8>((v0 + v1) + (v2 + v3));
-        const float id = am > 0.f ? 127.0f / am : 0.f;
-        ((int *) (s.xq + pr * NFF + 32 * b))[sub] = pack4(v0 * id, v1 * id, v2 * id, v3 * id);
-        if (sub == 0) {
-            constexpr float inv = TE == HQ3 ? 0.1767766952966369f : 1.0f;
-            s.xds[pr * NB + b] = make_float2(am * (inv / 127.0f), sm * inv);
-        }
-    }
-    __syncthreads();
     const int c = tid() & 7, rs = tid() >> 3, lane = tid() & 31;
     const int r0 = (int) (VB * E / VG), r1 = (int) ((VB + 1) * E / VG);
     constexpr int R = 2, V = R * N;
@@ -1265,31 +1249,59 @@ __device__ AE_PH void down_t(int nt, const LayerD & l) {
     for (int i = 0; i < V; ++i) acc[i] = 0.f;
     const unsigned rbd = uni(l.rbe_d), rbs = uni(l.sh_down.rb);
     const int nU = s.nu;
-    // expert u's rows (weights expanded once), then each of its tokens' inputs, one at a time (few live registers)
-    auto expert = [&](auto ty, int u, unsigned rb) {
-        using D = D8<decltype(ty)::value>;
-        const int um = s.umask[u];
-        const uint8_t * base = s.ud[u];
-        WC w[R];
-#pragma unroll
-        for (int k = 0; k < R; ++k) { const int r = r0 + rs + 32 * k; if (r < r1) D::ld(base + (size_t) r * rb, NFF, c, w[k]); }
-#pragma unroll
-        for (int n = 0; n < N; ++n) {
-            if (n >= nt || !((um >> n) & 1)) continue;
-            const int sl = s.uslot[u][n], pr = n * ns + sl;
-            XQ x; ldx_at(pr * NFF, pr * NB, c, x);
-            const float wt = s.wts[n][sl];
-            x.d0 *= wt; x.d1 *= wt; x.s0 *= wt; x.s1 *= wt;
-#pragma unroll
-            for (int k = 0; k < R; ++k) if (r0 + rs + 32 * k < r1) acc[k * N + n] += D::dot(w[k], x);
+    for (int lo = 0; lo < ns; lo += XSL) {   // slots lo .. lo + gs - 1; one group up to 8 experts per token
+        const int gs = min(XSL, ns - lo);
+        if (lo) __syncthreads();   // every thread is done with the previous group's inputs
+        // 8 threads cooperate per 32-value block: one coalesced 128B float4 load per 8 threads instead of
+        // 128B-strided loads across lanes (cuts down_t activation staging from ~9 us/layer)
+        const int tot = nt * gs * NB * 8;
+        for (int i = tid(); i < tot; i += NT) {
+            const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / gs, sl = lo + pr % gs;
+            const float * hp = TN(g.h, n) + sl * 2 * NFF + 32 * b;
+            const float4 gv = ((const float4 *) hp)[sub], uv = ((const float4 *) (hp + NFF))[sub];
+            float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
+            if constexpr (TE == HQ3) wht32_8(v0, v1, v2, v3, sub);
+            const float am = dmax<8>(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+            const float sm = dsum<8>((v0 + v1) + (v2 + v3));
+            const float id = am > 0.f ? 127.0f / am : 0.f;
+            ((int *) (s.xq + pr * NFF + 32 * b))[sub] = pack4(v0 * id, v1 * id, v2 * id, v3 * id);
+            if (sub == 0) {
+                constexpr float inv = TE == HQ3 ? 0.1767766952966369f : 1.0f;
+                s.xds[pr * NB + b] = make_float2(am * (inv / 127.0f), sm * inv);
+            }
         }
-    };
-    int dk = 0;
-    for (int u = 0; u < nU; ++u) {
-        if (dead_every(dk)) break;
-        expert(std::integral_constant<int, TE>(), u, rbd);
+        __syncthreads();
+        // expert u's rows (weights expanded once), then each of its tokens' inputs, one at a time (few live registers)
+        auto expert = [&](auto ty, int u, unsigned rb) {
+            using D = D8<decltype(ty)::value>;
+            int um = s.umask[u];
+            if (ns > XSL) {   // only the tokens that have u in this group
+#pragma unroll
+                for (int n = 0; n < N; ++n) if (((um >> n) & 1) && (unsigned) (s.uslot[u][n] - lo) >= (unsigned) gs) um &= ~(1 << n);
+                if (!um) return;
+            }
+            const uint8_t * base = s.ud[u];
+            WC w[R];
+#pragma unroll
+            for (int k = 0; k < R; ++k) { const int r = r0 + rs + 32 * k; if (r < r1) D::ld(base + (size_t) r * rb, NFF, c, w[k]); }
+#pragma unroll
+            for (int n = 0; n < N; ++n) {
+                if (n >= nt || !((um >> n) & 1)) continue;
+                const int sl = s.uslot[u][n], pr = n * gs + sl - lo;
+                XQ x; ldx_at(pr * NFF, pr * NB, c, x);
+                const float wt = s.wts[n][sl];
+                x.d0 *= wt; x.d1 *= wt; x.s0 *= wt; x.s1 *= wt;
+#pragma unroll
+                for (int k = 0; k < R; ++k) if (r0 + rs + 32 * k < r1) acc[k * N + n] += D::dot(w[k], x);
+            }
+        };
+        int dk = 0;
+        for (int u = 0; u < nU; ++u) {
+            if (dead_every(dk)) break;
+            expert(std::integral_constant<int, TE>(), u, rbd);
+        }
+        if (lo + XSL >= ns) expert(std::integral_constant<int, TS>(), nU, rbs);   // its slot is the last one
     }
-    expert(std::integral_constant<int, TS>(), nU, rbs);
     xp_run<V, 8>(acc);
     if (XP<V, 8>::writer(lane)) {
         const int b0 = XP<V, 8>::base(lane);

@@ -43,9 +43,9 @@ constexpr int DK = 128;
 constexpr int NFF = 512;
 constexpr int LO = 256;
 constexpr int HKS = 8, HKW = HC * E / HKS, HMR = mk::HC_MAXR;
-constexpr int XQB8 = N8 * 9 * (NFF / 2);   // 18432 B (covers K=2048 x 8 = 16384 B and down_t8 half = 18432 B)
+constexpr int XQB8 = N8 * XSL * (NFF / 2);   // 18432 B (covers K=2048 x 8 = 16384 B and down_t8 half = 18432 B)
 constexpr int XDB8 = XQB8 / 32;            // 576 float2 = 4608 B
-constexpr int MAXU8 = N8 * 8 + 1;          // 65
+constexpr int MAXU8 = N8 * MAXK + 1;       // 129
 
 enum Ph8 { PH_START, PH_PLE, PH_HCD_A, PH_HCU_A, PH_QKVZ, PH_GDN, PH_GDN_OUT, PH_QKV, PH_APREP, PH_ASPLIT, PH_AOUT,
            PH_HCD_F, PH_HCU_F, PH_ROUTER, PH_GATEUP, PH_DOWN, PH_HEAD_HCD, PH_HEAD_HCU, PH_OUTPUT, PH_N };
@@ -54,15 +54,14 @@ struct Smem8 {
     float red[128];
     int ired[8];
     float sc[HC], gate[HC], ig[HC];
-    uint16_t ids[N8][8];
-    float wts[N8][9];
     int nu, last;
-    uint8_t umask[MAXU8];
-    uint8_t uslot[MAXU8][N8];
-    const uint8_t * ug[MAXU8], * ud[MAXU8];
     unsigned long long t_dead;
     union {
-        struct { int8_t xq[XQB8] __attribute__((aligned(16))); float2 xds[XDB8] __attribute__((aligned(16))); };
+        struct {
+            int8_t xq[XQB8] __attribute__((aligned(16))); float2 xds[XDB8] __attribute__((aligned(16)));
+            // the routing of a layer, alive from route8() to down_t8(): behind the staged inputs and rt, the only other scratch of these phases
+            uint16_t ids[N8][MAXK]; float wts[N8][MAXK + 1]; uint8_t umask[MAXU8], uslot[MAXU8][N8]; const uint8_t * ug[MAXU8], * ud[MAXU8];
+        };
         struct {
             float q[N8][DK], k[N8][DK], v[N8][DK], o[N8][DK];
             float rk[N8][DK], rq[N8][DK];
@@ -1091,7 +1090,7 @@ __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
     }
     __syncthreads();
     // Mode B (AE_MOE_BUDGET=B): cap unique routed experts/layer to B in parallel across all 256 threads, keeping
-    // anchor token 0's 8 experts + highest aggregate weight; SERE-reroute dropped tail experts to closest kept neighbor.
+    // anchor token 0's experts + highest aggregate weight; SERE-reroute dropped tail experts to closest kept neighbor.
     const int budget = uni(g.moe_budget);
     if (budget > 0 && g.sere_sim) {
         const bool my_act = (t < ne) && (s.rt.mark[t] != 0);
@@ -1172,7 +1171,7 @@ __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
     }
     if (t < nt * nu && VB8 == 0) {
         const int n = t / nu, k = t % nu, e = (int) s.ids[n][k];
-        g.in->ids[n][il * 8 + k] = e;
+        g.in->ids[n][il * MAXK + k] = e;
         if (g.counts && s.wts[n][k] > 0.f) atomicAdd(&g.counts[(size_t) il * ne + e], 1u);
     }
     const int mk = t < ne ? s.rt.mark[t] : 0, has = mk != 0;
@@ -1231,6 +1230,7 @@ __device__ AE_PH void gate_up8(int nt, const LayerD & l) {
 }
 
 // 2-half MoE down projection (half 0: [0..256), half 1: [256..512)): fits 23.0 KiB LDS, reads each weight byte once
+// (with more than 8 experts per token once per group of XSL slots that has the expert, see down_t)
 template <int TE, int TS>
 __device__ AE_PH void down_t8(int nt, const LayerD & l) {
     AE_G8;
@@ -1244,11 +1244,12 @@ __device__ AE_PH void down_t8(int nt, const LayerD & l) {
     for (int rbase = r0; rbase < r1; rbase += 64) {
         const int r = rbase + rs;
         float acc[N8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        for (int half = 0; half < 2; ++half) {
+        for (int half = 0; half < 2; ++half)
+        for (int lo = 0; lo < ns; lo += XSL) {   // slots lo .. lo + gs - 1; one group up to 8 experts per token
             __syncthreads();
-            const int tot = nt * ns * NB * 8;
+            const int gs = min(XSL, ns - lo), tot = nt * gs * NB * 8;
             for (int i = tid(); i < tot; i += NT) {
-                const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / ns, sl = pr % ns;
+                const int sub = i & 7, blk = i >> 3, pr = blk / NB, b = blk % NB, n = pr / gs, sl = lo + pr % gs;
                 const float * hp = TN8(g.h, n) + sl * 2 * NFF + half * HH + 32 * b;
                 const float4 gv = ((const float4 *) hp)[sub], uv = ((const float4 *) (hp + NFF))[sub];
                 float v0 = silu(gv.x) * uv.x, v1 = silu(gv.y) * uv.y, v2 = silu(gv.z) * uv.z, v3 = silu(gv.w) * uv.w;
@@ -1266,14 +1267,19 @@ __device__ AE_PH void down_t8(int nt, const LayerD & l) {
             const int cw = half * 4 + c;
             auto expert = [&](auto ty, int u, unsigned rb) {
                 using D = D8<decltype(ty)::value>;
-                const unsigned um = (unsigned) s.umask[u];
+                unsigned um = (unsigned) s.umask[u];
+                if (ns > XSL) {   // only the tokens that have u in this group
+#pragma unroll
+                    for (int n = 0; n < N8; ++n) if (((um >> n) & 1u) && (unsigned) ((int) s.uslot[u][n] - lo) >= (unsigned) gs) um &= ~(1u << n);
+                    if (!um) return;
+                }
                 const uint8_t * base = s.ud[u];
                 WC wc;
                 if (r < r1) D::ld(base + (size_t) r * rb, NFF, cw, wc);
 #pragma unroll
                 for (int n = 0; n < N8; ++n) {
                     if (n >= nt || !((um >> n) & 1u)) continue;
-                    const int sl = (int) s.uslot[u][n], pr = n * ns + sl;
+                    const int sl = (int) s.uslot[u][n], pr = n * gs + sl - lo;
                     XQ x; ldx_at(pr * HH, pr * NB, c, x);
                     const float wt = s.wts[n][sl];
                     x.d0 *= wt; x.d1 *= wt; x.s0 *= wt; x.s1 *= wt;
@@ -1285,7 +1291,7 @@ __device__ AE_PH void down_t8(int nt, const LayerD & l) {
                 if (dead_every(dk)) break;
                 expert(std::integral_constant<int, TE>(), u, rbd);
             }
-            expert(std::integral_constant<int, TS>(), nU, rbs);
+            if (lo + XSL >= ns) expert(std::integral_constant<int, TS>(), nU, rbs);   // its slot is the last one
         }
         xp_run<N8, 4>(acc);
         const int b0 = XP<N8, 4>::base(lane);

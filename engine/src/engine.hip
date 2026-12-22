@@ -70,7 +70,7 @@ struct ae_engine {
     gguf::File f;
     // hparams
     int n_embd = 2048, hc = 4, n_layer = 40, n_vocab = 0, n_expert = 256, n_used = 8, n_ff_exp = 512, n_ff_sh = 512;
-    int n_norm = 8;   // the model's own experts per token: the routing weights are normalized over these, the best n_used <= n_norm run
+    int n_norm = 8;   // the routing weights are normalized over this many: the model's own experts per token, or n_used if more of them run
     void set_experts_per_token();
     int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64, ssm_nk = 16, ssm_nv = 32, ssm_dk = 128, conv_k = 4, hc_lo = 256;
     float eps = 1e-6f, rope_base = 1e7f;
@@ -895,17 +895,19 @@ void ae_engine::requant_experts(const std::string & path) {
 
 // AE_EXPERTS_PER_TOKEN=k (--experts-per-token): only the best k of the model's n_used experts run per token: less to read, lossy. Their weights stay
 // normalized over the model's own number, so the dropped experts' share is left out, not handed to the kept ones (ADR-0009: with 6 of 8 experts
-// perplexity rises by 1.5% instead of 8.4%)
+// perplexity rises by 1.5% instead of 8.4%). A k above the model's own number runs more experts, with the weights normalized over all k (ADR-0010)
 void ae_engine::set_experts_per_token() {
     const int own = n_used;
-    if (own < 1 || own > 8) throw std::runtime_error("the engine runs 1 to 8 experts per token, this model wants " + std::to_string(own));   // the tables of route() / route8()
+    const int most = std::min(mk::MAXK, n_expert);   // the tables of route() / route8()
+    if (own < 1 || own > most) throw std::runtime_error("the engine runs 1 to " + std::to_string(most) + " experts per token, this model wants " + std::to_string(own));
     n_norm = own;
     if (const char * v = getenv("AE_EXPERTS_PER_TOKEN"); v && *v) {
         char * end; const long k = strtol(v, &end, 10);
-        if (*end || k < 1 || k > own) throw std::runtime_error(std::string("AE_EXPERTS_PER_TOKEN=") + v + ": must be 1 to " + std::to_string(own));
-        n_used = (int) k;
+        if (*end || k < 1 || k > most) throw std::runtime_error(std::string("AE_EXPERTS_PER_TOKEN=") + v + ": must be 1 to " + std::to_string(most));
+        n_used = (int) k; n_norm = std::max(own, n_used);
     }
     if (n_used < own) fprintf(stderr, "ae: %d of %d experts per token (lossy)\n", n_used, own);
+    if (n_used > own) fprintf(stderr, "ae: %d experts per token, the model was trained with %d\n", n_used, own);
 }
 
 void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
@@ -1442,12 +1444,12 @@ void ae_engine::cache_step(int nt) {
     std::vector<int> cold_used;
     if (nt >= 1 && nt <= 8) {
         for (int il = 0; il < n_layer; ++il) {
-            int u[64]; int nu = 0;
+            int u[8 * mk::MAXK]; int nu = 0;
             for (int tt = 0; tt < nt; ++tt)
                 for (int j = 0; j < n_used; ++j) {
-                    const int e = in->ids[tt][il * 8 + j]; bool seen = false;
+                    const int e = in->ids[tt][il * mk::MAXK + j]; bool seen = false;
                     for (int q = 0; q < nu; ++q) seen = seen || u[q] == e;
-                    if (!seen && nu < 64) u[nu++] = e;
+                    if (!seen) u[nu++] = e;
                 }
             x_uni[nt - 1] += nu;
         }
@@ -1456,7 +1458,7 @@ void ae_engine::cache_step(int nt) {
     for (int tt = 0; tt < nt; ++tt)
     for (int il = 0; il < n_layer; ++il)
         for (int j = 0; j < n_used; ++j) {
-            const int id = il * n_expert + in->ids[tt][il * 8 + j];
+            const int id = il * n_expert + in->ids[tt][il * mk::MAXK + j];
             x_score[id] += 1.0f;
             const bool hit = x_vslot[id] >= 0 || x_ovslot[id] >= 0;
             if (hit) ++x_hits; else { ++x_miss; cold_used.push_back(id); }
@@ -1604,6 +1606,7 @@ void ae_engine::sync_sere_vram() {
 void ae_engine::init_sere() {
     sere_cold = getenv("AE_SERE_COLD") ? atoi(getenv("AE_SERE_COLD")) : 0;
     moe_budget = getenv("AE_MOE_BUDGET") ? atoi(getenv("AE_MOE_BUDGET")) : 0;
+    if (moe_budget > 0) moe_budget = std::max(moe_budget, n_used);   // the first token keeps all its experts
     if (!sere_cold && moe_budget <= 0) return;
     if (n_expert != 256) { fprintf(stderr, "ae: SERE requires n_expert == 256 (got %d); disabled\n", n_expert); sere_cold = 0; moe_budget = 0; return; }
     const double t0 = now();

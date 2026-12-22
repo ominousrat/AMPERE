@@ -2,8 +2,22 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-22 (`--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
+**Last updated:** 2026-12-22 (`--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## `--experts-per-token` up to 16 (2026-12-22, [ADR-0010](decisions/ADR-0010-more-experts-per-token.md))
+
+Owner request: "make sure i can select more than the default". Both engines now take 1 to 16; the default is unchanged. Built, installed and run on the GPU with the owner's OK.
+
+| Experts, native engine `[verified 2026-12-22]` | Perplexity | Answers t/s (fixed text) | Prompt t/s |
+|---|---:|---:|---:|
+| 8 (two runs) | | 150.0, 152.4 | 1,863, 1,920 |
+| 10 | -3.0% +- 0.6 | 143.1 (-5%) | 1,822 (-4%) |
+| 12 | -2.9% +- 0.8 | 135.1 (-11%) | 1,740 (-8%) |
+| 16 | -0.4% +- 1.0 | 121.2 (-20%) | 1,587 (-16%) |
+
+- With 8 experts the results are bit-identical to the version before. Unit tests 108 of 108, emulator 47 of 47 parts, `route_test` and the new `moe_test` pass on the GPU.
+- **Open: the VRAM reserve is not fully kept.** The owner's command (reserve 1.3 GiB, ctx 131072) leaves about 0.52 GiB free instead of 1.3, with 8 experts just as with 12 `[verified 2026-12-22]`. Some buffers are probably allocated after the expert bank is sized `[unverified]`. Not changed.
 
 ## Agent loops: `--loop-guard` (2026-12-22)
 
@@ -46,7 +60,7 @@ Owner request. Runs only the best N experts per token, 1 to the model's own numb
 | 5 | 162.9 (+7%) | 56.9% | 2,106 (+11%) |
 | 4 | 164.3 (+8%) | 54.5% | 2,178 (+15%) |
 
-- **More than 8 experts** (owner question, only llama.cpp can run it, ADR-0009) `[verified 2026-12-22]`: a small gain that costs speed, so the option keeps refusing it.
+- **More than 8 experts** (owner question, measured on llama.cpp, ADR-0009) `[verified 2026-12-22]`: a small gain that costs speed, so the option refused it at first (allowed since ADR-0010).
 
 | Experts, llama.cpp Vulkan | Perplexity, plain text | Right top guess | MMLU, 1,548 questions | Decode t/s | Prompt t/s |
 |---|---:|---:|---:|---:|---:|

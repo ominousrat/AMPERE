@@ -39,11 +39,14 @@ def experts_per_token(kv, arch=None):
     n = kv.get(f"{arch}.expert_used_count", 0) if kv.get(f"{arch}.expert_count", 0) else 0
     return max(n, default=0) if isinstance(n, (list, tuple)) else n
 
+MAX_EXPERTS_PER_TOKEN = 16   # MAXK in engine/src/mega.hpp: the routing tables of the native engine
+
 def check_experts_per_token(kv, n):
     """--experts-per-token N for this model: returns the model's own number, ValueError if N does not fit."""
     own = experts_per_token(kv)
     if not own: raise ValueError(f"--experts-per-token needs a model with experts (MoE), this {kv.get('general.architecture')!r} model has none")
-    if not 1 <= n <= own: raise ValueError(f"--experts-per-token {n}: this model was trained with {own} experts per token, choose 1 to {own}")
+    most = min(MAX_EXPERTS_PER_TOKEN, max(own, kv[f"{kv.get('general.architecture')}.expert_count"]))
+    if not 1 <= n <= most: raise ValueError(f"--experts-per-token {n}: choose 1 to {most} (this model was trained with {own})")
     return own
 
 def score(profile, kv):

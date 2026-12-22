@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ref.py <out dir> [engine/src]: copies device code out of the engine's sources for the tests in engine/test:
 ref.hpp    the production kernels of batch.hip the prompt kernels are compared with (namespace ref)
-route.hpp  the expert routing: route() of mega.hip (mk::r4), route8() of mega8.hip (mk::r8), topk_k of batch.hip (mk::rb)"""
+route.hpp  the expert routing: route() of mega.hip (mk::r4), route8() of mega8.hip (mk::r8), topk_k of batch.hip (mk::rb)
+moe.hpp    the whole expert step of the decode kernels: staging, routing, gate / up, down (mk::r4, mk::r8)"""
 import os, re, sys
 
 SRC = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src")
@@ -45,8 +46,23 @@ uni = "#ifdef AE_EMU\ninline int uni(int v) { return v; }\n#else\n" + func("mega
 r8 = [region("mega8.hip", "__constant__ Glob gk8;", "#define TN8(p, n)"), uni, func("mega8.hip", "route8")]
 # the emulator has no scalar / vector registers, and its __constant__ is const
 opaque = lambda s: re.sub(r'asm volatile\("" : ("\+[sv]")\((\w+)\)\);', r"AE_OPAQUE(\1, \2);", s).replace("__constant__ Glob", "AE_CONSTANT Glob")
-write("route.hpp", ['#include "mega.hpp"', '#include "mattn.hpp"', "#include <cfloat>", "#ifdef AE_EMU", "#define AE_OPAQUE(c, v)", "#define AE_CONSTANT static",
-                    "#else", '#define AE_OPAQUE(c, v) asm volatile("" : c(v))', "#define AE_CONSTANT __constant__", "#endif", "#define AE_PH __forceinline__",
-                    "namespace mk {", "namespace r4 {", "using namespace k;"] + [opaque(s) for s in r4]
+head = ['#include "mega.hpp"', '#include "mattn.hpp"', "#include <cfloat>", "#ifdef AE_EMU", "#define AE_OPAQUE(c, v)", "#define AE_CONSTANT static",
+        "#else", '#define AE_OPAQUE(c, v) asm volatile("" : c(v))', "#define AE_CONSTANT __constant__", "#endif", "#define AE_PH __forceinline__",
+        "namespace mk {", "namespace r4 {", "using namespace k;"]
+write("route.hpp", head + [opaque(s) for s in r4]
       + ["}  // namespace r4", "namespace r8 {", "using namespace k;"] + [opaque(s) for s in r8]
       + ["}  // namespace r8", "namespace rb {", "using namespace k;", func("batch.hip", "topk_k"), "}  // namespace rb", "}  // namespace mk"])
+
+
+def upto(f, first, last):   # from the line `first` to the line before `last`
+    src = text[f]; a = src.index("\n" + first) + 1
+    return src[a:src.index("\n" + last, a) + 1]
+
+
+m4 = [upto("mega.hip", "__constant__ Glob gk;", "// ---------------------------------------------------------------- grid barrier"),
+      upto("mega.hip", "// ---------------------------------------------------------------- int8 input staging", "template <int C, int N, class OUT>"),
+      upto("mega.hip", "// ---------------------------------------------------------------- MoE", "// ---------------------------------------------------------------- PLE")]
+m8 = [upto("mega8.hip", "__constant__ Glob gk8;", "__device__ __forceinline__ int uni(int v)"), uni,
+      upto("mega8.hip", "template <class XPF> __device__ __forceinline__ void stage8(", "template <class OUT>"),
+      upto("mega8.hip", "// ---------------------------------------------------------------- MoE", "// ---------------------------------------------------------------- PLE")]
+write("moe.hpp", head + [opaque(s) for s in m4] + ["}  // namespace r4", "namespace r8 {", "using namespace k;"] + [opaque(s) for s in m8] + ["}  // namespace r8", "}  // namespace mk"])

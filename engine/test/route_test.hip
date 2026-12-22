@@ -1,4 +1,4 @@
-// Expert routing with fewer experts per token (docs/decisions/ADR-0009): route() / route8() of the decode kernels and topk_k of the batched path,
+// Expert routing with fewer or more experts per token (docs/decisions/ADR-0009, ADR-0010): route() / route8() of the decode kernels and topk_k of the batched path,
 // copied out of the engine's sources by emu/ref.py, against a plain sort on the host. Every launch is two blocks with a few KB of input.
 //   GPU (ask the owner before the first run of a changed kernel):
 //     mkdir -p engine/build/emu && python3 engine/test/emu/ref.py engine/build/emu
@@ -13,9 +13,9 @@
 #include <random>
 using namespace mk;
 
-constexpr int NE = 256, NL = 3, IL = 1, MAXU = WMAX * 8 + 1, TSB = 4096;   // the routing is tested as layer IL of NL; TSB: bytes between two tokens' logits
+constexpr int NE = 256, NL = 3, IL = 1, MAXU = WMAX * MAXK + 1, TSB = 4096;   // the routing is tested as layer IL of NL; TSB: bytes between two tokens' logits
 struct Out {   // a block's routing result, copied out of its LDS
-    int nu, ids[WMAX][8]; float w[WMAX][9]; int umask[MAXU], uslot[MAXU][WMAX]; const uint8_t * ug[MAXU], * ud[MAXU];
+    int nu, ids[WMAX][MAXK]; float w[WMAX][MAXK + 1]; int umask[MAXU], uslot[MAXU][WMAX]; const uint8_t * ug[MAXU], * ud[MAXU];
 };
 
 template <bool WIDE> __global__ __launch_bounds__(256) void route_k(int nt, const LayerD * l, Out * out) {
@@ -52,7 +52,7 @@ static Dev d; static LayerD hl; static std::vector<const uint8_t *> hg(NE), hd(N
 
 static void setup() {   // what does not change between the launches
     d = {A<float>(WMAX * TSB / 4), A<unsigned>(NL * NE), A<Inputs>(1), A<const uint8_t *>(NE), A<const uint8_t *>(NE), A<uint8_t>(NL * NE * 8), A<uint8_t>(NL * NE),
-         A<LayerD>(1), A<Out>(2), A<int>(WMAX * 8), A<float>(WMAX * 9)};
+         A<LayerD>(1), A<Out>(2), A<int>(WMAX * MAXK), A<float>(WMAX * (MAXK + 1))};
     for (int e = 0; e < NE; ++e) { hg[e] = (const uint8_t *) (uintptr_t) (0x10000 + e * 64); hd[e] = (const uint8_t *) (uintptr_t) (0x90000 + e * 64); }   // only compared
     for (int i = 0; i < NL * NE; ++i) {   // 8 different neighbors, never the expert itself
         hvram[i] = g_rng() % 2; int k = 0;
@@ -93,7 +93,7 @@ static void test(bool wide, int nt, int nu, int nn, int kind, int cold = 0, int 
                 bool own = false, nb = false; for (int j = 0; j < nu; ++j) own |= b.id[j] == e; for (int j = 0; j < 8; ++j) nb |= hvram[IL * NE + hsim[(IL * NE + e) * 8 + j]];
                 bad += !own || nb;
             }
-            bad += in.ids[n][IL * 8 + k] != e;
+            bad += in.ids[n][IL * MAXK + k] != e;
             if (w > 0.f || !wide) { mask[e] |= 1u << n; ++use[e]; }
         }
         bad += !near(r.w[n][nu], b.shared);
@@ -115,7 +115,7 @@ static void test(bool wide, int nt, int nu, int nn, int kind, int cold = 0, int 
     if (!wide && !cold && !budget) {   // the batched path on the same logits
         std::fill(cnt.begin(), cnt.end(), 0); up(d.counts, cnt.data(), cnt.size() * 4);
         RUN((rb::topk_k), nt, 256, d.lg, TSB / 4, NE, nu, mm, d.ids, d.w, d.counts);
-        int ids[WMAX * 8]; float w[WMAX * 9]; down(ids, d.ids, sizeof(int) * nt * nu); down(w, d.w, sizeof(float) * nt * (nu + 1)); down(cnt.data(), d.counts, cnt.size() * 4);
+        int ids[WMAX * MAXK]; float w[WMAX * (MAXK + 1)]; down(ids, d.ids, sizeof(int) * nt * nu); down(w, d.w, sizeof(float) * nt * (nu + 1)); down(cnt.data(), d.counts, cnt.size() * 4);
         for (int n = 0; n < nt; ++n) {
             const Best b = best(&lg[n * TSB / 4], mm);
             for (int k = 0; k < nu; ++k) bad += ids[n * nu + k] != b.id[k] || !near(w[n * (nu + 1) + k], b.w[k]);
@@ -132,10 +132,10 @@ int main(int argc, char ** argv) {
 #endif
     open_device((size_t) 1 << 20); setup();
     int n = 0;
-    for (int wide = 0; wide < 2; ++wide) for (int nt = 1; nt <= (wide ? WMAX : TMAX); ++nt) for (int nu = 1; nu <= 8; ++nu) for (int nn : {0, 8, 16}) test(wide, nt, nu, nn, n++ % 4);
+    for (int wide = 0; wide < 2; ++wide) for (int nt = 1; nt <= (wide ? WMAX : TMAX); ++nt) for (int nu = 1; nu <= MAXK; ++nu) for (int nn : {0, 8, 16}) test(wide, nt, nu, nn, n++ % 4);
     printf("routing: %d cases, %d failed\n", n, g_bad); fflush(stdout);
     int m = 0; const int before = g_bad;
-    if (!g_bad) for (int nt = 2; nt <= WMAX; ++nt) for (int nu : {8, 6, 4, 1}) for (int nn : {8, 16}) {
+    if (!g_bad) for (int nt = 2; nt <= WMAX; ++nt) for (int nu : {16, 8, 6, 1}) for (int nn : {8, 16}) {
         test(true, nt, nu, nn, m++ % 4, 1); test(true, nt, nu, nn, m++ % 4, 2); test(true, nt, nu, nn, m++ % 4, 0, nu); test(true, nt, nu, nn, m++ % 4, 0, nu + 5);
     }
     printf("swapped and dropped experts: %d cases, %d failed\n%s\n", m, g_bad - before, g_bad ? "FAIL" : "ok");

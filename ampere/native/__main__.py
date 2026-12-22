@@ -41,7 +41,8 @@ def add_args(s):
                    help="when an agent repeats the same reply and gets the same result, add a note to the last message so it "
                         "tries something else (default on)")
     s.add_argument("--experts-per-token", type=int, default=None, metavar="N",
-                   help="run only the best N experts per token (default: the model's own number, 8 for Qwen4); fewer = faster, lossy")
+                   help="run the best N experts per token, 1 to 16 (default: the model's own number, 8 for Qwen4); fewer = faster, lossy; "
+                        "more = slower, little or no gain in quality")
     s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
                    help="re-quantize dense weights at load (lossy, cached in ~/.cache/ampere; needs the model's imatrix in "
                         "~/models-ampere): auto = Q4_K for the lm_head and the projections, q4_K = every dense weight "

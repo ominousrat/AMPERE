@@ -5,8 +5,8 @@ from ampere.splits import resolve_split, model_in_dir
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check, check_experts_per_token
 from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_ctx, DEVICES
 
-def run_native(o, prof, kv, fewer=None):
-    """plan/run on the native engine (engine/, no llama.cpp); fewer: "6 of 8" with --experts-per-token 6"""
+def run_native(o, prof, kv, experts=None):
+    """plan/run on the native engine (engine/, no llama.cpp); experts: "6 instead of 8 (lossy)" with --experts-per-token 6"""
     from ampere.native.__main__ import SUPPORTED_ARCH, main as native_main
     from ampere.native.draft import DFLASH2_N_MAX
     arch = kv.get("general.architecture")
@@ -40,7 +40,7 @@ def run_native(o, prof, kv, fewer=None):
     ctx = o.ctx or 32768
     print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
     print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", {users} users" if users > 1 else "") + (f", effort {o.effort}" if o.effort else "")
-          + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "") + (f", {fewer} experts per token (lossy)" if fewer else "")
+          + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "") + (f", experts per token {experts}" if experts else "")
           + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else "")
           + (f", wide verify {o.wide_verify}" if o.wide_verify is not None else "") + (f", {o.prompt_ckpts} prompt checkpoints" if o.prompt_ckpts is not None else ""))
     if ignored:
@@ -60,7 +60,7 @@ def run_native(o, prof, kv, fewer=None):
     if o.spec_ngram == "off": argv += ["--spec-ngram", "off"]
     if kv_k: argv += ["--kv-type-k", kv_k, "--kv-type-v", kv_v]
     if o.ubatch: argv += ["--ubatch", str(o.ubatch)]
-    if fewer: argv += ["--experts-per-token", str(o.experts_per_token)]
+    if experts: argv += ["--experts-per-token", str(o.experts_per_token)]
     if draft: argv += ["--dflash2", draft, "--dflash2-n-max", str(n_max)]
     if o.requant != "auto": argv += ["--requant", o.requant]
     for flag, v in (("--temp", o.temp), ("--top-k", o.top_k), ("--top-p", o.top_p)):
@@ -87,8 +87,8 @@ def main():
                        help="where the routed experts live: vram (all on the GPU), ram (-cmoe; dGPU adds the VRAM expert cache), ssd (-cmoe, read "
                             "from the file on demand); auto = vram on an APU, ram on a dGPU")
         s.add_argument("--experts-per-token", type=int, default=None, metavar="N",
-                       help="MoE models: run only the best N experts per token, 1 up to the model's own number (the default: 8 for Qwen4, 10 for "
-                            "NemoChonk); fewer = faster, lossy")
+                       help="MoE models: run the best N experts per token, 1 to 16 (default: the model's own number, 8 for Qwen4, 10 for "
+                            "NemoChonk); fewer = faster, lossy; more = slower, little or no gain in quality")
         s.add_argument("--force-ngram", action="store_true", help="enforce --ngram: vram loads even if the planner says it does not fit, ram faults "
                        "the table in and mlocks it, ssd drops it from the page cache so it is read from disk")
         s.add_argument("--force-experts", action="store_true", help="enforce --experts (same rules as --force-ngram)")
@@ -136,13 +136,13 @@ def main():
     if o.cmd == "profile":
         bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
         print("OK: profile assertions match the file" if not bad else "MISMATCH:\n  " + "\n  ".join(bad)); return 1 if bad else 0
-    fewer = None
+    experts = None   # set if N is not the model's own number
     if o.experts_per_token is not None:
         try: own = check_experts_per_token(kv, o.experts_per_token)
         except ValueError as e: print(f"ampere: {e}", file=sys.stderr); return 1
-        if o.experts_per_token < own: fewer = f"{o.experts_per_token} of {own}"
+        if o.experts_per_token != own: experts = f"{o.experts_per_token} instead of {own}" + (" (lossy)" if o.experts_per_token < own else "")
     if o.backend == "native":
-        return run_native(o, prof, kv, fewer)
+        return run_native(o, prof, kv, experts)
     if o.dflash2:
         from ampere.dflash2 import find_draft, check_draft
         if o.dflash2 == "auto":
@@ -167,7 +167,8 @@ def main():
         if not 0 <= o.moe_cache_cpu_share <= 1: print("--moe-cache-cpu-share must be 0..1", file=sys.stderr); return 1
         if "--moe-cache-mib" not in plan.flags: print("--moe-cache-cpu-share needs the expert cache, which this plan does not use (unified mode or --experts vram)", file=sys.stderr); return 1
         plan.flags += ["--moe-cache-cpu-share", str(o.moe_cache_cpu_share)]
-    if fewer: plan.env["LLAMA_AMPERE_MOE_EXPERTS"] = str(o.experts_per_token)   # read by our llama.cpp patch (build_moe_ffn)
+    if experts and o.experts_per_token < own: plan.env["LLAMA_AMPERE_MOE_EXPERTS"] = str(o.experts_per_token)   # read by our llama.cpp patch (build_moe_ffn)
+    elif experts: plan.flags += ["--override-kv", f"{kv['general.architecture']}.expert_used_count=int:{o.experts_per_token}"]   # weights normalized over all N
     cmd = [f"{root}/build/{o.backend}/bin/llama-server"] + plan.flags + (["-dev", DEVICES[o.backend]] if o.backend != "cpu" else []) + ["--host", o.host, "--port", str(o.port), "--reasoning", "off" if o.effort == "off" else "auto"]
     if o.effort and o.effort != "off" and o.effort in prof.get("thinking", {}).get("reasoning_effort", []):
         cmd += ["--chat-template-kwargs", json.dumps({"reasoning_effort": o.effort})]   # server default; requests can still override it
@@ -187,7 +188,7 @@ def main():
     pl = plan.placement
     if not plan.dense:
         print(f"placement: n-gram -> {pl['ngram']}{' (forced)' if pl['ngram_force'] else ''}, experts -> {pl['experts']}{' (forced)' if pl['experts_force'] else ''}")
-    if fewer: print(f"experts per token: {fewer} (lossy)")
+    if experts: print(f"experts per token: {experts}")
     if o.users > 1: print(f"users: {o.users} concurrent conversations, {o.ctx} tokens of context each")
     for w in plan.warnings: print("WARNING:", w)
     print("cmd:", shlex.join(cmd))

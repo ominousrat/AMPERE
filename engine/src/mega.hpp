@@ -25,6 +25,8 @@ struct TabUpd { int layer, expert; unsigned long long base; };
 // state, PLE history) lives in a ring of NSL slots: decode() writes slot (slot+t+1) per token; decode8() writes the
 // final state to (slot+1)%NSL and saves compact rollback inputs so partial accept advances only GDN/PLE in ~0.5 ms.
 constexpr int TMAX = 4, NSL = TMAX + 1, WMAX = 8;
+constexpr int MAXK = 16;               // most experts per token (--experts-per-token): size of the routing tables
+constexpr int XSL = 9;                 // expert slots of a token whose inputs fit the LDS at once in the down step (8 routed + the shared one)
 // Qwen4 QSA Lightning Indexer (trained top-2048 block-sparse attention, kpool = 4 -> top-512 pools)
 constexpr int QSA_H = 4, QSA_D = 128, QSA_KPOOL = 4, QSA_TOPP = 512, QSA_RAW = 64;
 
@@ -38,7 +40,7 @@ struct Inputs {        // pinned, device-mapped: written by the host before each
     int err;
     int n_upd;           // expert-table updates applied at the start of the step
     TabUpd upd[256];
-    int ids[WMAX][64 * 8];   // out: the routed experts of every layer, per token
+    int ids[WMAX][64 * MAXK];   // out: the routed experts of every layer, per token
     int prog[256];       // debug: the last barrier each block reached
     // Tree verification topology (used by decode8 when is_tree != 0; topological order parent[n] < n, parent[0] = -1)
     int is_tree;

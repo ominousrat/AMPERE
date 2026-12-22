@@ -146,6 +146,9 @@ struct Buf {
 }  // namespace emu
 
 inline void __syncthreads() { emu::sync(); }
+inline unsigned long long wall_clock64() { return 0; }   // the kernels' deadline never passes: the emulator is slower than the GPU
+#define __HIP_MEMORY_SCOPE_SYSTEM 0
+#define __hip_atomic_store(p, v, order, scope) (*(p) = (v))
 inline float __shfl_xor(float v, int m, int) { return emu::from_lane(v, (emu::cur & 31) ^ m); }
 inline int __shfl_xor(int v, int m, int) { return emu::from_lane(v, (emu::cur & 31) ^ m); }
 inline int emu_mov_dpp(int v, int ctrl) { if (ctrl < 0x161 || ctrl > 0x16f) { fprintf(stderr, "emu: dpp control %x\n", ctrl); exit(3); } return emu::from_lane(v, (emu::cur & 31) ^ (ctrl - 0x160)); }
