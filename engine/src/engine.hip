@@ -123,7 +123,7 @@ struct ae_engine {
         std::vector<ImgSpan> imgs;
         int sslot = 0;
         int df_done = 0;
-        float dt_f = 0.5f;
+        float dt_f = 0.5f, dt_tok = 0.f, dt_ms = 0.f;
     };
     int n_slots = 1, cur_slot = 0;
     size_t rec_bytes = 0, slot_bytes = 0;
@@ -511,9 +511,16 @@ struct ae_engine {
     // verify of something else (n-gram drafts, or a tree the caller cut short) only drops it.
     float dt_f = 0.5f, dt_pred = 0.f; int dt_H = -1, dt_n = 0; long dt_trees = 0;
     void settle_tree(int pos, int n, int stood) {
-        if (dt_H == pos && dt_n == n) { dt_f = std::clamp(dt_f + 0.1f * (dt_pred - (float) stood), 0.f, 1.5f); ++dt_trees; }
+        if (dt_H == pos && dt_n == n) {
+            if (dt_calib) dt_f = std::clamp(dt_f + 0.1f * (dt_pred - (float) stood), 0.f, 1.5f);
+            ++dt_trees; tree_rate(1.f + (float) stood, dt_cost);
+        }
         dt_H = -1;
     }
+    // What a draft token has to bring in (draft_tree): the tokens per ms of the last ~32 DFlash2 steps of this slot, with the costs draft_tree
+    // reckons with. Steps on n-gram drafts do not count: their speed says nothing about the text between two copies
+    float dt_tok = 0.f, dt_ms = 0.f, dt_cost = 0.f; bool dt_calib = true;
+    void tree_rate(float tokens, float ms) { dt_tok += tokens - dt_tok / 32.f; dt_ms += ms - dt_ms / 32.f; }
     bool wait_kernel(const char * what, int nbl, bool allow_retry = false);
     void set_inputs(int tok);
     int step(int tok, bool head);
@@ -1830,7 +1837,7 @@ void ae_engine::select_slot(int target) {
     old.history = std::move(history);
     old.imgs = std::move(imgs);
     old.sslot = sslot;
-    old.df_done = df_done; old.dt_f = dt_f;
+    old.df_done = df_done; old.dt_f = dt_f; old.dt_tok = dt_tok; old.dt_ms = dt_ms;
     cur_slot = target;
     sslot = 0;
     last_nt = 0;
@@ -1839,7 +1846,7 @@ void ae_engine::select_slot(int target) {
     Slot & nw = slots[target];
     history = std::move(nw.history);
     imgs = std::move(nw.imgs);
-    df_done = nw.df_done; dt_f = nw.dt_f; tk_n = 0;
+    df_done = nw.df_done; dt_f = nw.dt_f; dt_tok = nw.dt_tok; dt_ms = nw.dt_ms; tk_n = 0;
     off = 0;
     for (const auto & b : state_bufs()) {
         HC(hipMemcpyAsync(b.first, nw.rec_buf + off, b.second, hipMemcpyDeviceToDevice, st));
@@ -2605,10 +2612,11 @@ void ae_engine::load_draft(const std::string & path) {
     HC(hipHostMalloc((void **) &din, sizeof(mk::DInputs), hipHostMallocMapped)); memset(din, 0, sizeof(mk::DInputs)); host_allocs.push_back(din);
     HC(hipHostGetDevicePointer((void **) &din_d, din, 0));
     d.in = din_d; d.n_vocab = n_vocab; d.eps = df_eps; d.rope_base = df_base;
-    {   // the draft head scores the first df_vocab token ids only (BPE ids run roughly by frequency): its lm_head pass is
-        // most of a draft launch, and verification still covers the whole vocabulary (AE_DF_VOCAB, 0 = all)
-        df_conf = getenv("AE_DF_CONF") ? (float) atof(getenv("AE_DF_CONF")) : 0.3f;
-        const int want = getenv("AE_DF_VOCAB") ? atoi(getenv("AE_DF_VOCAB")) : 65536;
+    df_conf = getenv("AE_DF_CONF") ? (float) atof(getenv("AE_DF_CONF")) : 0.3f;
+    {   // the draft head scores the first df_vocab token ids only: its lm_head pass takes time (2.71 ms for a launch over all 248320, 2.07 with
+        // 98304, 1.94 with 65536), and verification still covers the whole vocabulary (AE_DF_VOCAB, 0 = all). A token beyond them always ends the accepted
+        // draft: 65536 miss 2 to 3% of English and code, 98304 under 0.5%; German misses 20 / 14% (docs/decisions/ADR-0012)
+        const int want = getenv("AE_DF_VOCAB") ? atoi(getenv("AE_DF_VOCAB")) : 98304;
         df_vocab = want <= 0 ? n_vocab : std::clamp(want, 4096, n_vocab);
         d.n_vocab = df_vocab; d.output.rows = df_vocab;
     }
@@ -2779,7 +2787,7 @@ int ae_engine::draft(int anchor, int n_max, int * out) {
 
 // Best-first Diffusion Draft Tree (DDTree) over DFlash2's 16x16 selector lattice (up to max_nodes <= WMAX = 8):
 // greedily adds highest joint-probability nodes (provably maximizing E[accepted tokens] for every tree size k <= max_nodes),
-// then selects the rate-optimal tree size k in 1..max_nodes maximizing E[acc(k)] / (verify_cost(k) + draft_ms).
+// then selects the tree size k in 1..max_nodes that pays best at the current average speed.
 int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * parents_out) {
     namespace D = mk::df;
     if (!df_on) throw std::runtime_error("draft_tree: no DFlash2 draft loaded (AE_DFLASH2)");
@@ -2899,20 +2907,23 @@ int ae_engine::draft_tree(int anchor, int max_nodes, int * toks_out, int * paren
         else c = base_ms[w] * sc_hi + 0.55f;                     // decode8 + tree accept rollback
         return c + d_ms;
     };
-    float gain = 1.0f;
-    int best_k = 1;
-    float best_rate = gain / vcost(1, true);
+    // The size: a step of k tokens is worth its expected tokens minus its time at the current average speed. Over many steps that makes the
+    // most tokens per ms. The best ratio of each step alone does not (AE_DF_SIZE=step, the rule before ADR-0012): it buys tokens
+    // that do not pay where the draft is unsure, and too few where it is sure
+    static const bool per_step = getenv("AE_DF_SIZE") && !strcmp(getenv("AE_DF_SIZE"), "step");
+    if (dt_ms <= 0.f) { dt_ms = 12.f * vcost(3, true); dt_tok = 12.f * 2.2f; }   // the first steps
+    const float rate = dt_tok / dt_ms;
+    float gain = 0.f, best = 0.f;
+    int best_k = 0;
     bool lin = true;
-    for (int k = 2; k <= n_nodes; ++k) {
-        if (parents_out[k - 1] != k - 2) lin = false;
+    for (int k = 1; k <= n_nodes; ++k) {
+        if (k > 1 && parents_out[k - 1] != k - 2) lin = false;
         gain += node_p[k - 1];
-        const float r = gain / vcost(k, lin);
-        if ((calib || node_p[k - 1] >= 0.04f) && r > best_rate) {
-            best_rate = r;
-            best_k = k;
-        }
+        const float c = vcost(k, lin), v = per_step ? gain / c : gain - rate * c;
+        if (k == 1 || ((calib || node_p[k - 1] >= 0.04f) && v > best)) { best = v; best_k = k; dt_cost = c; }
     }
-    dt_H = calib && best_k > 1 ? H : -1; dt_n = best_k; dt_pred = 0.f;
+    dt_H = best_k > 1 ? H : -1; dt_n = best_k; dt_pred = 0.f; dt_calib = calib;
+    if (best_k == 1) tree_rate(1.f, dt_cost);
     for (int i = 1; i < best_k; ++i) dt_pred += node_p[i];
     return best_k;
 }

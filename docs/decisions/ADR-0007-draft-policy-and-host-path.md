@@ -1,7 +1,7 @@
 # ADR-0007: Draft policy corrections and host-path fixes
 
 - **Date:** 2026-12-21
-- **Status:** accepted, measured on the RX 9060 XT
+- **Status:** accepted, measured on the RX 9060 XT. The size rule of the draft tree is superseded by [ADR-0012](ADR-0012-draft-size-and-vocabulary.md)
 - **Scope:** host code only (`engine/src/engine.hip` host functions, `ampere/native/`). No device code changed.
 
 Setup for all numbers `[verified 2026-12-21]`: `UD-IQ4_XS` + `HQ3-LDLQ`, `Q4_K` dense, `Q5_K` DFlash2, `n_max` 7, ctx 16384,
