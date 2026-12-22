@@ -2,12 +2,82 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-22 (prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **100 of 100 pass**)
+**Last updated:** 2026-12-22 (`--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## `--experts-per-token N` (2026-12-22, [ADR-0009](decisions/ADR-0009-experts-per-token.md))
+
+Owner request. Runs only the best N experts per token, 1 to the model's own number (Qwen4 8, NemoChonk 10; default, unchanged). Lossy. Unit tests: **105 of 105 pass**. Merged into `main` 2026-12-22.
+- **llama.cpp backends: done and measured** `[verified 2026-12-22]` (Qwen4 IQ4_XS, Vulkan, no drafts):
+
+| Experts | Perplexity | KL | Decode t/s | Prompt t/s |
+|---|---:|---:|---:|---:|
+| 8 | | | 64.8 | 916 |
+| 7 | +0.5% | 0.049 | 68.2 (+5%) | 983 (+7%) |
+| 6 | +1.5% | 0.087 | 70.6 (+9%) | 1,046 (+14%) |
+| 5 | +4.2% | 0.146 | 73.7 (+14%) | 1,192 (+30%) |
+| 4 | +10.3% | 0.238 | 77.8 (+20%) | 1,338 (+46%) |
+
+- NemoChonk (experts from the SSD), 6 of 10: 10.1 to 11.3 t/s instead of 2.3 to 7.4 `[verified 2026-12-22]`. Its quality with fewer experts is not measured.
+- The kept experts keep their weights from the full model. Renormalizing them, as `--override-kv ...expert_used_count` does, costs far more: 6 of 8 +8.4%.
+- **Native engine: run on the GPU with the owner's OK, all good** `[verified 2026-12-22]`. `route_test` passes; with 8 experts the results are bit-identical to the library before the change and just as fast; quality with 7 to 4 matches the table (KL 0.049 / 0.085 / 0.143 / 0.226). The library is built and installed.
+
+| Experts, native engine | Answers t/s (fixed text) | Drafts accepted | Prompt t/s |
+|---|---:|---:|---:|
+| 8 | 152.6 | 58.0% | 1,901 |
+| 7 | 154.4 (+1%) | 58.7% | 1,994 (+5%) |
+| 6 | 159.4 (+4.5%) | 57.2% | 2,052 (+8%) |
+| 5 | 162.9 (+7%) | 56.9% | 2,106 (+11%) |
+| 4 | 164.3 (+8%) | 54.5% | 2,178 (+15%) |
+
+- **More than 8 experts** (owner question, only llama.cpp can run it, ADR-0009) `[verified 2026-12-22]`: a small gain that costs speed, so the option keeps refusing it.
+
+| Experts, llama.cpp Vulkan | Perplexity, plain text | Right top guess | MMLU, 1,548 questions | Decode t/s | Prompt t/s |
+|---|---:|---:|---:|---:|---:|
+| 8 | | 64.5% | 80.8% | 66.4 | 939 |
+| 10 | -2.9% +- 0.4 | +0.5 +- 0.1 points | 82.2% (+1.4 +- 0.6) | 61.4 (-7.5%) | 863 (-8%) |
+| 12 | -3.6% +- 0.5 | +0.5 +- 0.2 points | 81.2% (+0.4 +- 0.7) | 56.9 (-14%) | 810 (-14%) |
+| 16 | -1.9% +- 0.7 | | | | |
+
+- Most of the text gain is in German, hardly any in code, and it comes mostly from smaller weights for the best 8. That variant alone (8 experts, weights normalized over the best 12) changes nothing on the questions (+0.1 +- 0.7) and little on the native engine (perplexity -0.9% +- 0.6, only German better), so the default stays as it is.
+- **Open: one invalid batch on llama.cpp.** 4 neighbouring questions of one 12-expert run came back as NaN, about one batch in 700; two replays were clean and every other answer had the same bits (8 experts too). It was the mode that uploads the experts for every prompt batch (`LLAMA_MOE_CACHE_GPU` not set): `ampere` uses it for experts on the SSD (NemoChonk), on HIP/CUDA and with `--no-gpu-mode`, not for Qwen4 on Vulkan. Cause unknown. The card runs at +120 MHz, -20 mV, 198 W (LACT), which can cause such errors `[unverified]`. Next: repeat at stock clocks (owner).
+- `patches/0002`: `LLAMA_AMPERE_MOE_EXPERTS`, and a test over 74 MoE architectures (`test-llama-archs --moe-experts`). The HIP and CUDA builds of llama.cpp were not rebuilt; `./ampere.sh run --backend ...` does that.
+
+## 3-bit experts from the original weights (2026-12-22, measured on samples only, nothing built)
+
+Owner question: do the original `.safetensors` help? For quality yes, for speed hardly. No engine code changed.
+- **Today's experts are compressed twice**: original BF16 -> IQ4_XS/Q4_K file -> HQ3 (3.25 bits). The importance data comes from llama.cpp docs and contains no German.
+- **Output error of single experts on text the quantizer has not seen** `[verified 2026-12-22]`: 16 experts in layers 6, 18, 25 and 32; 32k tokens of German, English and code to calibrate, 16k held out; mean of ||y - y_BF16||² / ||y_BF16||².
+
+| 3-bit experts made from | Relative error | Against today |
+|---|---:|---:|
+| IQ4_XS file, today's method | 0.087 | |
+| IQ4_XS file, error feedback over the full input correlations | 0.079 | -9% |
+| BF16 original, today's method | 0.075 | -14% |
+| BF16 original, error feedback over the full input correlations | 0.066 | -24% (German -24%, English -20%, code -30%) |
+| for comparison: the IQ4_XS file itself | 0.013 | |
+
+- Experts with little calibration text gain less (under 500 tokens: -21%), layer 32 gains least (-16%).
+- **Not measured: perplexity, KL, speed.** If the known loss (prose +1.3%, code +2.0%, German +4.1% perplexity) shrinks by the same share, German ends near +3% `[estimate]`. Spending the gain on size instead would allow about 3.0 bits, 2 to 3% faster decoding `[estimate]`, but that needs a new GPU format.
+- **Needed:** shards 11 to 33 of the BF16 release, 75.2 GB `[from source: https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main]`. Shards 1 to 10 hold only the n-gram table. They go outside `/home/rat/models`.
+- Same format and same kernels, so the new experts would be a second cache file with an off-switch. The quantizer takes about 0.4 s per expert (4 at once), about 20 minutes for all 10,240.
+- Owner on 2026-12-22: not worth the download.
+- **Speed ideas around it, theory only** (owner question 2026-12-22, nothing built). Gains are for decode and `[estimate]`: expert reads at 240 GB/s, 25 ms per 8-token step with its draft; `AE_MOE_BUDGET=16` was measured at 24.2 -> 21.0 ms.
+  - **Fewer experts per token:** 6 of 8 about +7%, 4 of 8 about +14% (estimates). Built and measured since, only +4.5% and +8%: `--experts-per-token`, section above.
+  - **Training the model to skip half its experts** (ZEDA): Qwen3-30B-A3B about 20% faster, average score 74.9 -> 74.2, 30 hours on 8 H200 `[from source: https://arxiv.org/html/2605.18643]`. Needs the originals and rented GPUs.
+  - **Training the draft further** (Draft-OPD): about +5% in chat, +8 to +16% in code and math on Qwen3-4B/8B `[from source: https://arxiv.org/html/2605.29343v2]`. Its BF16 original is already on disk, the 75 GB are not needed.
+- **Compression without training** (owner question 2026-12-22, theory and CPU checks only, nothing built). The experts are nearly used up as a target: reading them is about 6.4 of 25 ms per 8-token step. Decode gains `[estimate]`:
+  - **Lossless packing: not worth it.** The 3-bit codes hold 2.84 bits of information, so a perfect packer would make the experts 6% smaller, xz manages 3% `[verified 2026-12-22]`.
+  - **Hyper-connection mixers to 4 bits: +2 to +3%** (128 MB less per step). `--requant q4_K` does it, but its numbers (0.7 ms per step, KL 0.074 / 0.050 / 0.090 -> 0.096 / 0.060 / 0.105) are older than HQ3 and `decode8`. With HQ3 the shared experts are stored as Q8_0R whatever the switch says (`mat_wht32`), so it now converts them twice for nothing `[from source]`; `AE_REQUANT_SKIP=shexp` would avoid that. The Q4_K mixer code of `decode8` has no logged GPU run: ask the owner first.
+  - **Output head without other scripts: +2 to +3%.** 106,435 of 248,320 tokens (43%) contain letters outside the Latin script `[verified 2026-12-22]`. No loss for German, English and code, but the model can't write the others any more.
+  - **Mixed bits inside an expert** (hidden units and inputs sorted by importance): about 2.9 instead of 3.25 bits at equal weighted error, +3%. The weakest 25% of the hidden units carry 10% of the output energy, so dropping them costs more than today's 3-bit error. Needs new GPU code.
+  - **Weights recreated by formulas: +4% at best at today's quality.** The original weights of 28 experts look like noise: correlation of neighbours 0.0001, wave transforms (DCT) save 0.000 bits, cosine between experts of a layer about 0.001, a low-rank product needs 94% of the plain size at today's error (random numbers: 98%) `[verified 2026-12-22]`. For such data theory allows no less than 2.4 bits at today's error (3 now, plus 0.25 for the scales).
+    - A trellis generator (CPTC, `[from source: https://arxiv.org/pdf/2611.22019]`) comes close: 2.5 bits reach today's error on Gaussian values (MSE 0.0356 against 0.0351, 16,384 states). It costs about 5 operations per weight, and the card has about 10 per weight at memory speed `[estimate]`.
+    - One multiply-add per seed (PRQ, `[from source: https://arxiv.org/html/2612.11878]`) is far cheaper, but on our weights it only matches today's error at 3 bits (0.97 to 1.06x). At 2 bits the error is 3.1x `[verified 2026-12-22]`, for about +10%.
 
 ## Prompt processing (2026-12-21, [ADR-0008](decisions/ADR-0008-prompt-throughput.md))
 
-Branch `draft-policy`, not merged yet. Verified on the RX 9060 XT 2026-12-21, host code only; unit tests: **100 of 100 pass**.
+Branch `draft-policy`, merged into `main` 2026-12-22. Verified on the RX 9060 XT 2026-12-21, host code only; unit tests: **100 of 100 pass**.
 - **Prompts +13 to +17%**: two users with 6,100 and 5,200 tokens 1,480-1,560 -> 1,700-1,800 t/s (ubatch 4096). Experts that live in RAM are now copied into idle batch buffers ahead of their layer instead of being read over PCIe again for every 64 tokens. `AE_PP_STREAM=0` disables; it starts at 896-token batches, because smaller ones lose.
 - **288 to 512 tokens: +19 to +28%** (64-token expert tiles). **Wide verify of 32 tokens: 51.98 -> 49.61 ms** (the card is slow to notice the end of launches with 128 k blocks).
 - **`engine/build.sh` 143 -> 68 s** (units compile side by side), byte-identical library.
@@ -17,7 +87,7 @@ Branch `draft-policy`, not merged yet. Verified on the RX 9060 XT 2026-12-21, ho
 
 ## Draft policy corrections and host-path fixes (2026-12-21, [ADR-0007](decisions/ADR-0007-draft-policy-and-host-path.md))
 
-Branch `draft-policy` (commits `ca86df9`, `d66d1e9`), not merged yet. Host code only, no device code changed. Verified on the RX 9060 XT 2026-12-21 with identical tokens on both builds; unit tests: **100 of 100 pass**.
+Branch `draft-policy` (commits `ca86df9`, `d66d1e9`), merged into `main` 2026-12-22. Host code only, no device code changed. Verified on the RX 9060 XT 2026-12-21 with identical tokens on both builds; unit tests: **100 of 100 pass**.
 - **Code edits +5 to +9%**: short ctx 363 → 396 t/s (first pass) and 375 → 404 t/s (again); 10.6k ctx 394 → 412 and 408 → 433 t/s. Edits that copy most of the file gain 8 to 27%, edits that touch every method about nothing. `HybridDraft` forced a useless DFlash2 launch after every second wide verify, and long verbatim matches shared the acceptance estimate of short ones.
 - **Draft tree calibration** (`AE_DF_CALIB=0` disables): the DFlash2 selector is overconfident; the correction adapts to the text, per user slot. +2.8% on 12 held-out texts, German +7 to +8%, one Kotlin text 4% slower.
 - **Temperature > 0**: one top-k synchronisation per launch instead of one per token. **Long ctx**: no history copies.
@@ -79,7 +149,7 @@ Verified on the RX 9060 XT 2026-12-21 (`--ctx 65536 --ubatch 4096 --vram-reserve
 
 ## Decode attention on the matrix cores, one-kernel expert-table updates (2026-12-21, [ADR-0006](decisions/ADR-0006-decode-attention-on-matrix-cores.md))
 
-Branch `mega-attn` (on top of `staged-gemm`), not merged yet. Verified on the GPU 2026-12-21; unit tests: 90 of 90 pass.
+Branch `mega-attn` (on top of `staged-gemm`), merged into `main`. Verified on the GPU 2026-12-21; unit tests: 90 of 90 pass.
 - **Profile** ("what eats tokens/s"): the decode step at 10.4k ctx is 17 ms.
   - MoE 5.7 ms, near bandwidth.
   - hc mixer 3 ms and GDN 3.4 ms, both latency-bound.

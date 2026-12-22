@@ -13,7 +13,7 @@ void          ae_reset(ae_engine * e);
 void          ae_free(ae_engine * e);                                 // also saves the expert usage counts
 void          ae_set_dump(ae_engine * e, void (*fn)(ae_engine *, int));
 const float * ae_debug_res(ae_engine * e, float * host);
-void          ae_info(ae_engine * e, double * out);
+void          ae_info(ae_engine * e, double * out);                    // 6 values: dense / bank / cold GiB, hot and cold experts, experts per token
 // sampling: the K (<= 64) largest logits of the last step with logits, sorted, and log sum exp(logits / temp) over the vocabulary
 int           ae_topk(ae_engine * e, int K, float temp, int * ids, float * logits, float * lse);
 // recurrent state checkpoints in host RAM (GDN state, conv windows, PLE history, token history; KV entries are append-only)

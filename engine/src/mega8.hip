@@ -1031,14 +1031,14 @@ __device__ AE_PH void attn_split8(int nt, const LayerD & l, int pos0, int la, bo
 // ---------------------------------------------------------------- MoE (route BEFORE stage8 so s.mark overlays s.xq cleanly)
 __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
     AE_G8;
-    const int t = tid(), lane = t & 31, w = t >> 5, nu = g.n_used, ne = g.n_expert;
+    const int t = tid(), lane = t & 31, w = t >> 5, nu = g.n_used, nn = max(nu, g.n_norm), ne = g.n_expert;
     if (w < nt) {
         const float * lg = TN8(g.logits_r, w);
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = lg[lane * 8 + i];
         int myid = 0; float myv = -FLT_MAX;
-        for (int k = 0; k < nu; ++k) {
+        for (int k = 0; k < nn; ++k) {
             float bv = v[0]; int bi = 0;
 #pragma unroll
             for (int i = 1; i < 8; ++i) if (v[i] > bv) { bv = v[i]; bi = i; }
@@ -1050,8 +1050,8 @@ __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
             for (int i = 0; i < 8; ++i) if (lane * 8 + i == cand) v[i] = -FLT_MAX;
             if (lane == k) { myid = cand; myv = mv; }
         }
-        const float xv = lane < nu ? myv : -FLT_MAX;
-        const float mx = dmax<32>(xv), e = lane < nu ? __expf(xv - mx) : 0.f, sum = dsum<32>(e);
+        const float xv = lane < nn ? myv : -FLT_MAX;
+        const float mx = dmax<32>(xv), e = lane < nn ? __expf(xv - mx) : 0.f, sum = dsum<32>(e);
         if (lane < nu) { s.ids[w][lane] = (uint16_t) myid; s.wts[w][lane] = e / sum; }
         if (lane == 0) s.wts[w][nu] = sigm(lg[ne]);
     }
@@ -1129,7 +1129,7 @@ __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
         __syncthreads();
         if (w > 0 && w < nt && lane == 0) {
             const uint8_t * sm = g.sere_sim + (size_t) il * 256 * 8;
-            bool dropped = false;
+            float lost = 0.f;   // weight of the dropped experts
             for (int k = 0; k < nu; ++k) {
                 if (s.wts[w][k] <= 0.f) continue;
                 const int e = (int) s.ids[w][k];
@@ -1145,15 +1145,15 @@ __device__ AE_PH void route8(int nt, int il, const LayerD & l) {
                     if (dup >= 0) { s.wts[w][dup] += s.wts[w][k]; s.wts[w][k] = 0.f; s.ids[w][k] = (uint16_t) rep; }
                     else s.ids[w][k] = (uint16_t) rep;
                 } else {
-                    s.wts[w][k] = 0.f; dropped = true;
+                    lost += s.wts[w][k]; s.wts[w][k] = 0.f;
                 }
             }
-            if (dropped) {
+            if (lost > 0.f) {
                 float smw = 0.f; int live = 0;
                 for (int k = 0; k < nu; ++k) { smw += s.wts[w][k]; if (s.wts[w][k] > 0.f) live = k; }
                 const uint16_t lid = s.ids[w][live];
                 if (smw > 0.f) {
-                    const float inv = 1.0f / smw;
+                    const float inv = (smw + lost) / smw;
                     for (int k = 0; k < nu; ++k) {
                         s.wts[w][k] *= inv;
                         if (s.wts[w][k] <= 0.f) s.ids[w][k] = lid;

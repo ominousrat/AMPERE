@@ -309,6 +309,35 @@ class TestGpuMonitor(unittest.TestCase):
         self.assertIsNone(GpuMonitor(None).stop())        # no GPU found: nothing sampled
 
 
+class TestExpertsPerToken(unittest.TestCase):
+    def _env(self, *args):
+        """what `python3 -m ampere.native serve MODEL args` hands to the engine's environment"""
+        import argparse
+        from unittest import mock
+        from ampere.native import __main__ as cli
+        a = argparse.ArgumentParser(); cli.add_args(a)
+        kv = {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 256, "qwen4exp.expert_used_count": 8}
+        with mock.patch("ampere.native.server.Model") as model, mock.patch("ampere.native.gguf_meta.read_kv", return_value=kv):
+            cli.open_model(a.parse_args(["m.gguf", *args]))
+        return model.call_args.kwargs["env"]
+
+    def test_handed_to_the_engine(self):
+        self.assertEqual(self._env("--experts-per-token", "6")["AE_EXPERTS_PER_TOKEN"], "6")
+        self.assertNotIn("AE_EXPERTS_PER_TOKEN", self._env())
+        with self.assertRaisesRegex(SystemExit, "choose 1 to 8"):
+            self._env("--experts-per-token", "9")
+
+    def test_info_reads_new_and_old_libraries(self):
+        from types import SimpleNamespace
+        from ampere.native.engine import Engine
+        for n in (5, 6):   # an older library writes 5 values
+            def ae_info(_, a, n=n):
+                for i in range(n): a[i] = i + 1
+            e = object.__new__(Engine); e.e = 1; e.lib = SimpleNamespace(ae_info=ae_info, ae_free=lambda _: None)
+            self.assertEqual(e.info().get("experts_per_token"), 6 if n == 6 else None)
+            self.assertEqual(e.info()["cold_experts"], 5)
+
+
 class TestShutdown(unittest.TestCase):
     def test_waits_for_running_request(self):
         import signal, threading, time

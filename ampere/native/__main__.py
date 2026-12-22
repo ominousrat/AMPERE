@@ -37,6 +37,8 @@ def add_args(s):
                    help="verify n-gram drafts of up to N tokens in one batched pass (default 16; 0 or <= 4: off, megakernel only)")
     s.add_argument("--prompt-ckpts", type=int, default=4, metavar="N",
                    help="prompt-cache checkpoints per conversation slot (recurrent state, ~63 MiB of RAM each; default 4)")
+    s.add_argument("--experts-per-token", type=int, default=None, metavar="N",
+                   help="run only the best N experts per token (default: the model's own number, 8 for Qwen4); fewer = faster, lossy")
     s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
                    help="re-quantize dense weights at load (lossy, cached in ~/.cache/ampere; needs the model's imatrix in "
                         "~/models-ampere): auto = Q4_K for the lm_head and the projections, q4_K = every dense weight "
@@ -48,7 +50,7 @@ def open_model(o):
     from ampere.native.server import Model
     path = model_in_dir(o.gguf) if os.path.isdir(o.gguf) else o.gguf
     path = resolve_split(path)
-    arch = read_kv(path).get("general.architecture")
+    kv = read_kv(path); arch = kv.get("general.architecture")
     if arch not in SUPPORTED_ARCH:
         sys.exit(f"ampere-native: architecture {arch!r} is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))})")
     env = {}
@@ -65,6 +67,13 @@ def open_model(o):
         env["AE_UBATCH"] = str(o.ubatch)
     if o.wide_verify is not None:
         env["AE_WIDE_VERIFY"] = str(max(0, o.wide_verify))
+    if o.experts_per_token is not None:
+        from ampere.profiles.registry import check_experts_per_token
+        try:
+            check_experts_per_token(kv, o.experts_per_token)
+        except ValueError as e:
+            sys.exit(f"ampere-native: {e}")
+        env["AE_EXPERTS_PER_TOKEN"] = str(o.experts_per_token)
     if o.requant == "off":
         env["AE_REQUANT"] = "off"
     elif o.requant != "auto":   # every dense weight at that type (auto leaves the hc mixers and the shared expert)

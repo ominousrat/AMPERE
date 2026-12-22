@@ -1129,19 +1129,20 @@ __device__ AE_PH void attn_split(int nt, const LayerD & l, int pos0, int la, boo
 }
 
 // ---------------------------------------------------------------- MoE
-// routing of every token (wave n ranks token n's logits: 8 rounds of a wave arg-max, lower index wins ties), then the
+// routing of every token (wave n ranks token n's logits: n_norm rounds of a wave arg-max, lower index wins ties; the
+// best n_used run, their softmax weights stay normalized over all n_norm, see ADR-0009), then the
 // union of the selected experts in id order: s.umask[u] = tokens using expert u, s.uslot[u][n] = its slot in token n's
 // top-k; u = s.nu is the shared expert (every token, slot n_used). Every block computes the same thing.
 __device__ AE_PH void route(int nt, int il, const LayerD & l) {
     AE_G;
-    const int t = tid(), lane = t & 31, w = t >> 5, nu = g.n_used, ne = g.n_expert;
+    const int t = tid(), lane = t & 31, w = t >> 5, nu = g.n_used, nn = max(nu, g.n_norm), ne = g.n_expert;
     if (w < nt) {
         const float * lg = TN(g.logits_r, w);
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = lg[lane * 8 + i];
         int myid = 0; float myv = -FLT_MAX;
-        for (int k = 0; k < nu; ++k) {
+        for (int k = 0; k < nn; ++k) {
             float bv = v[0]; int bi = 0;
 #pragma unroll
             for (int i = 1; i < 8; ++i) if (v[i] > bv) { bv = v[i]; bi = i; }
@@ -1153,8 +1154,8 @@ __device__ AE_PH void route(int nt, int il, const LayerD & l) {
             for (int i = 0; i < 8; ++i) if (lane * 8 + i == cand) v[i] = -FLT_MAX;
             if (lane == k) { myid = cand; myv = mv; }
         }
-        const float xv = lane < nu ? myv : -FLT_MAX;
-        const float mx = dmax<32>(xv), e = lane < nu ? __expf(xv - mx) : 0.f, sum = dsum<32>(e);
+        const float xv = lane < nn ? myv : -FLT_MAX;
+        const float mx = dmax<32>(xv), e = lane < nn ? __expf(xv - mx) : 0.f, sum = dsum<32>(e);
         if (lane < nu) { s.ids[w][lane] = myid; s.wts[w][lane] = e / sum; }
         if (lane == 0) s.wts[w][nu] = sigm(lg[ne]);
     }

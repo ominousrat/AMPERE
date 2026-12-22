@@ -99,3 +99,10 @@ gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
   an optional mask argument to `build_attn`, and nemochonk in the hybrid-memory filters (with an indexer cache). One hunk did not apply:
   `auto_fkvr` in `llama-context.cpp` is `kv_unified` on the pin, so it became `kv_unified && arch != NEMOCHONK`. The later MTP commit
   (3ea58b1) is not included (the unsloth file has no MTP block). Drop this part when the pin moves past 80ca635.
+- **Fewer experts per token** (2026-12-22, [ADR-0009](../docs/decisions/ADR-0009-experts-per-token.md)): `LLAMA_AMPERE_MOE_EXPERTS=N`, set by
+  `--experts-per-token N`, for every model that uses `build_moe_ffn`. The router selects and weighs the model's own number of experts as before; the
+  best N are then cut out of ids and weights with two views, so the fused top-k steps of the backends stay as they are. `LLAMA_AMPERE_MOE_EXPERTS_NORM=K`
+  weighs over the K best experts instead (K above the model's own number). `--override-kv <arch>.expert_used_count` is not the same: it gives the
+  dropped experts' share to the kept ones, and some models derive tensor shapes from that key. Not cut: selections that are not sorted by score (the
+  hash layers of DeepSeek V4). Test: `test-llama-archs --moe-experts` (74 MoE architectures, CPU). It needed a NemoChonk fixture, so the plain
+  `test-llama-archs` run now gets past that model too.

@@ -256,9 +256,12 @@ class Engine:
         return b.value.decode() if self.lib.ae_pci_bus_id(self.e, b, 64) == 0 and b.value else None
 
     def info(self):
-        a = (ctypes.c_double * 5)()
+        a = (ctypes.c_double * 8)()   # the library writes 6 (5 before --experts-per-token)
         self.lib.ae_info(self.e, a)
-        return {"dense_gib": a[0], "bank_gib": a[1], "cold_gib": a[2], "hot_experts": int(a[3]), "cold_experts": int(a[4])}
+        r = {"dense_gib": a[0], "bank_gib": a[1], "cold_gib": a[2], "hot_experts": int(a[3]), "cold_experts": int(a[4])}
+        if a[5]:
+            r["experts_per_token"] = int(a[5])
+        return r
 
     def close(self):
         if getattr(self, "e", None):

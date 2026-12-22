@@ -166,6 +166,7 @@ struct Glob {
     int moe_budget;                    // >0: cap unique routed experts/layer in decode8 (anchor token 0 always kept)
     // QSA Lightning Indexer scratch (active when qsa_on != 0 and pos0 / QSA_KPOOL > QSA_TOPP)
     int qsa_on;
+    int n_norm;                        // routing (fills a gap in the struct): the weights are normalized over the n_norm best experts, of which n_used run (0: n_used)
     AE_GL float * idx_scores;          // [ctx / QSA_KPOOL] F32 pool scores
     AE_GL unsigned * idx_hist;         // [256] coarse exponent histogram
     AE_GL int * idx_sel;               // [QSA_TOPP * QSA_KPOOL + 64] selected KV positions

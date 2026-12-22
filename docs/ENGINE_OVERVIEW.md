@@ -250,7 +250,7 @@ flowchart LR
 | **QKVZ barrier state prefetch & `s_prefetch_data`** | Cost more than saved / unreliable Infinity Cache warming | ADR-0004 |
 | **`R=4` rows/wave for `N>1` & `U=8` FMA attention tile** | No speedup (`277 vs 275 µs` for `U=8`) | ADR-0004/0006 |
 | **Multi-row output head (`mv_output_multi`)** | **Hung desktop GPU & crashed PC twice** (reverted; led to standalone test & watchdog rules) | STATUS.md |
-| **Naive top-k expert dropping (e.g. top-6 instead of top-8)** | Not implemented: measured routing weights are flat (`0.216, 0.160, 0.133, 0.116, 0.104, 0.096, 0.090, 0.086`), so ranks 7–8 hold ~17% of mass | HANDOFF |
+| **Naive top-k expert dropping (e.g. top-6 instead of top-8)** | Never the default: measured routing weights are flat (`0.216, 0.160, 0.133, 0.116, 0.104, 0.096, 0.090, 0.086`), so ranks 7–8 hold ~17% of mass. Renormalizing over the 6 kept costs +8.4% perplexity; leaving their weights as they are costs +1.5% and is the opt-in `--experts-per-token N` (2026-12-22) | HANDOFF, ADR-0009 |
 | **Static whole-expert pruning (256 → 224 / 192)** | 192 lost too much quality (top-1 ~86%); 224 saved 1.57 GiB at ~92% top-1, 3% slower on APU (untested on 9060 XT, superseded by HQ3-LDLQ fitting all 256) | `expert-pruning.md` |
 | **Legacy llama.cpp PCIe / expert-read dedup / CPU-miss share** | Measured PCIe ceiling ~28 GB/s across all read paths; expert dedup gave 0% (already cache hits); CPU-miss share slowed down laptop CUDA (`21 → 9 t/s`) | STATUS.md |
 

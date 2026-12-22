@@ -1161,13 +1161,14 @@ void qsa_compact(hipStream_t st, QsaLayers ql, int pos0, TreePath path, int nrot
 }
 
 // ---------------------------------------------------------------- MoE
-__global__ __launch_bounds__(256) void topk_k(const float * __restrict__ lg, int ld, int ne, int k, int * __restrict__ ids, float * __restrict__ w,
+// the best k experts of each row; their softmax weights are normalized over the best kn >= k (k < kn: fewer experts than the model's own number)
+__global__ __launch_bounds__(256) void topk_k(const float * __restrict__ lg, int ld, int ne, int k, int kn, int * __restrict__ ids, float * __restrict__ w,
                                               unsigned * __restrict__ counts) {
     __shared__ float sv[8]; __shared__ int si[8]; __shared__ float selv[16]; __shared__ int seli[16];
     const int t = blockIdx.x, tid = threadIdx.x;
     const float * x = lg + (size_t) t * ld;
     float cur = tid < ne ? x[tid] : -FLT_MAX;
-    for (int j = 0; j < k; ++j) {
+    for (int j = 0; j < kn; ++j) {
         float bv = cur; int bi = tid;
 #pragma unroll
         for (int msk = 16; msk > 0; msk >>= 1) {
@@ -1187,7 +1188,7 @@ __global__ __launch_bounds__(256) void topk_k(const float * __restrict__ lg, int
     }
     if (tid == 0) {
         float mx = selv[0], sum = 0.f;
-        for (int j = 0; j < k; ++j) sum += __expf(selv[j] - mx);
+        for (int j = 0; j < kn; ++j) sum += __expf(selv[j] - mx);
         for (int j = 0; j < k; ++j) {
             ids[(size_t) t * k + j] = seli[j]; w[(size_t) t * (k + 1) + j] = __expf(selv[j] - mx) / sum;
             if (counts) atomicAdd(&counts[seli[j]], 1u);
@@ -1195,9 +1196,9 @@ __global__ __launch_bounds__(256) void topk_k(const float * __restrict__ lg, int
         w[(size_t) t * (k + 1) + k] = sigm(x[ne]);
     }
 }
-void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n) {
-    if (ne > 256 || k > 16) abort();
-    topk_k<<<n, 256, 0, st>>>(logits, ld, ne, k, ids, w, counts);
+void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int kn, int * ids, float * w, unsigned * counts, int n) {
+    if (ne > 256 || kn > 16 || k > kn) abort();
+    topk_k<<<n, 256, 0, st>>>(logits, ld, ne, k, kn, ids, w, counts);
 }
 
 __global__ __launch_bounds__(256) void group_k(const int * __restrict__ ids, int n_ent, int ne, int * __restrict__ cnt, int * __restrict__ off,

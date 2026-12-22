@@ -1,6 +1,7 @@
 // CPU emulator for the engine's device code (tests only): compiles the kernel headers as plain C++ and runs a block's threads as fibers.
 // A wave operation (lane exchange, WMMA) waits for the wave's 32 lanes, __syncthreads for the block; a missing or divergent one is reported
-// as a deadlock. __shared__ memory is wiped with NaN patterns before every block. Global buffers from emu::Buf end at an unmapped page.
+// as a deadlock. __shared__ memory is wiped with NaN patterns before every block, another one in every second block: what a kernel or test takes
+// from memory it never wrote differs between blocks, as on the GPU. Global buffers from emu::Buf end at an unmapped page.
 #pragma once
 #include <cfloat>
 #include <cmath>
@@ -50,7 +51,9 @@ inline int min(int a, int b) { return a < b ? a : b; }
 inline int max(int a, int b) { return a > b ? a : b; }
 inline float rsqrtf(float x) { return 1.0f / sqrtf(x); }
 inline unsigned atomicAdd(unsigned * p, unsigned v) { const unsigned o = *p; *p += v; return o; }   // fibers switch only at barriers and wave operations
+inline float atomicAdd(float * p, float v) { const float o = *p; *p += v; return o; }
 inline unsigned atomicMax(unsigned * p, unsigned v) { const unsigned o = *p; if (v > o) *p = v; return o; }
+inline int atomicOr(int * p, int v) { const int o = *p; *p |= v; return o; }
 
 extern "C" void emu_switch(void ** from, void * to);
 asm(".text\n.globl emu_switch\n.type emu_switch,@function\nemu_switch:\n push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n"
@@ -103,7 +106,7 @@ inline void launch(dim3 grid, int threads, int order, const std::function<void()
     std::vector<int> ord(threads);
     for (unsigned z = 0; z < grid.z; ++z) for (unsigned y = 0; y < grid.y; ++y) for (unsigned x = 0; x < grid.x; ++x) {
         blockIdx = {x, y, z};
-        for (char * p = __start_emu_lds; p < __stop_emu_lds; ++p) *p = 0x7e;
+        for (char * p = __start_emu_lds; p < __stop_emu_lds; ++p) *p = (char) ((x + y + z) & 1 ? 0xfe : 0x7e);
         alive = threads; here = 0;
         for (int w = 0; w < (threads + 31) / 32; ++w) { waves[w].alive = std::min(32, threads - 32 * w); waves[w].here = 0; }
         for (int t = 0; t < threads; ++t) {
@@ -158,6 +161,10 @@ inline unsigned emu_ballot(bool b) {
     unsigned r; memcpy(&r, emu::waves[w].res[ph][emu::cur & 31], 4); return r;
 }
 #define __builtin_amdgcn_ballot_w32(b) emu_ballot(b)
+inline unsigned long long __ballot(bool b) { return emu_ballot(b); }
+inline int __popcll(unsigned long long v) { return __builtin_popcountll(v); }
+inline int __ffsll(unsigned long long v) { return __builtin_ffsll((long long) v); }
+#define __builtin_amdgcn_workitem_id_x() (threadIdx.x)
 inline unsigned emu_perm(unsigned hi, unsigned lo, unsigned sel) {
     unsigned r = 0; const uint64_t s = (uint64_t) hi << 32 | lo;
     for (int i = 0; i < 4; ++i) {

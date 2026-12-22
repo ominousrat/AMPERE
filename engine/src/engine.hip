@@ -70,6 +70,8 @@ struct ae_engine {
     gguf::File f;
     // hparams
     int n_embd = 2048, hc = 4, n_layer = 40, n_vocab = 0, n_expert = 256, n_used = 8, n_ff_exp = 512, n_ff_sh = 512;
+    int n_norm = 8;   // the model's own experts per token: the routing weights are normalized over these, the best n_used <= n_norm run
+    void set_experts_per_token();
     int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64, ssm_nk = 16, ssm_nv = 32, ssm_dk = 128, conv_k = 4, hc_lo = 256;
     float eps = 1e-6f, rope_base = 1e7f;
     int ctx = 4096, attn_splits = 32;
@@ -359,7 +361,7 @@ struct ae_engine {
                 c += x[j];
             }
             for (int q = 0; q < 4; ++q) ws_keep[q] += kept[q];
-            ws_lay[il] += x[n_used - 1] + x[n_used - 2]; ++ws_layn[il];
+            ws_lay[il] += x[n_used - 1] + (n_used > 1 ? x[n_used - 2] : 0.f); ++ws_layn[il];
             ++ws_n;
         }
     }
@@ -891,6 +893,21 @@ void ae_engine::requant_experts(const std::string & path) {
             have_im ? "-LDLQ" : "", todo.size(), before / 1073741824.0, after / 1073741824.0, cached ? ", from the cache" : "");
 }
 
+// AE_EXPERTS_PER_TOKEN=k (--experts-per-token): only the best k of the model's n_used experts run per token: less to read, lossy. Their weights stay
+// normalized over the model's own number, so the dropped experts' share is left out, not handed to the kept ones (ADR-0009: with 6 of 8 experts
+// perplexity rises by 1.5% instead of 8.4%)
+void ae_engine::set_experts_per_token() {
+    const int own = n_used;
+    if (own < 1 || own > 8) throw std::runtime_error("the engine runs 1 to 8 experts per token, this model wants " + std::to_string(own));   // the tables of route() / route8()
+    n_norm = own;
+    if (const char * v = getenv("AE_EXPERTS_PER_TOKEN"); v && *v) {
+        char * end; const long k = strtol(v, &end, 10);
+        if (*end || k < 1 || k > own) throw std::runtime_error(std::string("AE_EXPERTS_PER_TOKEN=") + v + ": must be 1 to " + std::to_string(own));
+        n_used = (int) k;
+    }
+    if (n_used < own) fprintf(stderr, "ae: %d of %d experts per token (lossy)\n", n_used, own);
+}
+
 void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     model_path = path;
     const double t0 = now();
@@ -903,6 +920,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     hc_lo = (int) f.geti(a + "hyper_connection.low_rank");
     n_layer = (int) f.geti(a + "block_count") - (int) f.geti(a + "nextn_predict_layers", 0);
     n_expert = (int) f.geti(a + "expert_count"); n_used = (int) f.geti(a + "expert_used_count");
+    set_experts_per_token();
     n_ff_exp = (int) f.geti(a + "expert_feed_forward_length"); n_ff_sh = (int) f.geti(a + "expert_shared_feed_forward_length");
     n_head = (int) f.geti(a + "attention.head_count"); n_kv = (int) f.geti(a + "attention.head_count_kv");
     head_dim = (int) f.geti(a + "attention.key_length"); n_rot = (int) f.geti(a + "rope.dimension_count");
@@ -1739,6 +1757,7 @@ void ae_engine::build_mega() {
     g.sere_vram = d_sere_vram;
     g.sere_cold = sere_cold;
     g.moe_budget = moe_budget;
+    g.n_norm = n_norm;
     g.qsa_on = qsa_on ? 1 : 0;
     g.idx_scores = qsa_scores;
     g.idx_hist = qsa_hist;
@@ -3057,7 +3076,7 @@ int ae_engine::batch(const int * toks, int n, int n_out, bool keep_overlay, bool
         bk::hc_mix(st, b_xn, b_gate, b_xm, n, E, hc);
         G(l.router, b_xm, E, b_rl, ldli, n);
         P(4);
-        bk::topk(st, b_rl, ldli, n_expert, n_used, b_ids, b_w, counts + (size_t) il * n_expert, n);
+        bk::topk(st, b_rl, ldli, n_expert, n_used, n_norm, b_ids, b_w, counts + (size_t) il * n_expert, n);
         if (wstat_on) wstat_add(il, n);
         bk::group(st, b_ids, n * n_used, n_expert, m_cnt, m_off, m_list);
         P(5);
@@ -3344,9 +3363,9 @@ int ae_pci_bus_id(ae_engine *, char * buf, int n) {
     if (hipDeviceGetPCIBusId(buf, n, 0) != hipSuccess) { if (n > 0) buf[0] = 0; return -1; }
     return 0;
 }
-void ae_info(ae_engine * e, double * out) {  // dense GiB, bank GiB, cold GiB, hot experts, cold experts
+void ae_info(ae_engine * e, double * out) {  // dense GiB, bank GiB, cold GiB, hot experts, cold experts, experts used per token
     out[0] = e->dev_bytes / 1073741824.0; out[1] = e->bank_bytes / 1073741824.0; out[2] = e->cold_bytes / 1073741824.0;
-    out[3] = e->n_hot; out[4] = e->n_cold;
+    out[3] = e->n_hot; out[4] = e->n_cold; out[5] = e->n_used;
 }
 
 }  // extern "C"

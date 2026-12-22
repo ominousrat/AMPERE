@@ -78,7 +78,7 @@ void attn_split_mode(int m);
 void attn_group_mode(int m);
 
 // MoE routing per token: ids[t][k], w[t][0..k) normalised softmax of the selected, w[t][k] = sigmoid(shared gate)
-void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int * ids, float * w, unsigned * counts, int n);
+void topk(hipStream_t st, const float * logits, int ld, int ne, int k, int kn, int * ids, float * w, unsigned * counts, int n);
 // expert -> list of (token * k + slot) entries; cnt/off sized n_expert (+1)
 void group(hipStream_t st, const int * ids, int n_ent, int n_expert, int * cnt, int * off, int * list);
 // act[i][j] = silu(gu[i][j]) * gu[i][nff + j]

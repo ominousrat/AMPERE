@@ -399,6 +399,45 @@ class TestNemoChonk(unittest.TestCase):
         self.assertAlmostEqual(gguf_sizes(m)["all_experts"] / 2**30, 44.62, delta=0.01)   # both shards counted
 
 
+class TestExpertsPerToken(unittest.TestCase):
+    """--experts-per-token N: checked against the model file, then handed to the native engine or to our llama.cpp patch."""
+    _gguf = TestPrune._gguf
+
+    def _plan(self, *args):
+        import os, subprocess, sys
+        r = subprocess.run([sys.executable, "-m", "ampere", "plan", *args], capture_output=True, text=True, cwd=os.path.join(os.path.dirname(__file__), ".."))
+        return r.returncode, r.stdout + r.stderr
+
+    def test_the_models_own_number_and_the_range(self):
+        from ampere.profiles.registry import experts_per_token, check_experts_per_token
+        dense = {"general.architecture": "llama", "llama.block_count": 2}
+        self.assertEqual([experts_per_token(kv) for kv in (QWEN, NEMO_KV, dense)], [8, 10, 0])
+        self.assertEqual(experts_per_token({**NEMO_KV, "nemochonk.expert_used_count": [0, 10, 6]}), 10)   # per layer
+        for n in (1, 8): self.assertEqual(check_experts_per_token(QWEN, n), 8)
+        for kv, n, text in ((QWEN, 0, "1 to 8"), (QWEN, 9, "1 to 8"), (NEMO_KV, 11, "1 to 10"), (dense, 2, "has none")):
+            with self.assertRaisesRegex(ValueError, text): check_experts_per_token(kv, n)
+
+    def test_plan_on_the_native_engine(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            m = os.path.join(d, "m.gguf")
+            self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256), ("qwen4exp.expert_used_count", 4, 8), ("qwen4exp.block_count", 4, 41)])
+            code, out = self._plan(m, "--experts-per-token", "6"); self.assertEqual(code, 0, out); self.assertIn("6 of 8 experts per token (lossy)", out)
+            for args in ((), ("--experts-per-token", "8")):   # the default and the model's own number are the same thing
+                code, out = self._plan(m, *args); self.assertEqual(code, 0, out); self.assertNotIn("lossy", out)
+            for n in ("0", "9"):
+                code, out = self._plan(m, "--experts-per-token", n); self.assertEqual(code, 1); self.assertIn("choose 1 to 8", out)
+            self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256), ("qwen4exp.expert_used_count", 9, [8] * 80)])
+            from ampere.profiles.registry import experts_per_token, read_gguf_kv
+            self.assertEqual(experts_per_token(read_gguf_kv(m)), 8)   # a long per-layer list is not summarised away
+
+    @unittest.skipUnless(__import__("os").path.exists(IQ4), "model not present")
+    def test_plan_on_llama_cpp(self):
+        code, out = self._plan(IQ4, "--backend", "vulkan", "--experts-per-token", "6")
+        self.assertEqual(code, 0, out); self.assertIn("'LLAMA_AMPERE_MOE_EXPERTS': '6'", out); self.assertIn("experts per token: 6 of 8 (lossy)", out)
+        self.assertNotIn("LLAMA_AMPERE_MOE_EXPERTS", self._plan(IQ4, "--backend", "vulkan")[1])
+
+
 Q35_DIR = "/home/rat/models/Qwen3.5-0.8B-Q4_K_M"
 Q35_KV = {"general.architecture": "qwen35", "qwen35.block_count": 24}
 
