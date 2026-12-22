@@ -687,7 +687,7 @@ def make_handler(M: Model):
                 fin = "tool_calls" if calls else r.finish_reason if r.finish_reason in ("stop", "length") else "stop"
                 return self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": M.name,
                                         "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
-                                        "usage": {"prompt_tokens": len(ids), "completion_tokens": r.predicted_n, "total_tokens": len(ids) + r.predicted_n},
+                                        "usage": r.usage(cache),
                                         "timings": r.timings()})
             self._stream_head()
             sp = StreamSplitter(thinking)
@@ -724,7 +724,7 @@ def make_handler(M: Model):
             for i, c in enumerate(calls):
                 chunk({"tool_calls": [dict(c, index=i)]}, timings=r.timings())
             fin = "tool_calls" if calls else r.finish_reason
-            usage = {"prompt_tokens": len(ids), "completion_tokens": r.predicted_n, "total_tokens": len(ids) + r.predicted_n}
+            usage = r.usage(cache)
             chunk({}, fin, {"timings": r.timings(), "usage": usage})
             self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
 
@@ -749,7 +749,7 @@ def make_handler(M: Model):
                                             "tokens_cached": r.cached})
                 return self._json(200, {"id": cid, "object": "text_completion", "created": created, "model": M.name,
                                         "choices": [{"index": 0, "text": r.text, "finish_reason": r.finish_reason, "logprobs": None}],
-                                        "usage": {"prompt_tokens": len(ids), "completion_tokens": r.predicted_n, "total_tokens": len(ids) + r.predicted_n},
+                                        "usage": r.usage(cache),
                                         "timings": r.timings()})
             self._stream_head()
 

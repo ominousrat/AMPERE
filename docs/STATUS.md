@@ -21,6 +21,11 @@ Owner report: `Qwen4-35B-A3B-GSQ-RCO-TH-IQ3_S` did not start. Host code only, no
   tools; they now use Vulkan (`AMPERE_BACKEND` overrides) and refuse to start next to a running server. Speed and quality with the new matrix not measured.
 - **The reserve is still not kept** (known, see below): about 0.25 GiB of VRAM free instead of 1.2 with these options.
 
+## Prompt cache shown in clients (2026-12-22)
+
+Owner report: cache read / write looked unused. The cache worked (a 44,506-token prompt answered in 0.8 s in the owner's `pi` session), but the API only reported it in `timings.cache_n`.
+`usage.prompt_tokens_details` now has `cached_tokens` (read) and `cache_write_tokens` (computed now and kept). Unit test over HTTP; not yet seen in `pi` itself.
+
 ## DFlash2 acceptance (2026-12-22, [ADR-0012](decisions/ADR-0012-draft-size-and-vocabulary.md))
 
 Owner request. Two host-code changes, lossless, built and installed: the draft size is weighed against the average speed, and the draft head scores 98,304 tokens instead of 65,536.

@@ -39,6 +39,13 @@ class Result:
                 "predicted_per_second": 1000.0 * self.predicted_n / self.predicted_ms if self.predicted_ms > 0 else 0.0,
                 "draft_n": self.draft_n, "draft_n_accepted": self.draft_n_accepted, "cache_n": self.cached}
 
+    def usage(self, cache=True):
+        """the API's usage object. OpenAI's prompt_tokens includes the cached ones; cache_write_tokens (OpenRouter's name, read by agents such as
+        pi) are the prompt tokens computed now, which the slot keeps for the next request"""
+        n = self.cached + self.prompt_n
+        return {"prompt_tokens": n, "completion_tokens": self.predicted_n, "total_tokens": n + self.predicted_n,
+                "prompt_tokens_details": {"cached_tokens": self.cached, "cache_write_tokens": self.prompt_n if cache else 0}}
+
 
 class GenSession:
     """One in-flight generation on a Generator slot. step() advances one quantum and returns True while more work remains."""

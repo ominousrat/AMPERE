@@ -640,6 +640,30 @@ class TestMultiUserScheduler(unittest.TestCase):
         self.assertEqual(set(callers[1:]), {"ae-sched"})
         self.assertEqual({s["expert_cache_hit_rate"] for s in seen}, {0.75})
 
+    def test_http_usage_reports_the_prompt_cache(self):
+        # agents (pi, OpenAI clients) read usage.prompt_tokens_details, not our timings.cache_n
+        import json, threading, types, urllib.request
+        from http.server import ThreadingHTTPServer
+        from ampere.native.server import make_handler
+        eng, gens, lock, stopping, sched = self._make_sched(n_slots=1, delay=0.0)
+        M = types.SimpleNamespace(eng=eng, sched=sched, lock=lock, name="m", requests=0, n_slots=1, last={}, tok=gens[0].tok,
+                                  params=lambda body: SamplingParams(temperature=0))
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(M))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        def ask(ids, **kw):
+            r = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/completions",
+                                       json.dumps({"prompt": ids, "max_tokens": 1, **kw}).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=5) as f: return json.load(f)["usage"]
+        try:
+            first, second, off = ask([1, 2, 3, 4, 5]), ask([1, 2, 3, 4, 5, 6, 7, 8]), ask([1, 2, 3, 4, 5, 6, 7, 8, 9], cache_prompt=False)
+        finally:
+            sched.stop(timeout=5.0); httpd.shutdown(); httpd.server_close()
+        self.assertEqual(first["prompt_tokens_details"], {"cached_tokens": 0, "cache_write_tokens": 5})
+        d = second["prompt_tokens_details"]
+        self.assertGreater(d["cached_tokens"], 0); self.assertEqual(d["cached_tokens"] + d["cache_write_tokens"], 8)
+        self.assertEqual((second["prompt_tokens"], second["total_tokens"]), (8, 9))
+        self.assertEqual(off["prompt_tokens_details"], {"cached_tokens": 0, "cache_write_tokens": 0})
+
     def test_cancel_one_user_keeps_other_alive(self):
         import threading
         eng, gens, lock, stopping, sched = self._make_sched(n_slots=2, delay=0.002)
