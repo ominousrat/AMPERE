@@ -395,6 +395,28 @@ class TestNemoChonk(unittest.TestCase):
         self.assertEqual(make_plan(self.P, HW, UserConfig(mtp=False, experts_mode="ram"), "m").placement["experts"], "ram")
         self.assertEqual(make_plan(load_profiles()["qwen4_35b_a3b"], HW, UserConfig(), "m").placement["experts"], "ram")   # unchanged
 
+    def test_big_ubatch_reserves_its_compute_buffer(self):
+        # measured: -ub 4096 needs 2.85 GiB more than -ub 512 (262k-token logits), the general estimate was 1.6
+        mib = lambda ub: make_plan(self.P, HW, UserConfig(mtp=False, ubatch=ub), "m").cache_mib
+        self.assertGreaterEqual(mib(512) - mib(4096), 2.85 * 1024 - 256)
+
+    def test_backend_and_options_without_backend(self):
+        from types import SimpleNamespace as NS
+        from ampere.cli import pick_backend, fit_options
+        self.assertEqual(pick_backend(NEMO_KV, HW), "native")
+        self.assertEqual(pick_backend({"general.architecture": "llama"}, HW), "vulkan")
+        self.assertEqual(pick_backend({"general.architecture": "qwen4exp"}, HW), "native")
+        opts = dict(backend="vulkan", dflash2="auto", dflash2_n_max=7, effort="off", wide_verify=32, learn=True, prompt_ckpts=None, requant="auto")
+        o = NS(**opts); notes = " ".join(fit_options(o, self.P))
+        self.assertEqual((o.dflash2, o.effort), (None, "low"))
+        for flag in ("--dflash2", "--effort off", "--wide-verify", "--learn"): self.assertIn(flag, notes)
+        o = NS(**{**opts, "backend": "native", "requant": "off"}, kv_type_k="q8_0", kv_type_v="q4_0"); notes = " ".join(fit_options(o, self.P))
+        self.assertEqual(o.wide_verify, 16); self.assertIn("--wide-verify 32", notes)
+        self.assertEqual((o.dflash2, o.effort, o.kv_type_k, o.kv_type_v, o.requant), (None, "low", None, None, "off"))
+        self.assertIn("--kv-type", notes); self.assertNotIn("--requant", notes); self.assertNotIn("--learn", notes)
+        q = NS(**{**opts, "backend": "native"})   # Qwen4 on the native engine: nothing changes
+        self.assertEqual(fit_options(q, load_profiles()["qwen4_35b_a3b"]), []); self.assertEqual((q.dflash2, q.effort), ("auto", "off"))
+
     @unittest.skipUnless(__import__("os").path.isdir("/home/rat/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL"), "NemoChonk not present")
     def test_real_file(self):
         from ampere.splits import model_in_dir

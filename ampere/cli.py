@@ -3,16 +3,45 @@ import argparse, json, os, shlex, subprocess, sys
 from ampere.hw.detect import detect, physical_cores
 from ampere.splits import resolve_split, model_in_dir
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check, check_experts_per_token
-from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_run_backend, default_ctx, DEVICES
+from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_run_backend, default_ctx, DEVICES
+
+def pick_backend(kv, hw=None):
+    """The backend when --backend is not given: native on an AMD dGPU for the models it runs, else llama.cpp for this GPU."""
+    from ampere.native.__main__ import SUPPORTED_ARCH
+    hw = hw or detect()
+    b = default_run_backend(hw)
+    if b == "native" and kv.get("general.architecture") not in SUPPORTED_ARCH:
+        return default_backend(hw)
+    return b
+
+def fit_options(o, prof):
+    """Options this model or backend cannot use: changes o where the run can go on without them, returns the notes to print."""
+    notes = []
+    if o.dflash2 == "auto" and not prof.get("dflash2", {}).get("supported"):
+        notes.append("--dflash2 ignored: there is no DFlash2 draft for this model"); o.dflash2 = None; o.dflash2_n_max = 0
+    levels = prof.get("thinking", {}).get("reasoning_effort")
+    if o.effort == "off" and levels and "off" not in levels:
+        o.effort = "low" if "low" in levels else levels[-1]
+        notes.append(f"--effort off: this model cannot switch thinking off, using its lowest level, {o.effort!r}")
+    if o.backend != "native":
+        native_only = {"--wide-verify": o.wide_verify is not None, "--learn": o.learn, "--prompt-ckpts": o.prompt_ckpts is not None, "--requant": o.requant != "auto"}
+        ignored = [k for k, v in native_only.items() if v]
+        if ignored: notes.append("only in the native engine, ignored: " + ", ".join(ignored))
+    elif prof["match"].get("architecture") == "nemochonk":   # its own engine (engine/src/nemo.hip), without these
+        if (o.kv_type_k or "f16") != "f16" or (o.kv_type_v or "f16") != "f16":
+            notes.append("--kv-type-k/-v ignored: the 8 attention layers keep an f16 KV cache (10 MiB per 1024 tokens)"); o.kv_type_k = o.kv_type_v = None
+        if (o.wide_verify or 0) > 16: notes.append(f"--wide-verify {o.wide_verify}: this model's engine verifies at most 16 tokens in one pass, using 16"); o.wide_verify = 16
+    return notes
 
 def run_native(o, prof, kv, experts=None):
     """plan/run on the native engine (engine/, no llama.cpp); experts: "6 instead of 8 (lossy)" with --experts-per-token 6"""
     from ampere.native.__main__ import SUPPORTED_ARCH, main as native_main
     from ampere.native.draft import DFLASH2_N_MAX
+    from ampere.native.engine import LIB, LIBS, ROOT
     arch = kv.get("general.architecture")
     if arch not in SUPPORTED_ARCH:
         print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
-              f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. The legacy llama.cpp path still runs it: --backend vulkan", file=sys.stderr)
+              f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. Leave out --backend native to run it with llama.cpp", file=sys.stderr)
         return 1
     pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth,
                "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
@@ -42,7 +71,7 @@ def run_native(o, prof, kv, experts=None):
     ignored = [k for k, v in pending.items() if v]
     reserve = 2.5 if o.vram_reserve is None else o.vram_reserve
     ctx = o.ctx or 32768
-    print(f"profile: {prof['identity']['display']}  engine: native (engine/build/libampere_engine.so)")
+    print(f"profile: {prof['identity']['display']}  engine: native ({os.path.relpath(LIBS.get(arch, LIB), ROOT)})")
     print(f"ctx {ctx}, VRAM reserve {reserve} GiB, listen {o.host}:{o.port}" + (f", {users} users" if users > 1 else "") + (f", effort {o.effort}" if o.effort else "")
           + (f", KV K {kv_k} / V {kv_v}" if kv_k else "") + (f", ubatch {o.ubatch}" if o.ubatch else "") + (f", experts per token {experts}" if experts else "")
           + (f", DFlash2 n_max {n_max}" if draft else "") + (f", temp {o.temp}" if o.temp is not None else "")
@@ -84,10 +113,11 @@ def main():
         return quantize_main(sys.argv[2:])
     a = argparse.ArgumentParser(prog="ampere"); sub = a.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("profile"); pl.add_argument("action", choices=["list", "check"]); pl.add_argument("gguf", nargs="?")
+    b = sub.add_parser("backend", help="for ampere.sh: the backend `run` picks for this model, and the build script of its native engine"); b.add_argument("gguf")
     for n in ("plan", "run"):
         s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default=None, choices=["native", "vulkan", "cuda", "hip", "cpu"],
                                                        help="native: the ground-up HIP engine, no llama.cpp; vulkan|cuda|hip|cpu: the legacy llama.cpp path. "
-                                                            "Default: native on an AMD dGPU, cuda on NVIDIA, vulkan on an APU")
+                                                            "Default: native on an AMD dGPU for models it runs (Qwen4, NemoChonk), cuda on NVIDIA, vulkan on an APU or other models")
         s.add_argument("--vram-reserve", type=float, default=None, help="GiB; default 2.5, 0.5 on cards up to 8 GiB")
         s.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"],
                        help="where the n-gram table lives: vram (GPU memory), ram (resident), ssd (read from the file on demand); auto = profile default (ssd)")
@@ -143,18 +173,23 @@ def main():
         for i, p in load_profiles().items(): print(f"{i:20s} {p['identity']['tier']:10s} {p['identity']['display']}")
         return 0
     if o.gguf and os.path.isdir(o.gguf): o.gguf = model_in_dir(o.gguf)
+    if o.cmd == "backend": kv = read_gguf_kv(o.gguf); print(pick_backend(kv), "build_nemo" if kv.get("general.architecture") == "nemochonk" else "build"); return 0
     if o.cmd != "profile": o.gguf = resolve_split(o.gguf)
     kv = read_gguf_kv(o.gguf); prof = resolve(kv)
     if o.cmd == "profile":
         bad = check(prof, kv); print(f"matched: {prof['identity']['display']} ({prof['identity']['tier']})")
         print("OK: profile assertions match the file" if not bad else "MISMATCH:\n  " + "\n  ".join(bad)); return 1 if bad else 0
+    hw = detect()
+    if o.backend is None:
+        o.backend = pick_backend(kv, hw)
+        if default_run_backend(hw) == "native" and o.backend != "native":
+            print(f"the native engine does not run {kv.get('general.architecture')!r} models yet: using llama.cpp ({o.backend})")
+    for note in fit_options(o, prof): print("NOTE:", note)
     experts = None   # set if N is not the model's own number
     if o.experts_per_token is not None:
         try: own = check_experts_per_token(kv, o.experts_per_token)
         except ValueError as e: print(f"ampere: {e}", file=sys.stderr); return 1
         if o.experts_per_token != own: experts = f"{o.experts_per_token} instead of {own}" + (" (lossy)" if o.experts_per_token < own else "")
-    hw = detect()
-    o.backend = o.backend or default_run_backend(hw)
     if o.backend == "native":
         return run_native(o, prof, kv, experts)
     if o.dflash2:
@@ -217,4 +252,6 @@ def main():
     if o.cmd == "run":
         if "LLAMA_MOE_CACHE_DUMP" in plan.env: os.makedirs(os.path.dirname(plan.env["LLAMA_MOE_CACHE_DUMP"]), exist_ok=True)
         sys.stdout.flush(); os.execvpe(cmd[0], cmd, dict(os.environ, **plan.env))
-sys.exit(main())
+
+if __name__ == "__main__":
+    sys.exit(main())

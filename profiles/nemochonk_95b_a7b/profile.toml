@@ -4,6 +4,7 @@ schema_version = 1
 #   (10 used, 1 shared) in 28 MoE layers with a 768-wide latent, dense FFN in layers 0, 1, 38, 39; vocab 262144; no MTP block.
 #   49.70 GiB = routed experts 44.62 + the rest 4.28 + token_embd 0.80.
 # Pin 4066b9d has no nemochonk: patch 0002 carries a backport of upstream 80ca635 ("model : add Mistral NemoChonk Nano and Flash support").
+# Runs on its own native engine (ADR-0013); [placement], [memory] and [prefill] below are for llama.cpp.
 # The experts are larger than this machine's RAM (30 GiB), so they stay in the file: hot ones in the VRAM expert cache, the rest read through
 # the page cache and, when evicted, from the SSD. GPU mode would have to pin ~38 GiB and is never used.
 [identity]
@@ -44,3 +45,5 @@ slot_extra_mib = 64
 
 [prefill]
 ubatch_default = 512
+# extra VRAM over -ub 512: the compute buffer is 1160 / 2488 / 4080 MiB at 512 / 2048 / 4096 (Vulkan, ctx 131072, 2026-12-22); 1024 interpolated
+ubatch_extra_gib = { "1024" = 0.5, "2048" = 1.35, "4096" = 2.9 }

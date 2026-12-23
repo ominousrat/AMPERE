@@ -2,6 +2,7 @@
 
 The pre-tokenizer reproduces the Qwen 3.5 / Qwen 4 split regex by hand (Python's `re` has no \\p{L}):
     (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+
+and the one of Mistral's tekken-num3 (NemoChonk, pretokenize_tekken).
 Merges are applied with ignore_merges semantics (a word that is itself a vocab entry is one token), as the
 Qwen tokenizer.json specifies. Checked against the reference tokenizer: tests/test_native.py.
 """
@@ -97,6 +98,53 @@ def pretokenize(text):
     return out
 
 
+def pretokenize_tekken(text):
+    """tekken-num3: words split at lower -> UPPER case, digits in groups of three from the right, '/' joins the symbols before it:
+    [^\\r\\n\\p{L}\\p{N}]?U*W+ | [^\\r\\n\\p{L}\\p{N}]?U+W* | \\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N})) | ' '?[^\\s\\p{L}\\p{N}]+[\\r\\n/]* | \\s*[\\r\\n]+ | \\s+(?!\\S) | \\s+
+    U: letters and marks but a-z, W: letters and marks but A-Z (both hold every letter outside ASCII)"""
+    out = []; n = len(text); i = 0; cls = _cls
+
+    def word(s):   # end of U*W+ at s, else the end of U+ negated (no W follows and the run is all A-Z), else 0
+        j = s
+        while j < n and cls(text[j]) in "LM" and not "a" <= text[j] <= "z":
+            j += 1
+        for k in range(j, s - 1, -1):   # the regex backtracks U* until a W can follow
+            if k < n and cls(text[k]) in "LM" and not "A" <= text[k] <= "Z":
+                while k < n and cls(text[k]) in "LM" and not "A" <= text[k] <= "Z":
+                    k += 1
+                return k
+        return -j if j > s else 0
+    while i < n:
+        c = text[i]; k = cls(c)
+        a = word(i + 1) if c not in "\r\n" and k not in "LN" else 0
+        b = word(i) if a <= 0 and k in "LM" else 0
+        j = a if a > 0 else b if b > 0 else -a or -b
+        if j:
+            out.append(text[i:j]); i = j; continue
+        if k == "N":
+            j = i
+            while j < n and cls(text[j]) == "N":
+                j += 1
+            q = i + ((j - i) % 3 or 3)
+            while i < j:
+                out.append(text[i:q]); i = q; q += 3
+            continue
+        j = i + 1 if c == " " and i + 1 < n and cls(text[i + 1]) in "OM" else i
+        if cls(text[j]) in "OM":
+            while j < n and cls(text[j]) in "OM":
+                j += 1
+            while j < n and text[j] in "\r\n/":
+                j += 1
+            out.append(text[i:j]); i = j; continue
+        j = i
+        while j < n and cls(text[j]) == "S":
+            j += 1
+        nl = max(text.rfind("\n", i, j), text.rfind("\r", i, j))
+        j = nl + 1 if nl >= 0 else j if j == n or j - i == 1 else j - 1
+        out.append(text[i:j]); i = j
+    return out
+
+
 class Tokenizer:
     def __init__(self, kv):
         if kv.get("tokenizer.ggml.model") != "gpt2":
@@ -116,6 +164,7 @@ class Tokenizer:
         for t in self.specials:
             self._first.setdefault(t[0], []).append(t)
         self.pre = kv.get("tokenizer.ggml.pre", "")
+        self._split = pretokenize_tekken if self.pre.startswith("tekken") else pretokenize
         self._cache = {}
         # token id -> bytes (control / user-defined tokens decode to their text)
         self._bytes = [None] * len(self.tokens)
@@ -159,7 +208,7 @@ class Tokenizer:
         return ids
 
     def _encode_plain(self, text, out):
-        for w in pretokenize(text):
+        for w in self._split(text):
             out.extend(self._bpe("".join(_B2U[b] for b in w.encode("utf-8"))))
 
     def encode(self, text, special=True, add_bos=None):

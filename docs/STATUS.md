@@ -2,7 +2,7 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-26 (`ampere run` works again on the NVIDIA laptop; before that, GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
+**Last updated:** 2026-12-26 (`ampere run` works again on the NVIDIA laptop; before that, native NemoChonk engine, ADR-0013; before that, GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
 
 ## `ampere run` on the NVIDIA laptop (2026-12-26)
@@ -19,6 +19,18 @@ Owner report: on the laptop `./ampere.sh run ... --dflash2` stopped with "the na
 
 - **RAM is tight** (16 GB): the experts (11.3 GiB) are read through the page cache. Beside the desktop apps, 6 GiB went to zram and one 250-token reply read 1.35 GiB from the SSD. The first replies after a start are slower still (1.6 to 6 t/s).
 - **Not run** on the RX 9060 XT. Its default is unchanged.
+
+## NemoChonk on its own native engine (2026-12-22, [ADR-0013](decisions/ADR-0013-native-nemochonk-engine.md))
+
+Owner request: a custom kernel for NemoChonk, set up like Qwen4. `./ampere.sh run` now uses it without `--backend`; `--backend vulkan` still runs llama.cpp.
+- **Owner's command, ctx 131072, 8 of 10 experts** `[verified 2026-12-22]`: answers 23 to 37 t/s (Vulkan 5 to 6), a 5,147-token prompt at 357 t/s (Vulkan 115, similar prompt), up in 14 s.
+  VRAM peak 14.39 GiB.
+- **Lossy by default:** dense weights Q5_K (KL 0.011 against the file's; `--requant off` 0.002). With the owner's 8 experts 0.026 in total.
+- **First start** converts the dense weights (about 26 s, 2.7 GB in `~/.cache/ampere`).
+- **Checks:** `engine/build_nemo.sh emu` (kernels on the CPU), `engine/build_nemo.sh test` + `engine/build/nemo_test` (GPU), `tools/check_nemo.py` (real model).
+- **Options left out with a note:** `--dflash2` (no draft), KV types (always f16), `--effort off` (becomes `low`), `--wide-verify` above 16.
+- **Vulkan estimate corrected:** compute buffer 1160 / 2488 / 4080 MiB at `--ubatch` 512 / 2048 / 4096. Other models the native engine does not run start on llama.cpp by themselves.
+- **Open:** several users through the server not tested.
 
 ## Long re-reads of the prompt in `pi` (2026-12-22)
 

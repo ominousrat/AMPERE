@@ -3,7 +3,7 @@
 AMPERE is a local inference engine for large MoE models, tuned for **Qwen4-35B-A3B** on a 16 GB AMD **RX 9060 XT**.
 
 It has two execution paths:
-- **Native HIP engine (`--backend native`, default on an AMD dGPU):** custom ground-up RDNA4 megakernel in [`engine/`](engine/) with an OpenAI-compatible Python server in [`ampere/native/`](ampere/native/). No llama.cpp at runtime.
+- **Native HIP engine (`--backend native`, default on an AMD dGPU for Qwen4-35B-A3B and NemoChonk):** custom ground-up RDNA4 megakernel in [`engine/`](engine/) with an OpenAI-compatible Python server in [`ampere/native/`](ampere/native/). No llama.cpp at runtime. NemoChonk-Nano-95B-A7B has its own native engine too ([ADR-0013](docs/decisions/ADR-0013-native-nemochonk-engine.md)).
 - **Patched llama.cpp backends (`--backend vulkan|cuda|hip|cpu`):** GPU-resident expert cache on AMD Vulkan, unified-memory mode on AMD APUs (Strix Halo), and CUDA on NVIDIA GPUs, plus support for other models.
 
 ## Headline Performance (RX 9060 XT, 16 GB)
@@ -56,6 +56,18 @@ Full Vulkan baseline details are in [docs/research/bench-phase2-baseline.md](doc
 - **Matrix-core decode attention** (`v_wmma_f32_16x16x16_f16`): from 1,024 cached positions the megakernel's attention runs on the WMMA units ([ADR-0006](docs/decisions/ADR-0006-decode-attention-on-matrix-cores.md)).
 - **Opt-in SERE + MoE-Spec** (`AE_SERE_COLD=1|2`, `AE_MOE_BUDGET=B`, off by default): functional expert sketching reroutes cold PCIe misses and caps unique routed experts per layer during `decode8`.
 - **Overlapped DFlash2 drafting & adaptive expert cache:** deferred cache bookkeeping and anchor PLE gather overlap with `draft_kernel`; hot experts live in VRAM and cold misses promote between steps.
+
+### NemoChonk-Nano-95B-A7B (native engine)
+
+49.7 GiB, more than VRAM and RAM together: the experts used most stay in VRAM and pinned RAM, the rest is read from the model file.
+
+```bash
+./ampere.sh run /path/to/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --ubatch 4096 --vram-reserve 1.2 --ctx 131072 --temp 0 --experts-per-token 8
+```
+
+Measured `2026-12-22` with `--experts-per-token 8`: answers 23 to 37 t/s (llama.cpp Vulkan 5 to 6), a 5k-token prompt at 357 t/s (Vulkan 115). The first start converts the dense weights
+(about 26 s, 2.7 GB in `~/.cache/ampere`). 8 instead of the model's 10 experts is lossy; quality numbers are in [ADR-0013](docs/decisions/ADR-0013-native-nemochonk-engine.md).
 
 ## Quick Start
 
@@ -130,7 +142,7 @@ Patch 0002's multi-user switches (`LLAMA_AMPERE_SPEC_TOKENS=8`, `LLAMA_VK_MMV_ID
 ## CLI Options & Native Env Switches
 
 Common `ampere run` flags:
-- `--backend native|vulkan|cuda|hip|cpu` — default by GPU: `native` on an AMD dGPU, `cuda` on NVIDIA, `vulkan` on an AMD APU. The native engine runs only Qwen4; on an AMD dGPU other models need `--backend vulkan`.
+- `--backend native|vulkan|cuda|hip|cpu` — default by GPU and model: `native` on an AMD dGPU for models it runs (Qwen4-35B-A3B, NemoChonk), `cuda` on NVIDIA, `vulkan` on an AMD APU or for models the native engine does not run. Options that model or backend cannot use are named and left out.
 - `--ctx N` — context length per user slot (default `32768`; `16384` on ≤8 GiB cards).
 - `--vram-reserve GiB` — VRAM left free for the desktop (default `2.5`; `0.5` on ≤8 GiB cards). Use `1.5` on a multi-monitor desktop running Electron/browser apps.
 - `--users N` — concurrent conversations (default `1`; up to `16` on native).
@@ -139,14 +151,14 @@ Common `ampere run` flags:
 - `--experts-per-token N` — MoE models: run the best `N` experts per token, `1` to `16` (default: the model's own number, `8` for Qwen4, `10` for NemoChonk). More = slower for little gain: Qwen4 with `10` / `12` / `16` answers 5 / 11 / 20% slower on the native engine, perplexity -3.0 / -2.9 / -0.4% ([ADR-0010](docs/decisions/ADR-0010-more-experts-per-token.md)). Fewer = faster, lossy. Qwen4 with `7` / `6` / `5` / `4`: perplexity +0.5 / +1.5 / +4 / +10%, answers +1 / +4.5 / +7 / +8% faster on the native engine (prompts +5 / +8 / +11 / +15%), +5 / +9 / +14 / +20% on llama.cpp. NemoChonk with `6`: 10–11 t/s instead of 2–7, quality not measured ([ADR-0009](docs/decisions/ADR-0009-experts-per-token.md)).
 - `--dflash2 [DRAFT_GGUF]` / `--dflash2-n-max N` — DFlash2 speculative decoding (native supports `1..7`, default `7`; `4..7` automatically activates `decode8` + `DDTree` + `TreeWY`). `3` is 1–2% faster on prose and slower on code.
 - `--spec-ngram off|ngram-simple|ngram-mod|ngram-map-k` — prompt-lookup self-speculation (uses online $O(1)$ `SamDraft` suffix automaton in native; combine with `--dflash2` for code edits).
-- `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off).
+- `--wide-verify N` — native: verify n-gram/SAM drafts of up to `N` tokens in one batched pass (default `32`; `0` = off; NemoChonk: default `8`, at most `16`).
 - `--loop-guard on|off` — native: when an agent sends the same reply again and gets the same result, the server adds a short note to the last message so the model tries something else (default `on`; the log says when it happens).
 - `--mmproj auto|off|FILE` — image input: `auto` (default) uses the vision file from `./ampere.sh vision` if it is there.
 - `--image-max-tokens N` — largest size of a picture in tokens (default `1024`, about 1 megapixel); larger pictures are scaled down.
 - `--prompt-ckpts N` — native: prompt-cache checkpoints per conversation (~63 MiB RAM each, default `4`).
 - `--learn` — native: record which experts your prompts use and save them at exit; later starts fill the VRAM expert bank by them.
 - `--temp T`, `--top-k K`, `--top-p P` — default sampling (requests can override). `--temp 0` = greedy, which gets the most out of drafts.
-- `--requant auto|off|q5_K|q4_K` — native load-time dense/lm_head requantization.
+- `--requant auto|off|q5_K|q4_K` — native load-time dense/lm_head requantization. NemoChonk: `auto` = `q5_K` (KL 0.011 from the file's weights, `off` 0.002).
 - `--effort off|low|high|xhigh` — default reasoning effort (`off` disables `<think>`).
 - `--host ADDR` / `--port N` — default `0.0.0.0:8080`.
 
@@ -216,7 +228,7 @@ Legacy llama.cpp-only flags: `--ngram vram|ram|ssd`, `--experts vram|ram|ssd`, `
 
 | Path | What |
 |---|---|
-| [`engine/`](engine/) | Native RDNA4 HIP engine (`mega.hip`, `mega8.hip`, `batch.hip`, `wmma_q8.hpp`, `mattn.hpp`, `engine.hip`, `hostquant.hpp`) |
+| [`engine/`](engine/) | Native RDNA4 HIP engine (`mega.hip`, `mega8.hip`, `batch.hip`, `wmma_q8.hpp`, `mattn.hpp`, `engine.hip`, `hostquant.hpp`); NemoChonk: `nemo.hip`, `nemo_kernels.hip` |
 | [`ampere/native/`](ampere/native/) | Native engine Python bindings, tokenizer, sampler, scheduler, OpenAI-compatible HTTP server + web UI |
 | `ampere/` | Control plane: hardware detection, model profiles, memory planner, CLI, benchmarks |
 | `profiles/` | Model profiles (`qwen4_35b_a3b`, `muse_glimmer_30b`, `qwen35_0_8b`, `nemochonk_95b_a7b`, `generic`) |

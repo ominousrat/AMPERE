@@ -82,6 +82,48 @@ class TestReplyParsing(unittest.TestCase):
         self.assertTrue(sp.tool.startswith("<tool_call>"))
 
 
+class TestMistralFormat(unittest.TestCase):
+    """NemoChonk: its pre-tokenizer and its reply format"""
+    MODEL = "/home/rat/models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+
+    def test_pretokenizer(self):
+        from ampere.native.tokenizer import pretokenize_tekken as f
+        self.assertEqual(f("HelloWorld XMLHttp"), ["Hello", "World", " XMLHttp"])
+        self.assertEqual(f("1234567 12"), ["1", "234", "567", " ", "12"])
+        self.assertEqual(f("a/b //x\n"), ["a", "/b", " //", "x", "\n"])
+        self.assertEqual(f("  a\n\n  b"), [" ", " a", "\n\n", " ", " b"])
+        for t in ("", " ", "\u00c9AB \u00e9x", "x\u0301! \u0301", "a\r\n\t b  "):
+            self.assertEqual("".join(f(t)), t)
+
+    @unittest.skipUnless(os.path.exists(MODEL), "NemoChonk not present")
+    def test_ids_match_llama_cpp(self):   # ids from llama-server's /tokenize, 2026-12-22
+        from ampere.native.gguf_meta import read_kv
+        from ampere.native.tokenizer import Tokenizer
+        t = Tokenizer(read_kv(self.MODEL))
+        for text, ids in (("a/b/c //comment\n/* x */\n\n  }\n}\n", [1097, 7102, 5554, 1923, 21759, 1010, 9759, 1875, 15004, 1032, 1865, 1869]),
+                          ("  leading\n\n\n   indented\t\ttabs \r\n crlf\r\n\r\nend   ", [1032, 15784, 2733, 1256, 2648, 59215, 1009, 1009, 92463, 1032, 1013, 1010, 3529, 24407, 1013, 1010, 1013, 1010, 1459, 1284]),
+                          ("\u00bc \u00b2 \u2167 \u0663\u0664\u0665 12345678901", [3555, 1032, 2983, 1032, 54106, 1167, 1032, 11081, 141839, 1032, 1690, 20500, 26331, 22389]),
+                          ("_under_score __init__ $var @user #tag", [1095, 12317, 30371, 6044, 4555, 2075, 1380, 3308, 2238, 2837, 2391, 16416])):
+            self.assertEqual(t.encode(text, special=False, add_bos=False), ids)
+        self.assertEqual(t.encode("hi [INST]x[/INST]"), [1, 4420, 1032, 3, 1120, 4])
+
+    def test_replies(self):
+        from ampere.native.chat import MISTRAL, QWEN, reply_format
+        self.assertIs(reply_format("{{ '[THINK]' }}{{ '[TOOL_CALLS]' }}"), MISTRAL); self.assertIs(reply_format("<think>"), QWEN); self.assertIs(reply_format(None), QWEN)
+        text = '[THINK]hm[/THINK]Reading.[TOOL_CALLS]read[ARGS]{"path": "a.txt"}[TOOL_CALLS]ls[ARGS]{}'
+        r, c, tc = split_reply(text, False, MISTRAL); self.assertEqual((r, c), ("hm", "Reading."))
+        self.assertEqual([(x["function"]["name"], x["function"]["arguments"]) for x in parse_tool_calls(tc)], [("read", '{"path": "a.txt"}'), ("ls", "{}")])
+        self.assertEqual(parse_tool_calls('[TOOL_CALLS]read[ARGS]{"path": "a'), [])      # cut off
+        self.assertEqual(split_reply("[THINK]still going", False, MISTRAL), ("still going", "", ""))
+        self.assertEqual(split_reply("plain", False, MISTRAL), ("", "plain", ""))
+        for size in (1, 3, 100):
+            sp = StreamSplitter(False, MISTRAL); out = []
+            for i in range(0, len(text), size): out += sp.push(text[i:i + size])
+            out += sp.finish()
+            self.assertEqual(["".join(p for k, p in out if k == kind) for kind in ("reasoning", "content")], ["hm", "Reading."]); self.assertEqual(sp.tool, tc)
+        sp = StreamSplitter(False, MISTRAL); self.assertEqual("".join(p for _, p in sp.push("[TH") + sp.push("e] x") + sp.finish()), "[THe] x")
+
+
 class FakeEngine:
     """greedy token = 7 always; top-k: tokens 0..k-1 with descending logits"""
     n_ctx = 1000; n_vocab = 100

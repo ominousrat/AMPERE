@@ -1,6 +1,8 @@
 """Chat prompts from the GGUF's own Jinja template (rendered like transformers' apply_chat_template), and parsing of
-the model's reply into reasoning, content and tool calls (Qwen formats: <think>...</think>, <tool_call><function=..>)."""
+the model's reply into reasoning, content and tool calls (Qwen: <think>...</think>, <tool_call><function=..>; Mistral: [THINK]...[/THINK],
+[TOOL_CALLS]name[ARGS]{json})."""
 import json, re, uuid
+from collections import namedtuple
 from datetime import datetime
 
 import jinja2
@@ -134,6 +136,16 @@ def break_loop(messages):
 
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TC_OPEN, TC_CLOSE = "<tool_call>", "</tool_call>"
+# opens: the model starts its reasoning itself (Qwen's prompt already ends in <think>)
+Format = namedtuple("Format", "think_open think_close tool_open opens")
+QWEN = Format(THINK_OPEN, THINK_CLOSE, TC_OPEN, False)
+MISTRAL = Format("[THINK]", "[/THINK]", "[TOOL_CALLS]", True)
+
+
+def reply_format(template):
+    return MISTRAL if template and MISTRAL.tool_open in template and MISTRAL.think_open in template else QWEN
+
+
 _FUNC = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.S)
 _PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -155,6 +167,18 @@ def parse_tool_calls(text, tools=None):
         props = (f.get("parameters") or {}).get("properties") or {}
         types[f.get("name")] = {k: (v or {}).get("type") for k, v in props.items()}
     calls = []
+
+    def add(name, args):
+        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": args}})
+    if text.startswith(MISTRAL.tool_open):
+        for blk in text.split(MISTRAL.tool_open)[1:]:
+            name, sep, args = blk.partition("[ARGS]")
+            try:
+                if sep and name.strip():
+                    add(name.strip(), json.dumps(json.JSONDecoder().raw_decode(args.strip())[0], ensure_ascii=False))
+            except ValueError:   # cut off or not JSON: shown as text
+                continue
+        return calls
     for blk in re.findall(r"<tool_call>(.*?)(?:</tool_call>|$)", text, re.S):
         m = _FUNC.search(blk)
         if m:
@@ -166,25 +190,26 @@ def parse_tool_calls(text, tools=None):
                 name, args = j.get("name"), j.get("arguments", {})
             except ValueError:
                 continue
-        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+        add(name, json.dumps(args, ensure_ascii=False))
     return calls
 
 
-def split_reply(text, thinking):
+def split_reply(text, thinking, fmt=QWEN):
     """-> (reasoning, content, tool_calls_text). thinking: the prompt ended inside an open <think> block."""
     reasoning = ""
     if thinking:
-        i = text.find(THINK_CLOSE)
+        i = text.find(fmt.think_close)
         if i < 0:
             return text.strip(), "", ""
-        reasoning, text = text[:i], text[i + len(THINK_CLOSE):]
-    elif text.lstrip().startswith(THINK_OPEN):   # a model that opens its own block
-        t = text.lstrip()[len(THINK_OPEN):]
-        i = t.find(THINK_CLOSE)
+        reasoning, text = text[:i], text[i + len(fmt.think_close):]
+    elif text.lstrip().startswith(fmt.think_open):   # a model that opens its own block
+        t = text.lstrip()[len(fmt.think_open):]
+        i = t.find(fmt.think_close)
         if i >= 0:
-            reasoning, text = t[:i], t[i + len(THINK_CLOSE):]
-    j = text.find(TC_OPEN)
+            reasoning, text = t[:i], t[i + len(fmt.think_close):]
+        elif fmt.opens:
+            return t.strip(), "", ""
+    j = text.find(fmt.tool_open)
     tc = ""
     if j >= 0:
         tc, text = text[j:], text[:j]
@@ -193,8 +218,9 @@ def split_reply(text, thinking):
 
 class StreamSplitter:
     """Streaming version of split_reply: routes text pieces to 'reasoning' or 'content', holds back tool calls."""
-    def __init__(self, thinking):
-        self.state = "reasoning" if thinking else "content"
+    def __init__(self, thinking, fmt=QWEN):
+        self.fmt = fmt
+        self.state = "reasoning" if thinking else "start" if fmt.opens else "content"   # start: the reasoning may still open
         self.hold = ""          # text that may be the start of a marker
         self.tool = ""          # everything from <tool_call> on
         self.lead = True        # strip leading whitespace of each part
@@ -213,8 +239,17 @@ class StreamSplitter:
             self.tool += s
             return out
         buf = self.hold + s; self.hold = ""
+        if self.state == "start":
+            t = buf.lstrip()
+            if len(t) < len(self.fmt.think_open) and self.fmt.think_open.startswith(t):
+                self.hold = buf
+                return out
+            if t.startswith(self.fmt.think_open):
+                self.state, buf = "reasoning", t[len(self.fmt.think_open):]
+            else:
+                self.state = "content"
         while buf:
-            marker = THINK_CLOSE if self.state == "reasoning" else TC_OPEN
+            marker = self.fmt.think_close if self.state == "reasoning" else self.fmt.tool_open
             i = buf.find(marker)
             if i >= 0:
                 self._emit(self.state, buf[:i], out)
@@ -222,7 +257,7 @@ class StreamSplitter:
                 if self.state == "reasoning":
                     self.state = "content"; self.lead = True
                 else:
-                    self.state = "tool"; self.tool = TC_OPEN + buf
+                    self.state = "tool"; self.tool = marker + buf
                     return out
                 continue
             # keep a possible marker prefix at the end
@@ -238,6 +273,6 @@ class StreamSplitter:
     def finish(self):
         out = []
         if self.hold and self.state != "tool":
-            self._emit(self.state, self.hold, out)
+            self._emit("content" if self.state == "start" else self.state, self.hold, out)
         self.hold = ""
         return out

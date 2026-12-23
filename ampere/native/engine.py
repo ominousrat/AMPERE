@@ -1,8 +1,9 @@
-"""ctypes binding of the native engine (engine/build/libampere_engine.so). No llama.cpp involved."""
+"""ctypes binding of the native engine (engine/build/libampere_engine.so, NemoChonk: libampere_nemo.so). No llama.cpp involved."""
 import ctypes, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LIB = os.path.join(ROOT, "engine", "build", "libampere_engine.so")
+LIBS = {"nemochonk": os.path.join(ROOT, "engine", "build", "libampere_nemo.so")}   # by general.architecture; LIB for the others
 
 
 class EngineError(RuntimeError):
@@ -89,6 +90,9 @@ class Engine:
             self._progress = True
         except AttributeError:
             self._progress = False
+        self._tiers = hasattr(L, "ae_tier_stats")
+        if self._tiers:
+            L.ae_tier_stats.argtypes = [vp, ctypes.POINTER(c_double)]
         self.e = L.ae_load(os.fsencode(model), int(ctx), float(reserve_gib))
         if not self.e:
             raise EngineError("ae_load failed (see the log above)")
@@ -260,8 +264,11 @@ class Engine:
     def stats(self):
         a = (ctypes.c_double * 6)()
         self.lib.ae_stats(self.e, a)
-        return {"expert_hits": int(a[0]), "expert_misses": int(a[1]), "promotions": int(a[2]), "steps": int(a[3]),
-                "bank_experts": int(a[4]), "cold_experts": int(a[5])}
+        r = {"expert_hits": int(a[0]), "expert_misses": int(a[1]), "promotions": int(a[2]), "steps": int(a[3]),
+             "bank_experts": int(a[4]), "cold_experts": int(a[5])}
+        if self._tiers:   # experts in three places: VRAM, RAM, the model file
+            self.lib.ae_tier_stats(self.e, a); r["expert_file_reads"] = int(a[2])
+        return r
 
     def timing(self):
         """cumulative launch timing: launches, kernel/inputs/cache ms, and per token count n: by_nt[n] = (launches, ms)"""

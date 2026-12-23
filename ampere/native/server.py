@@ -8,9 +8,9 @@ Supports multiple concurrent users (--users N): one dedicated scheduler thread i
 import sys, collections, json, os, queue, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ampere.native.chat import ChatTemplate, StreamSplitter, break_loop, parse_tool_calls, split_reply
+from ampere.native.chat import ChatTemplate, StreamSplitter, break_loop, parse_tool_calls, reply_format, split_reply
 from ampere.native.draft import DFLASH2_N_MAX, AdaptiveDraft, DFlash2Draft, HybridDraft, LaunchCost, NgramDraft, SamDraft
-from ampere.native.engine import Engine
+from ampere.native.engine import LIBS, Engine
 from ampere.native.gen import PROGRESS_LOG_S, Generator, Result
 from ampere.native.gpumon import GpuMonitor
 from ampere.native.gguf_meta import read_kv
@@ -20,6 +20,7 @@ from ampere.native.vision import VisionEncoder, message_images, place
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EFFORT_MAP = {"none": "off", "minimal": "low", "medium": "high"}   # OpenAI names -> Qwen4 levels
+EFFORT_MISTRAL = {"none": "low", "off": "low", "minimal": "low", "medium": "high", "xhigh": "max"}   # its template knows low, high, max only
 
 
 def _sysfs_mem():
@@ -468,7 +469,10 @@ class Model:
         self.kv = read_kv(path)
         self.tok = Tokenizer(self.kv)
         tmpl = self.kv.get("tokenizer.chat_template")
-        self.template = ChatTemplate(tmpl) if tmpl else None
+        eos = self.kv.get("tokenizer.ggml.eos_token_id")
+        self.fmt = reply_format(tmpl)
+        # the tokenizer adds the BOS; Mistral's template closes earlier replies with the EOS
+        self.template = ChatTemplate(tmpl, eos=self.tok.tokens[eos] if self.fmt.opens and eos is not None else "") if tmpl else None
         self.name = alias or os.path.basename(path).replace("-00001-of-00002", "").removesuffix(".gguf")
         stop = {self.kv.get("tokenizer.ggml.eos_token_id")}
         for s in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end|>"):
@@ -481,7 +485,7 @@ class Model:
             env["AE_DFLASH2"] = dflash2
         if int(users) > 1:
             env["AE_USERS"] = str(int(users))
-        self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env)
+        self.eng = Engine(path, ctx=ctx, reserve_gib=reserve_gib, env=env, lib=None if os.environ.get("AE_LIB") else LIBS.get(self.kv.get("general.architecture")))
         self.gpumon = GpuMonitor(self.eng.pci_bus_id())
         self.image_token = self.tok.id("<|image_pad|>")
         self.vision = None
@@ -507,8 +511,7 @@ class Model:
             return AdaptiveDraft(SamDraft(n_min=2, max_draft=max(3, vmax - 1)), k_max=max(3, vmax - 1)) if spec_ngram else None
         self.n_slots = max(1, int(getattr(self.eng, "n_slots", 1)))
         shared_cost = LaunchCost(vmax)
-        im_start = self.tok.id("<|im_start|>")
-        bounds = (im_start,) if im_start is not None else ()
+        bounds = [t for t in map(self.tok.id, ("[INST]", "[TOOL_RESULTS]") if self.fmt.opens else ("<|im_start|>",)) if t is not None]
         self.gens = [Generator(self.eng, self.tok, stop, spec=make_spec(), slot_id=s, cost=shared_cost, n_ckpt=n_ckpt, boundary_ids=bounds,
                                image_token=self.image_token)
                      for s in range(self.n_slots)]
@@ -517,6 +520,7 @@ class Model:
         d.temperature = float(self.kv.get("general.sampling.temp", d.temperature))
         d.top_k = int(self.kv.get("general.sampling.top_k", d.top_k))
         d.top_p = float(self.kv.get("general.sampling.top_p", d.top_p))
+        d.min_p = float(self.kv.get("general.sampling.min_p", d.min_p))
         for k, v in (defaults or {}).items():
             if v is not None:
                 setattr(d, k, v)
@@ -553,6 +557,8 @@ class Model:
             kw.pop("enable_thinking", None)
         if kw.get("reasoning_effort") == "off":
             kw.pop("enable_thinking", None)
+        if self.fmt.opens and kw.get("reasoning_effort"):
+            kw["reasoning_effort"] = EFFORT_MISTRAL.get(kw["reasoning_effort"], kw["reasoning_effort"])
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
         msgs = body.get("messages") or []
         if self.loop_guard:
@@ -560,7 +566,7 @@ class Model:
             if n:
                 print(f"loop guard: the same reply got the same result {n} times, adding a note to the last message (--loop-guard off disables)", flush=True)
         text = self.template.render(msgs, tools=tools, add_generation_prompt=True, **kw)
-        thinking = text.rstrip().endswith("<think>")
+        thinking = text.rstrip().endswith(self.fmt.think_open)
         return text, thinking, tools
 
     def chat_ids(self, body):
@@ -781,7 +787,7 @@ def make_handler(M: Model):
             cache = body.get("cache_prompt", True)
             if not body.get("stream"):
                 r = self._run(ids, params, max_tokens, stop, cache, None, images)
-                reasoning, content, tc = split_reply(r.text, thinking)
+                reasoning, content, tc = split_reply(r.text, thinking, M.fmt)
                 calls = parse_tool_calls(tc, tools) if tc and tools else []
                 if tc and not calls:
                     content = (content + tc).strip()
@@ -796,7 +802,7 @@ def make_handler(M: Model):
                                         "usage": r.usage(cache),
                                         "timings": r.timings()})
             self._stream_head()
-            sp = StreamSplitter(thinking)
+            sp = StreamSplitter(thinking, M.fmt)
 
             def chunk(delta, fin=None, extra=None, timings=None):
                 o = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": M.name,

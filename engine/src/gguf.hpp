@@ -50,6 +50,7 @@ inline void type_size(uint32_t t, size_t & bs, size_t & be) {
         case IQ4_XS: bs = 136; be = 256; return;
         case 29:     bs = 56;  be = 256; return;   // IQ1_M
         case 123:    bs = 104; be = 256; return;   // HQ3 (engine-internal: Hadamard-32 + 3-bit Lloyd-Max)
+        case 39:     bs = 17;  be = 32;  return;   // MXFP4
         default: throw std::runtime_error("unsupported ggml type " + std::to_string(t));
     }
 }

@@ -24,7 +24,7 @@
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
 # Options for run/plan (see README): --experts-per-token N  --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --kv-type-k/--kv-type-v f16|q8_0|q4_0  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh  --mmproj FILE|auto|off  --image-max-tokens N
-#                                    --backend native|vulkan|cuda|hip|cpu (default: native on an AMD dGPU, cuda on NVIDIA, vulkan on an APU)  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
+#                                    --backend native|vulkan|cuda|hip|cpu (default: native on an AMD dGPU if it runs the model, cuda on NVIDIA, vulkan on an APU or unsupported model)  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
 # Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with
@@ -116,12 +116,13 @@ fetch_plain() {  # third_party/llama.cpp-plain at the pin, no patches; from the 
     [ -z "$(git -C "$PLAIN" status --porcelain)" ] || die "$PLAIN has local changes; it must stay unpatched (delete it to recreate)"
 }
 
-build_engine() {   # the native engine (engine/: HIP, no llama.cpp); rebuilt when a source is newer than the library
-    local lib=engine/build/libampere_engine.so
-    if [ ! -f "$lib" ] || [ -n "$(find engine/src engine/build.sh -newer "$lib" -print -quit)" ]; then
+build_engine() {   # the native engine (engine/: HIP, no llama.cpp); rebuilt when a source is newer than the library. $1: build (Qwen4) or build_nemo (NemoChonk)
+    local script=${1:-build} lib=engine/build/libampere_engine.so own=(! -name 'nemo*')
+    [ "$script" = build_nemo ] && { lib=engine/build/libampere_nemo.so; own=(! -name 'mega*' ! -name 'engine.hip'); }
+    if [ ! -f "$lib" ] || [ -n "$(find engine/src "engine/$script.sh" -type f "${own[@]}" -newer "$lib" -print -quit)" ]; then
         command -v "${ROCM_PATH:-/opt/rocm}/bin/hipcc" >/dev/null || die "the native engine needs ROCm (hipcc in ${ROCM_PATH:-/opt/rocm}/bin)"
-        say "building the native engine (engine/build.sh)"
-        engine/build.sh >/dev/null || die "engine build failed: run engine/build.sh"
+        say "building the native engine (engine/$script.sh)"
+        "engine/$script.sh" >/dev/null || die "engine build failed: run engine/$script.sh"
     fi
 }
 
@@ -138,7 +139,7 @@ build_vision() {   # the image encoder of the native engine: llama.cpp's libmtmd
 
 build() {
     local f=${1:-vulkan} args=() src=$LLAMA out
-    [ "$f" = native ] && { build_engine; return; }
+    [ "$f" = native ] && { build_engine "${2:-build}"; return; }
     if [[ $f == *-plain ]]; then f=${f%-plain}; src=$PLAIN; out=build/$f-plain; else out=build/$f; fi
     case $f in
         cpu)    ;;
@@ -180,16 +181,19 @@ case $cmd in
     run|plan)
         model=$(find_model "$@")
         opts=(); for a in "$@"; do [ "$a" = "$model" ] || opts+=("$a"); done
-        b=$(backend_of "${opts[@]+"${opts[@]}"}")
-        [ "$cmd" = run ] && build "$b"
-        if [ "$cmd" = run ] && [ "$b" = native ] && [[ " ${opts[*]-} " != *" --mmproj off "* ]] &&
+        if [ "$cmd" = run ]; then
+            picked=$(python3 -m ampere backend "$model"); engine=${picked#* }   # not named: native on an AMD dGPU for supported models, else llama.cpp
+            if [[ " ${opts[*]-} " == *" --backend "* ]]; then backend=$(backend_of "${opts[@]}"); else backend=${picked% *}; fi
+            build "$backend" "$engine"
+        fi
+        if [ "$cmd" = run ] && [ "$backend" = native ] && [[ " ${opts[*]-} " != *" --mmproj off "* ]] &&
            { [[ " ${opts[*]-} " == *" --mmproj "* ]] || [ -n "$(python3 -m ampere.vision find --model "$model")" ]; }; then build_vision; fi
         if [ "$cmd" = run ] && { pgrep -x llama-server >/dev/null || pgrep -f "ampere.native serve" >/dev/null; }; then
             die "a server is already running (one at a time: GPU memory). Stop it first"
         fi
         exec python3 -m ampere "$cmd" "$model" "${opts[@]+"${opts[@]}"}" ;;
     build) build "${1:-$(backend_of)}" ;;
-    engine-build) build_engine; say "engine/build/libampere_engine.so is up to date" ;;
+    engine-build) build_engine build; build_engine build_nemo; say "engine/build/libampere_engine.so (Qwen4) and libampere_nemo.so (NemoChonk) are up to date" ;;
     dflash2) sync_llama; exec python3 -m ampere.dflash2 setup "$@" ;;
     vision) build_vision; exec python3 -m ampere.vision setup "$@" ;;
     vision-build) build_vision; say "build/cpu/bin/libampere_vision.so is up to date" ;;

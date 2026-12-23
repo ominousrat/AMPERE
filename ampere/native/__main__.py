@@ -3,9 +3,10 @@
 import argparse, glob, json, os, sys
 
 from ampere.native.draft import DFLASH2_N_MAX
+from ampere.native.engine import ROOT
 from ampere.splits import resolve_split, model_in_dir
 
-SUPPORTED_ARCH = {"qwen4exp"}
+SUPPORTED_ARCH = {"qwen4exp", "nemochonk"}
 
 
 def _stem(path):
@@ -65,7 +66,7 @@ def add_args(s):
     s.add_argument("--requant", default="auto", choices=["auto", "off", "q5_K", "q4_K"],
                    help="re-quantize dense weights at load (lossy, cached in ~/.cache/ampere; needs the model's imatrix in "
                         "~/models-ampere): auto = Q4_K for the lm_head and the projections, q4_K = every dense weight "
-                        "(fastest), q5_K = every dense weight at 5.5 bits, off = the file's weights")
+                        "(fastest), q5_K = every dense weight at 5.5 bits, off = the file's weights. NemoChonk: auto = q5_K, no imatrix needed")
 
 
 def open_model(o):
@@ -78,10 +79,11 @@ def open_model(o):
         sys.exit(f"ampere-native: architecture {arch!r} is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))})")
     env = {}
     base = kv.get("general.basename") or kv.get("general.name")
-    hot = hot_map_for(path, base)
+    qwen = arch == "qwen4exp"
+    hot = hot_map_for(path, base) if qwen else None
     if hot:
         env["AE_HOT_MAP"] = hot
-    im = imatrix_for(path, base)
+    im = imatrix_for(path, base) if qwen else None
     if im and "AE_IMATRIX" not in os.environ:
         env["AE_IMATRIX"] = im
         if not os.path.basename(im).startswith(_stem(path) + "."):
@@ -103,7 +105,12 @@ def open_model(o):
         except ValueError as e:
             sys.exit(f"ampere-native: {e}")
         env["AE_EXPERTS_PER_TOKEN"] = str(o.experts_per_token)
-    if o.requant == "off":
+    if not qwen:      # NemoChonk: Q5_K for the dense weights (KL 0.011 from the file's, ADR-0013), usage counts always kept: they decide what is loaded first
+        env["AE_LEARN"] = "1"
+        if o.requant != "off":
+            env["AE_REQUANT_TYPE"] = "q5_K" if o.requant == "auto" else o.requant
+            env.setdefault("AE_IMATRIX", os.path.join(ROOT, "profiles", "nemochonk_95b_a7b", "importance.bin"))
+    elif o.requant == "off":
         env["AE_REQUANT"] = "off"
     elif o.requant != "auto":   # every dense weight at that type (auto leaves the hc mixers and the shared expert)
         env["AE_REQUANT_TYPE"] = o.requant
@@ -133,7 +140,7 @@ def main(argv=None):
     parts = [{"type": "image_url", "image_url": {"url": "data:;base64," + base64.b64encode(open(f, "rb").read()).decode()}} for f in o.image]
     ids, images, thinking, _ = M.chat_ids({"messages": [{"role": "user", "content": parts + [{"type": "text", "text": o.prompt}]}]})
     from ampere.native.chat import StreamSplitter
-    sp = StreamSplitter(thinking)
+    sp = StreamSplitter(thinking, M.fmt)
     shown = {"reasoning": False}
 
     def out(kind, s):
