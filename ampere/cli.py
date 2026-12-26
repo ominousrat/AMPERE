@@ -3,7 +3,7 @@ import argparse, json, os, shlex, subprocess, sys
 from ampere.hw.detect import detect, physical_cores
 from ampere.splits import resolve_split, model_in_dir
 from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve, check, check_experts_per_token
-from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_backend, default_ctx, DEVICES
+from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, default_run_backend, default_ctx, DEVICES
 
 def run_native(o, prof, kv, experts=None):
     """plan/run on the native engine (engine/, no llama.cpp); experts: "6 instead of 8 (lossy)" with --experts-per-token 6"""
@@ -85,8 +85,9 @@ def main():
     a = argparse.ArgumentParser(prog="ampere"); sub = a.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("profile"); pl.add_argument("action", choices=["list", "check"]); pl.add_argument("gguf", nargs="?")
     for n in ("plan", "run"):
-        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default="native", choices=["native", "vulkan", "cuda", "hip", "cpu"],
-                                                       help="native (default): the ground-up HIP engine, no llama.cpp; vulkan|cuda|hip|cpu: the legacy llama.cpp path")
+        s = sub.add_parser(n); s.add_argument("gguf"); s.add_argument("--backend", default=None, choices=["native", "vulkan", "cuda", "hip", "cpu"],
+                                                       help="native: the ground-up HIP engine, no llama.cpp; vulkan|cuda|hip|cpu: the legacy llama.cpp path. "
+                                                            "Default: native on an AMD dGPU, cuda on NVIDIA, vulkan on an APU")
         s.add_argument("--vram-reserve", type=float, default=None, help="GiB; default 2.5, 0.5 on cards up to 8 GiB")
         s.add_argument("--ngram", default="auto", choices=["auto", "vram", "ram", "ssd"],
                        help="where the n-gram table lives: vram (GPU memory), ram (resident), ssd (read from the file on demand); auto = profile default (ssd)")
@@ -152,6 +153,8 @@ def main():
         try: own = check_experts_per_token(kv, o.experts_per_token)
         except ValueError as e: print(f"ampere: {e}", file=sys.stderr); return 1
         if o.experts_per_token != own: experts = f"{o.experts_per_token} instead of {own}" + (" (lossy)" if o.experts_per_token < own else "")
+    hw = detect()
+    o.backend = o.backend or default_run_backend(hw)
     if o.backend == "native":
         return run_native(o, prof, kv, experts)
     if o.dflash2:
@@ -161,8 +164,6 @@ def main():
             if not o.dflash2: print("no DFlash2 draft found for this model: run ./ampere.sh dflash2 first", file=sys.stderr); return 1
         bad = check_draft(prof, o.dflash2)
         if bad: print("DFlash2 draft unusable: " + "; ".join(bad), file=sys.stderr); return 1
-    hw = detect()
-    o.backend = o.backend or default_backend(hw)
     if o.vram_reserve is None: o.vram_reserve = default_vram_reserve(hw)
     o.ctx = o.ctx or default_ctx(hw)
     o.kv_type_k = o.kv_type_k or o.kv_type_v or "q8_0"; o.kv_type_v = o.kv_type_v or o.kv_type_k

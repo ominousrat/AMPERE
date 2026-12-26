@@ -3,7 +3,7 @@
 AMPERE is a local inference engine for large MoE models, tuned for **Qwen4-35B-A3B** on a 16 GB AMD **RX 9060 XT**.
 
 It has two execution paths:
-- **Native HIP engine (`--backend native`, default for Qwen4-35B-A3B):** custom ground-up RDNA4 megakernel in [`engine/`](engine/) with an OpenAI-compatible Python server in [`ampere/native/`](ampere/native/). No llama.cpp at runtime.
+- **Native HIP engine (`--backend native`, default on an AMD dGPU):** custom ground-up RDNA4 megakernel in [`engine/`](engine/) with an OpenAI-compatible Python server in [`ampere/native/`](ampere/native/). No llama.cpp at runtime.
 - **Patched llama.cpp backends (`--backend vulkan|cuda|hip|cpu`):** GPU-resident expert cache on AMD Vulkan, unified-memory mode on AMD APUs (Strix Halo), and CUDA on NVIDIA GPUs, plus support for other models.
 
 ## Headline Performance (RX 9060 XT, 16 GB)
@@ -130,7 +130,7 @@ Patch 0002's multi-user switches (`LLAMA_AMPERE_SPEC_TOKENS=8`, `LLAMA_VK_MMV_ID
 ## CLI Options & Native Env Switches
 
 Common `ampere run` flags:
-- `--backend native|vulkan|cuda|hip|cpu` — default `native` (falls back to llama.cpp backends for non-Qwen4 models or other GPUs).
+- `--backend native|vulkan|cuda|hip|cpu` — default by GPU: `native` on an AMD dGPU, `cuda` on NVIDIA, `vulkan` on an AMD APU. The native engine runs only Qwen4; on an AMD dGPU other models need `--backend vulkan`.
 - `--ctx N` — context length per user slot (default `32768`; `16384` on ≤8 GiB cards).
 - `--vram-reserve GiB` — VRAM left free for the desktop (default `2.5`; `0.5` on ≤8 GiB cards). Use `1.5` on a multi-monitor desktop running Electron/browser apps.
 - `--users N` — concurrent conversations (default `1`; up to `16` on native).

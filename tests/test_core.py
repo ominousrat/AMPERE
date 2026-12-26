@@ -191,6 +191,12 @@ class TestDetectAPU(unittest.TestCase):
             try: self.assertFalse(detect(sysfs=r).unified)
             finally: os.environ.pop("AMPERE_UNIFIED")
 
+    def test_default_backend_by_gpu(self):
+        """The native engine is HIP code for RDNA4: without --backend, only an AMD dGPU gets it."""
+        from ampere.planner.plan import default_run_backend
+        nvidia = Hardware("t", 6.0, 0.9, 15.3, 8.0, 8, False, 8192, "", [], vendor="nvidia")
+        self.assertEqual([default_run_backend(h) for h in (HW, nvidia, _hw_apu())], ["native", "cuda", "vulkan"])
+
 
 class TestPlacement(unittest.TestCase):
     """--ngram / --experts vram|ram|ssd and --force-* (planner side; the engine side is patch 0002, LLAMA_AMPERE_*)."""
@@ -469,12 +475,13 @@ class TestExpertsPerToken(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             m = os.path.join(d, "m.gguf")
             self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256), ("qwen4exp.expert_used_count", 4, 8), ("qwen4exp.block_count", 4, 41)])
-            code, out = self._plan(m, "--experts-per-token", "6"); self.assertEqual(code, 0, out); self.assertIn("experts per token 6 instead of 8 (lossy)", out)
-            code, out = self._plan(m, "--experts-per-token", "12"); self.assertEqual(code, 0, out); self.assertIn("experts per token 12 instead of 8", out); self.assertNotIn("lossy", out)
+            native = lambda *a: self._plan(m, "--backend", "native", *a)   # by name: the default depends on this PC's GPU
+            code, out = native("--experts-per-token", "6"); self.assertEqual(code, 0, out); self.assertIn("experts per token 6 instead of 8 (lossy)", out)
+            code, out = native("--experts-per-token", "12"); self.assertEqual(code, 0, out); self.assertIn("experts per token 12 instead of 8", out); self.assertNotIn("lossy", out)
             for args in ((), ("--experts-per-token", "8")):   # the default and the model's own number are the same thing
-                code, out = self._plan(m, *args); self.assertEqual(code, 0, out); self.assertNotIn("instead of", out)
+                code, out = native(*args); self.assertEqual(code, 0, out); self.assertNotIn("instead of", out)
             for n in ("0", "17"):
-                code, out = self._plan(m, "--experts-per-token", n); self.assertEqual(code, 1); self.assertIn("choose 1 to 16", out)
+                code, out = native("--experts-per-token", n); self.assertEqual(code, 1); self.assertIn("choose 1 to 16", out)
             self._gguf(m, [("general.architecture", 8, "qwen4exp"), ("qwen4exp.expert_count", 4, 256), ("qwen4exp.expert_used_count", 9, [8] * 80)])
             from ampere.profiles.registry import experts_per_token, read_gguf_kv
             self.assertEqual(experts_per_token(read_gguf_kv(m)), 8)   # a long per-layer list is not summarised away

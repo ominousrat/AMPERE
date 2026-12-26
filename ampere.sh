@@ -3,8 +3,8 @@
 #
 #   ./ampere.sh [run] [model.gguf] [options]   build if needed, then start the server + web UI (default command)
 #   ./ampere.sh plan  [model.gguf] [options]   print the planned settings and command, start nothing
-#   ./ampere.sh build [native|vulkan|cuda|hip|cpu]  default native: the ground-up HIP engine in engine/ (no llama.cpp);
-#                                              the others sync llama.cpp with patches/ and build it (legacy path)
+#   ./ampere.sh build [native|vulkan|cuda|hip|cpu]  default: what `run` uses on this GPU. native: the ground-up HIP engine in engine/
+#                                              (no llama.cpp); the others sync llama.cpp with patches/ and build it (legacy path)
 #   ./ampere.sh engine-build                   build only the native engine (incremental)
 #   ./ampere.sh build vulkan-plain             unpatched llama.cpp at the same pin (third_party/llama.cpp-plain -> build/vulkan-plain),
 #                                              the baseline for `bench --plain` (any backend + "-plain")
@@ -24,7 +24,7 @@
 #   ./ampere.sh clean                          delete build/ (llama.cpp edits are kept)
 #
 # Options for run/plan (see README): --experts-per-token N  --ngram/--experts vram|ram|ssd  --force-ngram  --force-experts  --ctx N  --kv-type-k/--kv-type-v f16|q8_0|q4_0  --mtp-depth N  --no-mtp  --dflash2 [DRAFT.gguf]  --dflash2-n-max N  --spec-ngram MODE  --ubatch N  --no-gpu-mode  --no-unified  --effort off|low|high|xhigh  --mmproj FILE|auto|off  --image-max-tokens N
-#                                    --backend native (default) | vulkan|cuda|hip|cpu (legacy llama.cpp)  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
+#                                    --backend native|vulkan|cuda|hip|cpu (default: native on an AMD dGPU, cuda on NVIDIA, vulkan on an APU)  --vram-reserve GiB  --port N  --host ADDR (default 0.0.0.0 = LAN; 127.0.0.1 = this PC only)
 # Model: the first argument ending in .gguf (or a folder holding one), else $AMPERE_MODEL, else the first model found in ~/models or ~/Documents/model/*/.
 #
 # llama.cpp is not committed: it is fetched at the SHA in third_party/llama.cpp.pin and patched with
@@ -169,10 +169,10 @@ find_model() {
     echo "$m"
 }
 
-backend_of() {  # value of --backend in the options, else the native engine (llama.cpp backends only when named)
+backend_of() {  # value of --backend in the options, else the one for this GPU (default_run_backend, ampere/planner/plan.py)
     local prev=""
     for a in "$@"; do [ "$prev" = --backend ] && { echo "$a"; return; }; prev=$a; done
-    echo native
+    python3 -c 'from ampere.hw.detect import detect; from ampere.planner.plan import default_run_backend; print(default_run_backend(detect()))'
 }
 
 cmd=${1:-run}; [ $# -gt 0 ] && shift
@@ -180,8 +180,9 @@ case $cmd in
     run|plan)
         model=$(find_model "$@")
         opts=(); for a in "$@"; do [ "$a" = "$model" ] || opts+=("$a"); done
-        [ "$cmd" = run ] && build "$(backend_of "${opts[@]+"${opts[@]}"}")"
-        if [ "$cmd" = run ] && [ "$(backend_of "${opts[@]+"${opts[@]}"}")" = native ] && [[ " ${opts[*]-} " != *" --mmproj off "* ]] &&
+        b=$(backend_of "${opts[@]+"${opts[@]}"}")
+        [ "$cmd" = run ] && build "$b"
+        if [ "$cmd" = run ] && [ "$b" = native ] && [[ " ${opts[*]-} " != *" --mmproj off "* ]] &&
            { [[ " ${opts[*]-} " == *" --mmproj "* ]] || [ -n "$(python3 -m ampere.vision find --model "$model")" ]; }; then build_vision; fi
         if [ "$cmd" = run ] && { pgrep -x llama-server >/dev/null || pgrep -f "ampere.native serve" >/dev/null; }; then
             die "a server is already running (one at a time: GPU memory). Stop it first"

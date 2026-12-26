@@ -187,8 +187,13 @@ def small_card(hw):
     return not hw.unified and 0 < hw.vram_total_gib <= 8.5
 
 def default_backend(hw):
-    """The one place that picks the build for the detected GPU (cli, bench, quantize and ampere.sh all use it)."""
+    """The llama.cpp build for the detected GPU (bench, quantize, and `run` where the native engine can't)."""
     return "cuda" if hw.vendor == "nvidia" else "vulkan"
+
+def default_run_backend(hw):
+    """`run` / `plan` / `build` without --backend (cli and ampere.sh): the native engine on an AMD dGPU. It is HIP code for
+    RDNA4, so every other GPU (NVIDIA, an AMD APU) gets llama.cpp."""
+    return "native" if hw.vendor == "amd" and not hw.unified else default_backend(hw)
 
 def default_vram_reserve(hw):
     """VRAM left free on top of what is in use now: 2.5 GiB, but 0.5 on cards up to 8 GiB (2.5 would leave no expert cache)."""

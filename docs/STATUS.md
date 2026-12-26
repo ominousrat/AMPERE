@@ -2,8 +2,23 @@
 
 **Current phase:** 3 (optimization), started on owner request "optimize as much as possible, try to get to 100t/s" / "if u need to redesign, do so", now executing the **500 tok/s code route** ([docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md)). Phase 4 (web UI, downloader, telemetry, profile template) is not started.
 **Native engine overview & 500 t/s code roadmap:** [docs/ENGINE_OVERVIEW.md](ENGINE_OVERVIEW.md) (diagrams, host↔GPU communication, optimization ledger, rejected dead ends, SOTA research, and phased plan).
-**Last updated:** 2026-12-22 (GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
+**Last updated:** 2026-12-26 (`ampere run` works again on the NVIDIA laptop; before that, GSQ-RCO files on the native engine; before that, DFlash2 draft size and vocabulary, ADR-0012; before that, image input, ADR-0011, verified on the native engine and on llama.cpp Vulkan; before that, `--experts-per-token` up to 16, ADR-0010; before that, `--experts-per-token`, ADR-0009, measured on llama.cpp and on the native engine; before that, prompt processing +13 to +17%, ADR-0008; before that, draft policy corrections: code edits +5 to +9%, `--dflash2-n-max` 7 by default, ADR-0007; before that, 500 tok/s route Stages 0–3 verified on RX 9060 XT: **owner live server multi-turn chat 203.1 → 210.8 t/s (turn 1/2) and 210.8 → 323.1 t/s (+53%, turn 3, `15 tok` wide 55.4 → 33.0 ms)**; bench **Code Edit 300 → 578.3 t/s warm / 493.0 t/s cold** [short ctx, 100% byte-identical] and **265–279 → 389–430 t/s** [10.9k ctx]; **Greenfield Code 189.4 → 201.8 t/s** lossless; **QSA Lightning Indexer** top-2048 sparse attention [16.6k ctx: `wide24` 52.8 → 40.5 ms, `KL = 0.00024–0.00075`, 4/4 top-1]; desktop co-residency block step-down retry on `err=1`; unit tests: **105 of 105 pass**)
 **Backends that run:** Vulkan and HIP (AMD RX 9060 XT), CUDA and Vulkan (NVIDIA RTX 3050 6 GB laptop). HIP lacks GPU mode and has not been rebuilt with the later patch changes.
+
+## `ampere run` on the NVIDIA laptop (2026-12-26)
+
+Owner report: on the laptop `./ampere.sh run ... --dflash2` stopped with "the native engine needs ROCm". Since ADR-0003 `--backend` had defaulted to `native` on every GPU.
+- **Fix:** without `--backend`, `default_run_backend` (`ampere/planner/plan.py`) picks `native` on an AMD dGPU (as before), `cuda` on NVIDIA and `vulkan` on an APU. `ampere.sh` and the CLI both use it. Unit tests: 125 pass (10 skipped).
+- **RTX 3050 laptop** `[verified 2026-12-26]`: CUDA llama.cpp rebuilt with the current patch 0002, and the owner's command runs (`--ubatch 1024 --no-mtp --dflash2 --dflash2-n-max 7 --vram-reserve 0.3`, GSQ-RCO Uncensored IQ3_XXS; tested with `--host 127.0.0.1`). A 10.5k-token prompt did not run out of VRAM (at least 504 MiB stayed free).
+- **Speed** (one comparison, desktop apps open, temp 0, thinking off):
+
+| Prompts | Owner's flags | Defaults (MTP d2, `-ub` 512, reserve 0.5) |
+|---|---|---|
+| 3 fresh chat / short code | 7.0 / 11.0 / 10.7 t/s | 10.0 / 13.8 / 13.9 t/s |
+| Code edit (copies the input) | 41.8 t/s | 41.5, 34.3 t/s |
+
+- **RAM is tight** (16 GB): the experts (11.3 GiB) are read through the page cache. Beside the desktop apps, 6 GiB went to zram and one 250-token reply read 1.35 GiB from the SSD. The first replies after a start are slower still (1.6 to 6 t/s).
+- **Not run** on the RX 9060 XT. Its default is unchanged.
 
 ## Long re-reads of the prompt in `pi` (2026-12-22)
 
