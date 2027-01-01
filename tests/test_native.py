@@ -185,8 +185,9 @@ class TestSamplingAndGen(unittest.TestCase):
 
 class TestHostDequant(unittest.TestCase):
     """engine/src/hostquant.hpp against ggml's own decoders, bit by bit."""
-    TYPES = {16: ("iq2_xxs", 66), 17: ("iq2_xs", 74), 18: ("iq3_xxs", 98), 21: ("iq3_s", 110), 22: ("iq2_s", 82), 29: ("iq1_m", 56),
-             12: ("q4_K", 144), 13: ("q5_K", 176), 14: ("q6_K", 210), 23: ("iq4_xs", 136)}
+    TYPES = {2: ("q4_0", 18, 32), 16: ("iq2_xxs", 66, 256), 17: ("iq2_xs", 74, 256), 18: ("iq3_xxs", 98, 256),
+             21: ("iq3_s", 110, 256), 22: ("iq2_s", 82, 256), 29: ("iq1_m", 56, 256),
+             12: ("q4_K", 144, 256), 13: ("q5_K", 176, 256), 14: ("q6_K", 210, 256), 23: ("iq4_xs", 136, 256)}
 
     def test_matches_ggml(self):
         import ctypes, glob, os, random, shutil, struct, subprocess, tempfile
@@ -199,13 +200,13 @@ class TestHostDequant(unittest.TestCase):
             with open(src, "w") as f: f.write('#include "hostquant.hpp"\nextern "C" void deq(uint32_t t, const uint8_t * s, float * y, int n) { hq::deq_row(t, s, y, n); }\n')
             subprocess.run(["c++", "-O1", "-std=c++20", "-shared", "-fPIC", "-I", os.path.join(root, "engine", "src"), src, "-o", lib], check=True)
             ours = ctypes.CDLL(lib)
-            for t, (name, size) in self.TYPES.items():
+            for t, (name, size, qk) in self.TYPES.items():
                 data = bytearray(rng.randbytes(nb * size))
                 for b in range(nb):   # a finite scale; q6_K keeps it at the end, iq1_m spreads it over 4 nibbles
                     if t == 29: data[b * size + 55] = data[b * size + 55] & 0x0f | 0x20
                     else: struct.pack_into("<e", data, b * size + (208 if t == 14 else 0), rng.uniform(-2, 2))
                     if t in (12, 13): struct.pack_into("<e", data, b * size + 2, rng.uniform(-2, 2))
-                n = nb * 256; a, r = (ctypes.c_float * n)(), (ctypes.c_float * n)(); raw = bytes(data)
+                n = nb * qk; a, r = (ctypes.c_float * n)(), (ctypes.c_float * n)(); raw = bytes(data)
                 ours.deq(ctypes.c_uint32(t), raw, a, ctypes.c_int(n))
                 getattr(ggml, "dequantize_row_" + name)(raw, r, ctypes.c_int64(n))
                 self.assertTrue(any(r)); self.assertEqual(list(a), list(r), name)

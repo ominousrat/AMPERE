@@ -552,3 +552,42 @@ class TestDenseWithoutProfile(unittest.TestCase):
         self.assertEqual(p["identity"]["id"], "qwen35_0_8b"); self.assertEqual(check(p, kv), [])
         pl = make_plan(p, HW, UserConfig(users=4, ctx=65536, ubatch=2048, vram_reserve_gib=0.5), m)
         self.assertNotIn("-cmoe", pl.flags); self.assertEqual(pl.dense["gpu_layers"], 24)
+
+
+AGNES_KV = {**QWEN, "qwen4exp.block_count": 49,
+            "qwen4exp.attention.recurrent_layers": ([True, True, True, False] * 12) + [False]}
+AGNES_DIR = "/home/rat/models/Agnes-3.1-Flash-Q4_K_M"
+
+
+class TestAgnes31Flash(unittest.TestCase):
+    def test_profile_and_options(self):
+        from types import SimpleNamespace
+        from ampere.cli import fit_options
+        from ampere.vision import find_mmproj
+        p = resolve(AGNES_KV)
+        self.assertEqual(p["identity"]["id"], "agnes_3_1_flash")
+        self.assertEqual(check(p, AGNES_KV), [])
+        # Qwen4-35B-A3B still matches its own 41-block profile, and unknown block counts fall back to generic
+        self.assertEqual(resolve(QWEN)["identity"]["id"], "qwen4_35b_a3b")
+        self.assertEqual(resolve({**QWEN, "qwen4exp.block_count": 65})["identity"]["id"], "generic")
+        # no DFlash2 draft for Agnes, and reasoning_effort="medium" is accepted
+        o = SimpleNamespace(dflash2="auto", dflash2_n_max=7, effort="off", backend="native",
+                            wide_verify=None, learn=False, prompt_ckpts=None, requant="auto", kv_type_k=None, kv_type_v=None)
+        notes = fit_options(o, p)
+        self.assertIsNone(o.dflash2); self.assertEqual(o.dflash2_n_max, 0)
+        self.assertTrue(any("--dflash2 ignored" in n for n in notes))
+        pl = make_plan(p, HW, UserConfig(reasoning_effort="medium"), "m")
+        self.assertIn("-cmoe", pl.flags)
+        # must never fall back to Qwen4's mmproj when none is next to the model
+        self.assertIsNone(find_mmproj(p, None))
+
+    @unittest.skipUnless(__import__("os").path.isdir(AGNES_DIR), "Agnes-3.1-Flash not present")
+    def test_real_file(self):
+        from ampere.splits import model_in_dir
+        from ampere.profiles.registry import read_gguf_kv
+        from ampere.vision import find_mmproj
+        m = model_in_dir(AGNES_DIR); kv = read_gguf_kv(m); p = resolve(kv)
+        self.assertEqual(p["identity"]["id"], "agnes_3_1_flash")
+        self.assertEqual(check(p, kv), [])
+        mm = find_mmproj(p, m)
+        self.assertIsNotNone(mm); self.assertIn("Agnes-3.1-Flash", mm)

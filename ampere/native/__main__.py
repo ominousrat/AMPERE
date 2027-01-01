@@ -23,9 +23,9 @@ def _of_model(folder, prefix, stem, suffix, base):
     return max(others, key=os.path.getmtime) if others else None
 
 
-def hot_map_for(path, base=None):
+def hot_map_for(path, base=None, profile_id="qwen4_35b_a3b"):
     """the expert ranking learned by the earlier llama.cpp GPU mode, as a seed for the engine's VRAM bank"""
-    return _of_model("~/.cache/ampere", "qwen4_35b_a3b-", _stem(path), "-hot.bin", base)
+    return _of_model("~/.cache/ampere", f"{profile_id}-", _stem(path), "-hot.bin", base)
 
 
 def imatrix_for(path, base=None):
@@ -80,7 +80,10 @@ def open_model(o):
     env = {}
     base = kv.get("general.basename") or kv.get("general.name")
     qwen = arch == "qwen4exp"
-    hot = hot_map_for(path, base) if qwen else None
+    if qwen:
+        from ampere.profiles.registry import resolve
+        prof_id = resolve(kv)["identity"]["id"]
+    hot = hot_map_for(path, base, prof_id) if qwen else None
     if hot:
         env["AE_HOT_MAP"] = hot
     im = imatrix_for(path, base) if qwen else None

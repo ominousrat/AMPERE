@@ -4,7 +4,8 @@
 """
 import argparse, glob, hashlib, os, sys, urllib.request
 
-from ampere.profiles.registry import load_profiles
+from ampere.profiles.registry import load_profiles, read_gguf_kv, resolve
+from ampere.splits import model_in_dir
 
 OUT_DIR = os.path.expanduser("~/models-ampere")
 
@@ -18,6 +19,8 @@ def find_mmproj(profile, model_path=None):
         hits = sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(model_path))), "*mmproj*.gguf")))
         if hits:
             return hits[0]
+    if not cfg.get("name"):
+        return None
     p = os.path.join(OUT_DIR, cfg["name"])
     return p if os.path.exists(p) else None
 
@@ -37,8 +40,8 @@ def choose(profile, model_path, opt):
 
 def setup(profile_id):
     cfg = load_profiles()[profile_id].get("vision", {})
-    if not cfg.get("supported"):
-        sys.exit(f"profile {profile_id} has no vision file")
+    if not cfg.get("supported") or not cfg.get("repo"):
+        sys.exit(f"profile {profile_id} has no downloadable vision file")
     out = os.path.join(OUT_DIR, cfg["name"])
     if os.path.exists(out):
         print(f"already there: {out}"); return out
@@ -59,13 +62,15 @@ def setup(profile_id):
 def main(argv=None):
     a = argparse.ArgumentParser(prog="ampere.vision")
     a.add_argument("action", choices=["setup", "find"])
-    a.add_argument("--profile", default="qwen4_35b_a3b")
+    a.add_argument("--profile", default=None)
     a.add_argument("--model", default=None)
     o = a.parse_args(argv)
     if o.action == "setup":
-        setup(o.profile)
+        setup(o.profile or "qwen4_35b_a3b")
     else:
-        print(find_mmproj(load_profiles()[o.profile], o.model) or "")
+        model = model_in_dir(o.model) if o.model and os.path.isdir(o.model) else o.model
+        prof = load_profiles()[o.profile] if o.profile else (resolve(read_gguf_kv(model)) if model else load_profiles()["qwen4_35b_a3b"])
+        print(find_mmproj(prof, model) or "")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ tier = "optimized"
 architecture = "qwen4exp"
 min_experts = 256
 expert_used = 8
+block_count = 41
 
 [layers]
 count = 40

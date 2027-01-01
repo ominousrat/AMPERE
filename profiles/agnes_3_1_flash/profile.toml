@@ -1,0 +1,74 @@
+schema_version = 1
+# Agnes-3.1-Flash (Sapiens AI): qwen4exp architecture with 48 trunk layers + 1 MTP block (49 total: 36 GDN recurrent + 12 full
+# attention + 1 MTP), 256 routed experts (8 used, 1 shared), 20B per-layer n-gram table (Q4_0 in IQ4_XS), Qwen3-VL 27-layer ViT.
+# Checked against Agnes-3.1-Flash-IQ4_XS.gguf with tools/gguf_dump.py, 2027-01-01.
+[identity]
+id = "agnes_3_1_flash"
+display = "Agnes-3.1-Flash"
+tier = "optimized"
+
+[match]
+architecture = "qwen4exp"
+min_experts = 256
+expert_used = 8
+block_count = 49
+
+[layers]
+count = 48
+total_blocks = 49
+recurrent_key = "qwen4exp.attention.recurrent_layers"
+mtp_blocks = [48]
+
+[moe]
+experts = 256
+used = 8
+shared = 1
+
+[ngram]
+tensor = "per_layer_token_embd.weight"
+rows_per_token = 16
+modes = ["ram", "ssd"]
+default_mode = "ssd"
+
+[mtp]
+supported = true
+depth_default = 2
+depth_max = 8
+draft_vocab = 65536
+requires_patch = []
+
+[spec]
+ngram_default = "ngram-simple"
+
+[looping]
+supported = false
+
+[thinking]
+reasoning_effort = ["xhigh", "high", "medium", "low", "off"]
+preserve_thinking = true
+
+[memory]
+# fallbacks for when the GGUF can't be read; the planner reads the real sizes from the file (IQ4_XS values here)
+hot_dense_gib = 2.67         # VRAM weights with -cmoe: all but the routed experts, the n-gram table and token_embd
+routed_experts_gib = 19.13   # trunk routed experts (blk.0-47); GPU mode pins (this - cache) in RAM
+kv_elems_per_token = 15360   # 12 attention layers x (1024 compressed K/V + 256 indexer) elements
+overhead_gib = 0.35          # compute + 36 recurrent layers state + slack
+mtp_ctx_gib = 0.33
+mtp_kv_elems_per_token = 1280
+slot_extra_mib = 282         # 36/30 x Qwen4-35B-A3B's 235 MiB per extra --users slot
+kv_default = "q8_0"
+
+[prefill]
+ubatch_default = 1024
+ubatch_extra_gib = { "512" = 0.0, "1024" = 0.26, "2048" = 0.80 }
+
+[moe_cache]
+spare = 16
+
+[dflash2]
+supported = false
+
+[vision]
+# Companion mmproj-Agnes-3.1-Flash-{BF16,F16}.gguf ships alongside the model file; runs on the CPU.
+supported = true
+image_max_tokens = 1024

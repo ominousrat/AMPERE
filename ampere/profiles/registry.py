@@ -53,10 +53,11 @@ def score(profile, kv):
     m = profile.get("match", {}); arch = kv.get("general.architecture")
     if m.get("architecture") == "*": return 0.1
     if m.get("architecture") != arch: return 0.0
+    if m.get("block_count") and kv.get(f"{arch}.block_count") != m["block_count"]: return 0.0
     s = 0.5
     if m.get("min_experts") and expert_count(kv, arch) >= m["min_experts"]: s += 0.25
     if m.get("expert_used") and kv.get(f"{arch}.expert_used_count") == m["expert_used"]: s += 0.25
-    if m.get("block_count") and kv.get(f"{arch}.block_count") == m["block_count"]: s += 0.5   # dense models: no expert keys to match
+    if m.get("block_count") and not m.get("min_experts"): s += 0.5   # dense models: no expert keys to match
     return s
 
 def resolve(kv):

@@ -81,6 +81,17 @@ inline void deq_q6_k(const uint8_t * b, float * y, int n) {
     }
 }
 
+inline void deq_q4_0(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 32; ++i, b += 18) {
+        const float d = rd16(b);
+        for (int j = 0; j < 16; ++j) {
+            y[j] = ((int) (b[2 + j] & 0xf) - 8) * d;
+            y[j + 16] = ((int) (b[2 + j] >> 4) - 8) * d;
+        }
+        y += 32;
+    }
+}
+
 inline void deq_q8_0(const uint8_t * b, float * y, int n) {
     for (int i = 0; i < n / 32; ++i, b += 34) {
         const float d = rd16(b);
@@ -194,6 +205,7 @@ inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
     switch (t) {
         case 0: memcpy(y, src, (size_t) n * 4); return;
         case 1: for (int i = 0; i < n; ++i) { uint16_t h; memcpy(&h, src + 2 * i, 2); y[i] = fp16_to_f32(h); } return;
+        case 2: deq_q4_0(src, y, n); return;
         case 30: for (int i = 0; i < n; ++i) { uint16_t h; memcpy(&h, src + 2 * i, 2); y[i] = bf16_to_f32(h); } return;
         case 8: deq_q8_0(src, y, n); return;
         case 12: deq_q4_k(src, y, n); return;
@@ -704,7 +716,7 @@ inline int dense_layout(int type, int K, size_t rows, size_t rb_src, const uint8
 }
 
 inline bool deq_supported(uint32_t t) {
-    return t == 0 || t == 1 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23 ||
+    return t == 0 || t == 1 || t == 2 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23 ||
            t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M
 }
 
