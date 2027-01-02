@@ -11,8 +11,8 @@ import argparse, glob, json, os, subprocess, sys, urllib.request
 from ampere.profiles.registry import load_profiles, read_gguf_kv
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT_DIR = os.path.expanduser("~/models-ampere")
-VENV = os.path.expanduser("~/.cache/ampere/convert-venv")
+OUT_DIR = os.environ.get("AMPERE_QUANT_DIR") or os.path.expanduser("~/models-ampere")
+VENV = os.path.join(os.environ.get("AMPERE_CACHE") or os.path.expanduser("~/.cache/ampere"), "convert-venv")
 SEARCH = [OUT_DIR, os.path.expanduser("~/models")]
 
 
@@ -65,7 +65,7 @@ def _get(url, dst):
 
 
 def _venv():
-    py = os.path.join(VENV, "bin", "python")
+    py = os.path.join(VENV, "Scripts", "python.exe") if os.name == "nt" else os.path.join(VENV, "bin", "python")
     try:
         subprocess.run([py, "-c", "import torch, gguf, transformers"], check=True, capture_output=True)
         return py
@@ -74,7 +74,8 @@ def _venv():
     print(f"creating converter venv {VENV} (CPU torch, ~1 GB)")
     subprocess.run([sys.executable, "-m", "venv", VENV], check=True)
     pip = [py, "-m", "pip", "install", "-q"]
-    subprocess.run(pip + ["--index-url", "https://download.pytorch.org/whl/cpu", "torch"], check=True)
+    idx_flag = "--extra-index-url" if os.name == "nt" else "--index-url"
+    subprocess.run(pip + [idx_flag, "https://download.pytorch.org/whl/cpu", "torch"], check=True)
     subprocess.run(pip + ["numpy", "safetensors", "sentencepiece", "transformers", "protobuf", "jinja2"], check=True)
     subprocess.run(pip + ["-e", os.path.join(ROOT, "third_party", "llama.cpp", "gguf-py")], check=True)
     return py

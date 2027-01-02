@@ -8,7 +8,7 @@ import base64, binascii, collections, ctypes, hashlib, os, threading, time
 from ampere.hw.detect import physical_cores
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-LIB = os.path.join(ROOT, "build", "cpu", "bin", "libampere_vision.so")
+LIB = os.path.join(ROOT, "build", "cpu", "bin", "ampere_vision.dll" if os.name == "nt" else "libampere_vision.so")
 IMG_BASE = 1 << 32
 MAX_TOKENS = 16384              # ids per image: 14 bits
 KINDS = ("image", "image_url")  # content types the chat template turns into one image placeholder
@@ -90,6 +90,11 @@ class VisionEncoder:
         self.h = None
 
     def _open(self):
+        if os.name == "nt":
+            try:
+                os.add_dll_directory(os.path.dirname(os.path.abspath(self.lib)))
+            except OSError:
+                pass
         L = self.L = ctypes.CDLL(self.lib)
         vp, ci = ctypes.c_void_p, ctypes.c_int
         L.av_load.restype = vp; L.av_load.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ci, ci]

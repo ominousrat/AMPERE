@@ -1,6 +1,7 @@
 // Batched kernels (prefill / verification) for Qwen4-35B-A3B on RDNA4. See batch.hpp.
 // Semantics follow the decode megakernel (mega.hip) op for op; batched prefill is checked against token-by-token decode.
 #include "batch.hpp"
+#include "wmma_compat.hpp"
 #include "quant.hpp"
 #include "q8.hpp"
 #include "wmma_q8.hpp"
@@ -21,7 +22,7 @@ static dim3 pad_x(unsigned x, unsigned y) { return dim3(slow_blocks((size_t) x *
 // ---------------------------------------------------------------- tiled GEMM with dequantization
 constexpr int TM = 64, TK = 64;
 
-#if defined(__GFX12__)
+#if defined(__GFX12__) || defined(__GFX11__)
 // RDNA4 matrix cores: v_wmma_f32_16x16x16_f16 (wave32). Fragment layout on gfx12: lane l holds A row l%16 and B column
 // l%16 at K = 8*(l/16) .. +7; the f32 result holds column l%16, rows 8*(l/16) .. +7.
 typedef _Float16 h8 __attribute__((ext_vector_type(8)));
@@ -74,7 +75,7 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int n
                 for (int j = 0; j < NB; ++j) {
                     const int tb = 2 * (w >> 2) + j;
                     const h8 b = *(const h8 *) &Bs[(tb * 16 + l16) * LD + kk + kh8];
-                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[j]);
+                    acc[j] = ae_wmma::wmma_f32_16x16x16_f16(a, b, acc[j]);
                 }
             }
         } else if constexpr (TN == 32) {
@@ -83,14 +84,14 @@ __device__ __forceinline__ void tile_gemm(int kb, int K, int KR, int nrow, int n
             for (int kk = 0; kk < TK; kk += 16) {
                 const h8 a = *(const h8 *) &As[(rb * 16 + l16) * LD + kk + kh8];
                 const h8 b = *(const h8 *) &Bs[(tb * 16 + l16) * LD + kk + kh8];
-                acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[0]);
+                acc[0] = ae_wmma::wmma_f32_16x16x16_f16(a, b, acc[0]);
             }
         } else {
 #pragma unroll
             for (int kk = (w >> 2) * 32; kk < (w >> 2) * 32 + 32; kk += 16) {
                 const h8 a = *(const h8 *) &As[(rb * 16 + l16) * LD + kk + kh8];
                 const h8 b = *(const h8 *) &Bs[l16 * LD + kk + kh8];
-                acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[0]);
+                acc[0] = ae_wmma::wmma_f32_16x16x16_f16(a, b, acc[0]);
             }
         }
         __syncthreads();
@@ -1040,7 +1041,7 @@ void qsa_score_batch_k(const float * __restrict__ idx_q, int ld, const __half * 
                 } else {
                     for (int j = 0; j < 8; ++j) qa[j] = (_Float16) 0.f;
                 }
-                a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa, kb[ks], a);
+                a = ae_wmma::wmma_f32_16x16x16_f16(qa, kb[ks], a);
             }
             const float s0 = fmaxf(a[0], 0.f) + fmaxf(a[1], 0.f) + fmaxf(a[2], 0.f) + fmaxf(a[3], 0.f);
             const float s1 = fmaxf(a[4], 0.f) + fmaxf(a[5], 0.f) + fmaxf(a[6], 0.f) + fmaxf(a[7], 0.f);

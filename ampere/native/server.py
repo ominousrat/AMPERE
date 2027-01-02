@@ -681,8 +681,11 @@ def make_handler(M: Model):
         def _json(self, code, obj):
             b = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code); self._cors()
-            self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(b)))
             self.end_headers(); self.wfile.write(b)
+            self.close_connection = True
 
         def _err(self, code, msg, typ="invalid_request_error"):
             self._json(code, {"error": {"code": code, "message": msg, "type": typ}})
@@ -762,7 +765,11 @@ def make_handler(M: Model):
                 kind = item[0]
                 if kind == "token":
                     _, tok, piece, timings = item
-                    if on_piece and on_piece(tok, piece, timings) is False:
+                    try:
+                        keep = (on_piece(tok, piece, timings) is not False) if on_piece else True
+                    except OSError:
+                        keep = False
+                    if not keep:
                         job.cancelled.set()
                         M.sched.wake()
                         return Result(prompt_total=len(ids), finish_reason="cancelled")
@@ -887,6 +894,140 @@ def make_handler(M: Model):
                 self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
     return H
+
+
+_LOADING_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AMPERE - Loading model</title>
+<style>
+  body { margin: 0; background: #141414; color: #e8e8e8; font: 15px/1.5 system-ui, -apple-system, sans-serif;
+         display: flex; align-items: center; justify-content: center; height: 100vh; }
+  .card { text-align: center; padding: 32px 40px; border: 1px solid #2c2c2c; border-radius: 12px; background: #1b1b1b; max-width: 520px; }
+  .spin { width: 32px; height: 32px; margin: 0 auto 18px; border: 3px solid #333; border-top-color: #7ee7b7;
+          border-radius: 50%; animation: r 0.9s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+  h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
+  p { margin: 0; color: #9a9a9a; font-size: 14px; }
+  .err { color: #ff8a8a; margin-top: 14px; white-space: pre-wrap; text-align: left; font-family: monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="spin" id="spin"></div>
+  <h1 id="title">Loading model&hellip;</h1>
+  <p id="sub">%MODEL% &mdash; this page reloads automatically when ready.</p>
+  <div class="err" id="err"></div>
+</div>
+<script>
+async function poll() {
+  try {
+    const r = await fetch('/health', { cache: 'no-store' });
+    if (r.ok) { location.reload(); return; }
+    if (r.status === 500) {
+      const d = await r.json().catch(() => ({}));
+      document.getElementById('spin').style.display = 'none';
+      document.getElementById('title').textContent = 'Model load failed';
+      document.getElementById('err').textContent = (d.error && d.error.message) || 'Unknown error';
+      return;
+    }
+  } catch (e) {}
+  setTimeout(poll, 1500);
+}
+poll();
+</script>
+</body>
+</html>
+"""
+
+
+def serve_loading(loader, name="model", host="0.0.0.0", port=8080):
+    """Listen immediately on host:port and report 503 'Loading model' (like llama-server) until loader() returns."""
+    import html, signal
+    state = {"model": None, "handler": None, "error": None, "ready": threading.Event()}
+
+    class LoadingH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *a):
+            pass
+
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def _json(self, code, obj):
+            b = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code); self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers(); self.wfile.write(b)
+            self.close_connection = True
+
+        def do_OPTIONS(self):
+            self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
+
+        def _reply_loading(self):
+            if state["error"] is not None:
+                return self._json(500, {"error": {"code": 500, "message": state["error"], "type": "server_error"}})
+            p = self.path.split("?")[0]
+            if self.command == "GET" and p in ("/", "/index.html"):
+                b = _LOADING_HTML.replace("%MODEL%", html.escape(name)).encode("utf-8")
+                self.send_response(503); self._cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Retry-After", "2")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers(); self.close_connection = True; return self.wfile.write(b)
+            return self._json(503, {"error": {"code": 503, "message": "Loading model", "type": "unavailable_error"}})
+
+        def do_GET(self):
+            return self._reply_loading()
+
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 0:
+                    self.rfile.read(n)
+            except ValueError:
+                pass
+            return self._reply_loading()
+
+    httpd = ThreadingHTTPServer((host, port), LoadingH)
+    httpd.daemon_threads = True
+
+    def term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, term)
+
+    def _load():
+        try:
+            m = loader()
+        except Exception as e:
+            traceback.print_exc()
+            state["error"] = f"{type(e).__name__}: {e}"
+            print(f"ampere-native: failed to load {name}: {state['error']}", flush=True)
+            return
+        state["model"] = m
+        httpd.RequestHandlerClass = make_handler(m)
+        state["ready"].set()
+        slots = f" ({m.n_slots} slots)" if getattr(m, "n_slots", 1) > 1 else ""
+        print(f"ampere-native: serving {m.name} on http://{host}:{port}{slots}", flush=True)
+
+    th = threading.Thread(target=_load, name="ae-loader", daemon=True)
+    th.start()
+    print(f"ampere-native: listening on http://{host}:{port} (loading {name}...)", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        if state["model"] is not None:
+            shutdown_engine(state["model"])
 
 
 def serve(model: Model, host="0.0.0.0", port=8080):

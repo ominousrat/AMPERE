@@ -92,6 +92,36 @@ inline void deq_q4_0(const uint8_t * b, float * y, int n) {
     }
 }
 
+inline void deq_q3_k(const uint8_t * b, float * y, int n) {
+    for (int i = 0; i < n / 256; ++i, b += 110) {
+        const uint8_t * hm = b, * qs = b + 32;
+        uint32_t aux[4];
+        memcpy(aux, b + 96, 12);
+        const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const int8_t * scales = (const int8_t *) aux;
+        const float d_all = rd16(b + 108);
+        int is = 0;
+        uint8_t m = 1;
+        const uint8_t * q = qs;
+        for (int n2 = 0; n2 < 256; n2 += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                float dl = d_all * (scales[is++] - 32);
+                for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                dl = d_all * (scales[is++] - 32);
+                for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                shift += 2; m <<= 1;
+            }
+            q += 32;
+        }
+    }
+}
+
 inline void deq_q8_0(const uint8_t * b, float * y, int n) {
     for (int i = 0; i < n / 32; ++i, b += 34) {
         const float d = rd16(b);
@@ -208,6 +238,7 @@ inline void deq_row(uint32_t t, const uint8_t * src, float * y, int n) {
         case 2: deq_q4_0(src, y, n); return;
         case 30: for (int i = 0; i < n; ++i) { uint16_t h; memcpy(&h, src + 2 * i, 2); y[i] = bf16_to_f32(h); } return;
         case 8: deq_q8_0(src, y, n); return;
+        case 11: deq_q3_k(src, y, n); return;
         case 12: deq_q4_k(src, y, n); return;
         case 13: deq_q5_k(src, y, n); return;
         case 14: deq_q6_k(src, y, n); return;
@@ -716,7 +747,7 @@ inline int dense_layout(int type, int K, size_t rows, size_t rb_src, const uint8
 }
 
 inline bool deq_supported(uint32_t t) {
-    return t == 0 || t == 1 || t == 2 || t == 30 || t == 8 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23 ||
+    return t == 0 || t == 1 || t == 2 || t == 30 || t == 8 || t == 11 || t == 12 || t == 13 || t == 14 || t == 20 || t == 23 ||
            t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M
 }
 

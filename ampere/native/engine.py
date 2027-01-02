@@ -2,8 +2,8 @@
 import ctypes, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-LIB = os.path.join(ROOT, "engine", "build", "libampere_engine.so")
-LIBS = {"nemochonk": os.path.join(ROOT, "engine", "build", "libampere_nemo.so")}   # by general.architecture; LIB for the others
+LIB = os.path.join(ROOT, "engine", "build", "ampere_engine.dll" if os.name == "nt" else "libampere_engine.so")
+LIBS = {"nemochonk": os.path.join(ROOT, "engine", "build", "ampere_nemo.dll" if os.name == "nt" else "libampere_nemo.so")}   # by general.architecture; LIB for the others
 
 
 class EngineError(RuntimeError):
@@ -22,7 +22,20 @@ class Engine:
             os.environ[k] = str(v)
         path = lib or os.environ.get("AE_LIB") or LIB   # AE_LIB: another build of the library (A/B timing)
         if not os.path.exists(path):
-            raise EngineError(f"{path} is missing: build it with ./ampere.sh engine-build")
+            raise EngineError(f"{path} is missing: build it with {'engine/build_win.ps1' if os.name == 'nt' else './ampere.sh engine-build'}")
+        if os.name == "nt":
+            import glob
+            dll_dirs = [
+                os.path.dirname(path),
+                os.path.join(os.environ.get("ROCM_PATH", ""), "bin"),
+                os.path.join(os.environ.get("HIP_PATH", ""), "bin"),
+            ] + sorted(glob.glob(r"C:\Program Files\AMD\ROCm\*\bin"), reverse=True)
+            for d in dll_dirs:
+                if d and os.path.isdir(d):
+                    try:
+                        os.add_dll_directory(d)
+                    except OSError:
+                        pass
         L = self.lib = ctypes.CDLL(path)
         vp, c_int, c_float, c_double = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_double
         L.ae_load.restype = vp; L.ae_load.argtypes = [ctypes.c_char_p, c_int, c_double]

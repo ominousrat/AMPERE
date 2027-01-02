@@ -1,5 +1,9 @@
 """Profile loader + GGUF header reader + matcher + `check` (asserts profile claims against the real file)."""
-import glob, pathlib, struct, tomllib
+import glob, pathlib, struct
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 _T = {0:'B',1:'b',2:'H',3:'h',4:'I',5:'i',6:'f',7:'?',10:'Q',11:'q',12:'d'}
 

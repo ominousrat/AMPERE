@@ -11,11 +11,8 @@
 #include <mutex>
 #include <algorithm>
 #include <atomic>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
+#include "win_compat.hpp"
 #include <thread>
-#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -594,11 +591,10 @@ struct ae_engine {
 };
 
 std::string ae_engine::counts_path() const {
-    std::string b = model_path.substr(model_path.find_last_of('/') + 1);
+    std::string b = ae_os::basename_of(model_path);
     auto p = b.find("-00001-of-"); if (p != std::string::npos) b = b.substr(0, p);
     if (b.size() > 5 && b.substr(b.size() - 5) == ".gguf") b = b.substr(0, b.size() - 5);
-    const char * home = getenv("HOME");
-    return std::string(home ? home : ".") + "/.cache/ampere/engine-" + b + "-counts.bin";
+    return ae_os::cache_dir() + "/engine-" + b + "-counts.bin";
 }
 
 // ------------------------------------------------------------------ load-time re-quantization (lossy; AE_REQUANT=off)
@@ -615,15 +611,16 @@ std::string ae_engine::counts_path() const {
 // llama-quantize's on these tensors. The converted tensors are cached in ~/.cache/ampere (keyed by model, imatrix and
 // settings) and mapped from there.
 static std::string model_stem(const std::string & path) {
-    std::string b = path.substr(path.find_last_of('/') + 1);
+    std::string b = ae_os::basename_of(path);
     const auto sp = b.find("-00001-of-");
     if (sp != std::string::npos) return b.substr(0, sp);
     return b.size() > 5 && b.substr(b.size() - 5) == ".gguf" ? b.substr(0, b.size() - 5) : b;
 }
 static bool file_id(const std::string & p, uint64_t & h) {   // mixes size and mtime of p into h (FNV-1a)
-    struct stat st; if (stat(p.c_str(), &st) != 0) return false;
+    uint64_t sz = 0; int64_t mt = 0;
+    if (!ae_os::file_stat(p, sz, mt)) return false;
     auto mix = [&](const void * d, size_t n) { for (size_t i = 0; i < n; ++i) { h ^= ((const uint8_t *) d)[i]; h *= 1099511628211ull; } };
-    mix(p.data(), p.size()); mix(&st.st_size, sizeof st.st_size); mix(&st.st_mtim.tv_sec, sizeof st.st_mtim.tv_sec);
+    mix(p.data(), p.size()); mix(&sz, sizeof sz); mix(&mt, sizeof mt);
     return true;
 }
 void ae_engine::requant(const std::string & path) {
@@ -633,11 +630,9 @@ void ae_engine::requant(const std::string & path) {
     const bool explicit_groups = mode != "auto";
     const bool g_dense = !explicit_groups || mode.find("dense") != std::string::npos;
     const bool g_out = !explicit_groups || mode.find("output") != std::string::npos;
-    const char * home = getenv("HOME");
     const std::string stem = model_stem(path);
-    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : std::string(home ? home : ".") + "/models-ampere/" + stem + ".imatrix.gguf";
-    struct stat ist;
-    const bool have_im = stat(im.c_str(), &ist) == 0;
+    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : ae_os::models_ampere_dir() + "/" + stem + ".imatrix.gguf";
+    const bool have_im = ae_os::file_exists(im);
     if (!have_im && !explicit_groups) {
         fprintf(stderr, "ae: no importance matrix (%s): the weights stay as they are (AE_REQUANT=dense,output converts "
                         "without one, at about 5x the quality loss)\n", im.c_str());
@@ -685,7 +680,7 @@ void ae_engine::requant(const std::string & path) {
     for (const auto & x : skips) ver += "|" + x;
     for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
     char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
-    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere", cpath = dir + "/" + stem + (q4 ? "-q4k-" : "-q5k-") + kh + ".bin";
+    const std::string dir = ae_os::cache_dir(), cpath = dir + "/" + stem + (q4 ? "-q4k-" : "-q5k-") + kh + ".bin";
     // layout: "AERQ", u32 version, u64 key, u32 n, then per tensor u64 offset, u64 bytes; data at 4096-aligned offsets
     std::vector<uint64_t> off(todo.size()), len(todo.size());
     uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
@@ -695,14 +690,9 @@ void ae_engine::requant(const std::string & path) {
     }
     const uint64_t total = pos;
     auto map_cache = [&]() -> const uint8_t * {
-        const int fd = ::open(cpath.c_str(), O_RDONLY);
-        if (fd < 0) return nullptr;
-        struct stat st; fstat(fd, &st);
-        if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
-        void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (p == MAP_FAILED) return nullptr;
-        const uint8_t * b = (const uint8_t *) p;
+        ae_os::FileMap m = ae_os::mmap_readonly(cpath);
+        if (!m.ptr || m.size != total) { ae_os::munmap_readonly(m); return nullptr; }
+        const uint8_t * b = (const uint8_t *) m.ptr;
         uint32_t ver_, n_; uint64_t key_;
         memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
         bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
@@ -710,8 +700,8 @@ void ae_engine::requant(const std::string & path) {
             uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
             ok = o == off[i] && l == len[i];
         }
-        if (!ok) { munmap(p, total); return nullptr; }
-        f.maps.push_back({p, total});
+        if (!ok) { ae_os::munmap_readonly(m); return nullptr; }
+        f.maps.push_back(m);
         return b;
     };
     const double t0 = now();
@@ -720,7 +710,7 @@ void ae_engine::requant(const std::string & path) {
     if (!cached) {
         gguf::File I;
         if (have_im) I.open_split(im);
-        mkdir(dir.c_str(), 0755);
+        ae_os::mkdir_p(dir);
         const std::string tmp = cpath + ".tmp";
         FILE * fo = fopen(tmp.c_str(), "wb");
         if (!fo) throw std::runtime_error("re-quantization: cannot write " + tmp);
@@ -762,7 +752,7 @@ void ae_engine::requant(const std::string & path) {
             if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
         }
         ok = (fclose(fo) == 0) && ok;
-        if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("re-quantization: writing " + cpath + " failed (disk full?)"); }
+        if (!ok || !ae_os::replace_file(tmp, cpath)) { ae_os::remove_file(tmp); throw std::runtime_error("re-quantization: writing " + cpath + " failed (disk full?)"); }
         fprintf(stderr, "ae: re-quantized %zu tensors to %s (%d with importance weights from %s) in %.1fs\n",
                 todo.size(), q4 ? "Q4_K" : "Q5_K", n_imp, have_im ? im.c_str() : "nowhere", now() - t0);
         cb = map_cache();
@@ -791,12 +781,10 @@ void ae_engine::requant_experts(const std::string & path) {
             if (!p.empty()) skips.push_back(p);
             x = c == std::string::npos ? "" : x.substr(c + 1);
         }
-    const char * home = getenv("HOME");
     const std::string stem = model_stem(path);
-    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : std::string(home ? home : ".") + "/models-ampere/" + stem + ".imatrix.gguf";
-    struct stat ist;
+    const std::string im = getenv("AE_IMATRIX") ? getenv("AE_IMATRIX") : ae_os::models_ampere_dir() + "/" + stem + ".imatrix.gguf";
     const bool no_im = getenv("AE_EXP_NO_IMATRIX") && atoi(getenv("AE_EXP_NO_IMATRIX")) != 0;
-    const bool have_im = !no_im && stat(im.c_str(), &ist) == 0;
+    const bool have_im = !no_im && ae_os::file_exists(im);
     std::vector<gguf::Tensor *> todo;
     size_t before = 0, after = 0;
     for (int il = 0; il < n_layer; ++il) {
@@ -823,7 +811,7 @@ void ae_engine::requant_experts(const std::string & path) {
     for (const auto & x : skips) ver += "|" + x;
     for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
     char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
-    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere", cpath = dir + "/" + stem + "-exps-hq3-" + kh + ".bin";
+    const std::string dir = ae_os::cache_dir(), cpath = dir + "/" + stem + "-exps-hq3-" + kh + ".bin";
     std::vector<uint64_t> off(todo.size()), len(todo.size());
     uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
     for (size_t i = 0; i < todo.size(); ++i) {
@@ -832,14 +820,9 @@ void ae_engine::requant_experts(const std::string & path) {
     }
     const uint64_t total = pos;
     auto map_cache = [&]() -> const uint8_t * {
-        const int fd = ::open(cpath.c_str(), O_RDONLY);
-        if (fd < 0) return nullptr;
-        struct stat st; fstat(fd, &st);
-        if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
-        void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (p == MAP_FAILED) return nullptr;
-        const uint8_t * b = (const uint8_t *) p;
+        ae_os::FileMap m = ae_os::mmap_readonly(cpath);
+        if (!m.ptr || m.size != total) { ae_os::munmap_readonly(m); return nullptr; }
+        const uint8_t * b = (const uint8_t *) m.ptr;
         uint32_t ver_, n_; uint64_t key_;
         memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
         bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
@@ -847,8 +830,8 @@ void ae_engine::requant_experts(const std::string & path) {
             uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
             ok = o == off[i] && l == len[i];
         }
-        if (!ok) { munmap(p, total); return nullptr; }
-        f.maps.push_back({p, total});
+        if (!ok) { ae_os::munmap_readonly(m); return nullptr; }
+        f.maps.push_back(m);
         return b;
     };
     const double t0 = now();
@@ -857,7 +840,7 @@ void ae_engine::requant_experts(const std::string & path) {
     if (!cached) {
         gguf::File I;
         if (have_im) I.open_split(im);
-        mkdir(dir.c_str(), 0755);
+        ae_os::mkdir_p(dir);
         const std::string tmp = cpath + ".tmp";
         FILE * fo = fopen(tmp.c_str(), "wb");
         if (!fo) throw std::runtime_error("HQ3 expert compression: cannot write " + tmp);
@@ -912,7 +895,7 @@ void ae_engine::requant_experts(const std::string & path) {
             if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
         }
         ok = (fclose(fo) == 0) && ok;
-        if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("HQ3 expert compression: writing " + cpath + " failed"); }
+        if (!ok || !ae_os::replace_file(tmp, cpath)) { ae_os::remove_file(tmp); throw std::runtime_error("HQ3 expert compression: writing " + cpath + " failed"); }
         fprintf(stderr, "ae: compressed %zu expert tensors to HQ3%s (%d with per-expert imatrix LDLQ) in %.1fs\n",
                 todo.size(), have_im ? "-LDLQ" : "", n_ldlq, now() - t0);
         cb = map_cache();
@@ -986,7 +969,7 @@ void ae_engine::load(const std::string & path, int ctx_, double reserve_gib) {
     if (!hq::deq_supported(t_ple->type)) throw std::runtime_error("per_layer_token_embd type " + std::to_string(t_ple->type) + " not supported");
     {   // random row gathers: no readahead around each fault
         const uintptr_t a = (uintptr_t) t_ple->data, pg = a & ~(uintptr_t) 4095;
-        madvise((void *) pg, a + t_ple->nbytes - pg, MADV_RANDOM);
+        ae_os::madvise_random((void *) pg, a + t_ple->nbytes - pg);
     }
 
     HC(hipSetDevice(0));
@@ -1666,8 +1649,7 @@ void ae_engine::init_sere() {
     const double t0 = now();
     const size_t sim_bytes = (size_t) n_layer * 256 * 8;
     std::vector<uint8_t> sim(sim_bytes, 0);
-    const char * home = getenv("HOME");
-    const std::string dir = std::string(home ? home : ".") + "/.cache/ampere";
+    const std::string dir = ae_os::cache_dir();
     const std::string cpath = dir + "/" + model_stem(model_path) + "-sere-v1.bin";
     bool loaded = false;
     if (FILE * fp = fopen(cpath.c_str(), "rb")) {
@@ -1726,7 +1708,7 @@ void ae_engine::init_sere() {
         }
         HC(hipFree(probes_d)); HC(hipFree(out_d));
         avg_cos1 /= (n_layer * 256.0); avg_cos4 /= (n_layer * 256.0);
-        mkdir(dir.c_str(), 0755);
+        ae_os::mkdir_p(dir);
         if (FILE * fp = fopen(cpath.c_str(), "wb")) {
             uint32_t hdr[4] = {0x53455245u, 1u, (uint32_t) n_layer, 256u};
             fwrite(hdr, 4, 4, fp); fwrite(sim.data(), 1, sim_bytes, fp); fclose(fp);
@@ -1981,7 +1963,7 @@ void ae_engine::gather_inputs(const int * toks, int n, float * emb, float * ple)
     for (int i = i0; i < n; ++i)
         for (int j = 0; j < nr[i]; ++j) {
             const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
-            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+            ae_os::madvise_willneed((void *) pg, a + rb - pg);
         }
     const double g1 = now();
     for (int i = i0; i < n; ++i) {
@@ -2021,7 +2003,7 @@ void ae_engine::gather_inputs_tree(const int * toks, const int * parents, int n,
     for (int i = i0; i < n; ++i)
         for (int j = 0; j < nr[i]; ++j) {
             const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[(size_t) i * 64 + j] * rb), pg = a & ~(uintptr_t) 4095;
-            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+            ae_os::madvise_willneed((void *) pg, a + rb - pg);
         }
     const double g1 = now();
     for (int i = i0; i < n; ++i) {
@@ -2115,7 +2097,7 @@ bool ae_engine::wait_kernel(const char * what, int nbl, bool allow_retry) {
             fprintf(stderr, "\n");
             abort();
         }
-        if (wait_us > 0) usleep((useconds_t) wait_us);
+        if (wait_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(wait_us));
 #if defined(__x86_64__) || defined(__i386__)
         else __builtin_ia32_pause();
 #endif
@@ -2495,8 +2477,7 @@ void ae_engine::load_draft(const std::string & path) {
                 const std::string ver = "df-rq-v1|" + std::to_string(tgt) + "|" + std::to_string(todo.size());
                 for (char c : ver) { key ^= (uint8_t) c; key *= 1099511628211ull; }
                 char kh[32]; snprintf(kh, sizeof kh, "%016llx", (unsigned long long) key);
-                const char * home = getenv("HOME");
-                const std::string dir = std::string(home ? home : ".") + "/.cache/ampere";
+                const std::string dir = ae_os::cache_dir();
                 const std::string cpath = dir + "/" + model_stem(path) + (q4 ? "-df-q4k-" : "-df-q5k-") + kh + ".bin";
                 std::vector<uint64_t> off(todo.size()), len(todo.size());
                 uint64_t pos = (24 + 16 * todo.size() + 4095) / 4096 * 4096;
@@ -2506,14 +2487,9 @@ void ae_engine::load_draft(const std::string & path) {
                 }
                 const uint64_t total = pos;
                 auto map_cache = [&]() -> const uint8_t * {
-                    const int fd = ::open(cpath.c_str(), O_RDONLY);
-                    if (fd < 0) return nullptr;
-                    struct stat st; fstat(fd, &st);
-                    if ((uint64_t) st.st_size != total) { ::close(fd); return nullptr; }
-                    void * p = mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
-                    ::close(fd);
-                    if (p == MAP_FAILED) return nullptr;
-                    const uint8_t * b = (const uint8_t *) p;
+                    ae_os::FileMap m = ae_os::mmap_readonly(cpath);
+                    if (!m.ptr || m.size != total) { ae_os::munmap_readonly(m); return nullptr; }
+                    const uint8_t * b = (const uint8_t *) m.ptr;
                     uint32_t ver_, n_; uint64_t key_;
                     memcpy(&ver_, b + 4, 4); memcpy(&key_, b + 8, 8); memcpy(&n_, b + 16, 4);
                     bool ok = memcmp(b, "AERQ", 4) == 0 && ver_ == 1 && key_ == key && n_ == todo.size();
@@ -2521,14 +2497,14 @@ void ae_engine::load_draft(const std::string & path) {
                         uint64_t o, l; memcpy(&o, b + 24 + 16 * i, 8); memcpy(&l, b + 32 + 16 * i, 8);
                         ok = o == off[i] && l == len[i];
                     }
-                    if (!ok) { munmap(p, total); return nullptr; }
-                    dff.maps.push_back({p, total});
+                    if (!ok) { ae_os::munmap_readonly(m); return nullptr; }
+                    dff.maps.push_back(m);
                     return b;
                 };
                 const uint8_t * cb = map_cache();
                 const bool cached = cb != nullptr;
                 if (!cached) {
-                    mkdir(dir.c_str(), 0755);
+                    ae_os::mkdir_p(dir);
                     const std::string tmp = cpath + ".tmp";
                     FILE * fo = fopen(tmp.c_str(), "wb");
                     if (!fo) throw std::runtime_error("draft re-quantization: cannot write " + tmp);
@@ -2560,7 +2536,7 @@ void ae_engine::load_draft(const std::string & path) {
                         if (ok && pad > 0) { std::vector<uint8_t> z((size_t) pad, 0); ok = fwrite(z.data(), 1, z.size(), fo) == z.size(); }
                     }
                     ok = (fclose(fo) == 0) && ok;
-                    if (!ok || rename(tmp.c_str(), cpath.c_str()) != 0) { unlink(tmp.c_str()); throw std::runtime_error("draft re-quantization: writing " + cpath + " failed"); }
+                    if (!ok || !ae_os::replace_file(tmp, cpath)) { ae_os::remove_file(tmp); throw std::runtime_error("draft re-quantization: writing " + cpath + " failed"); }
                     cb = map_cache();
                     if (!cb) throw std::runtime_error("draft re-quantization: cannot map " + cpath);
                 }
@@ -2684,7 +2660,7 @@ void ae_engine::draft_launch(int n_inj, int inj_pos, int nb, int pos, int anchor
         const size_t rb = gguf::row_bytes(t_ple->type, ple_dim);
         for (int j = 0; j < nr; ++j) {
             const uintptr_t a = (uintptr_t) (t_ple->data + (size_t) rows[j] * rb), pg = a & ~(uintptr_t) 4095;
-            madvise((void *) pg, a + rb - pg, MADV_WILLNEED);
+            ae_os::madvise_willneed((void *) pg, a + rb - pg);
         }
         for (int j = 0; j < nr; ++j)
             hq::deq_row(t_ple->type, t_ple->data + (size_t) rows[j] * rb, pre_ple.data() + j * ple_dim, ple_dim);
@@ -2969,11 +2945,12 @@ void ae_engine::save_counts() {
     if (fo) { int32_t hdr[3]; if (fread(hdr, 4, 3, fo) == 3 && hdr[0] == 0x41454354 && hdr[1] == n_layer && hdr[2] == n_expert) { if (fread(old.data(), 4, old.size(), fo) != old.size()) std::fill(old.begin(), old.end(), 0); } fclose(fo); }
     uint64_t tot = 0; for (size_t i = 0; i < c.size(); ++i) { c[i] += old[i]; tot += c[i]; }
     if (tot == 0) return;
+    ae_os::mkdir_p(ae_os::cache_dir());
     const std::string p = counts_path(), tmp = p + ".tmp";
     FILE * fw = fopen(tmp.c_str(), "wb"); if (!fw) return;
     const int32_t hdr[3] = {0x41454354, n_layer, n_expert};
     fwrite(hdr, 4, 3, fw); fwrite(c.data(), 4, c.size(), fw);
-    if (fclose(fw) == 0) rename(tmp.c_str(), p.c_str());
+    if (fclose(fw) == 0) ae_os::replace_file(tmp, p);
 }
 
 // ------------------------------------------------------------------ batched path (prefill / verification)

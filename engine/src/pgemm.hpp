@@ -5,6 +5,7 @@
 //   product  each wave keeps its RW row tiles x TW token tiles of 16 x 16 in registers (f32) and adds TK / 16 WMMAs to each
 // Same f16 operands and the same order of additions as tile_gemm without a K split: bit-identical results.
 #pragma once
+#include "wmma_compat.hpp"
 #include "q8.hpp"
 
 namespace pgemm {
@@ -143,7 +144,7 @@ __device__ __forceinline__ void tile(Lds<RT, TT, TK> & S, int K, int nrow, int n
                 for (int s = 0; s < KS; ++s) {
                     const h8 b = *(const h8 *) &S.b[(tb0 + j) * U + l16][s * U + kh8];
 #pragma unroll
-                    for (int i = 0; i < RW; ++i) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[i][s], b, acc[i][j]);
+                    for (int i = 0; i < RW; ++i) acc[i][j] = ae_wmma::wmma_f32_16x16x16_f16(a[i][s], b, acc[i][j]);
                 }
             }
         }

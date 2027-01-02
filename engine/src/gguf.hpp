@@ -9,10 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "win_compat.hpp"
 
 namespace gguf {
 
@@ -76,9 +73,9 @@ struct Tensor {
 struct File {
     std::map<std::string, Value> kv;
     std::map<std::string, Tensor> tensors;
-    std::vector<std::pair<void *, size_t>> maps;
+    std::vector<ae_os::FileMap> maps;
 
-    ~File() { for (auto & m : maps) munmap(m.first, m.second); }
+    ~File() { for (auto & m : maps) ae_os::munmap_readonly(m); }
 
     const Tensor * get(const std::string & n) const { auto it = tensors.find(n); return it == tensors.end() ? nullptr : &it->second; }
     const Tensor & need(const std::string & n) const {
@@ -89,14 +86,11 @@ struct File {
     const Value * getv(const std::string & k) const { auto it = kv.find(k); return it == kv.end() ? nullptr : &it->second; }
 
     void open_split(const std::string & path) {
-        int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("cannot open " + path);
-        struct stat st; fstat(fd, &st);
-        size_t sz = st.st_size;
-        void * p = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed " + path);
-        maps.push_back({p, sz});
+        ae_os::FileMap m = ae_os::mmap_readonly(path);
+        if (!m.ptr) throw std::runtime_error("cannot open/mmap " + path);
+        void * p = m.ptr;
+        size_t sz = m.size;
+        maps.push_back(m);
         const uint8_t * b = (const uint8_t *) p; size_t o = 0;
         auto rd = [&](void * dst, size_t n) { memcpy(dst, b + o, n); o += n; };
         auto u32 = [&]() { uint32_t v; rd(&v, 4); return v; };
