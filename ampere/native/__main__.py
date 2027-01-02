@@ -146,11 +146,12 @@ def main(argv=None):
     c = sub.add_parser("chat"); add_args(c); c.add_argument("prompt"); c.add_argument("-n", type=int, default=1024)
     c.add_argument("--image", action="append", default=[], metavar="FILE", help="add an image to the prompt (needs --mmproj; repeatable)")
     o = a.parse_args(argv)
-    M = open_model(o)
     if o.cmd == "serve":
-        from ampere.native.server import serve
-        serve(M, o.host, o.port)
+        from ampere.native.server import serve_loading
+        name = o.alias or _stem(o.gguf)
+        serve_loading(lambda: open_model(o), name, o.host, o.port)
         return 0
+    M = open_model(o)
     import base64
     parts = [{"type": "image_url", "image_url": {"url": "data:;base64," + base64.b64encode(open(f, "rb").read()).decode()}} for f in o.image]
     ids, images, thinking, _ = M.chat_ids({"messages": [{"role": "user", "content": parts + [{"type": "text", "text": o.prompt}]}]})
