@@ -251,7 +251,10 @@ def main():
     if plan.pinned_gib: print(f"GPU mode: {plan.pinned_gib:.1f} GiB of cold experts pinned in RAM (GTT {hw.gtt_total_gib:.1f} GiB)")
     if o.cmd == "run":
         if "LLAMA_MOE_CACHE_DUMP" in plan.env: os.makedirs(os.path.dirname(plan.env["LLAMA_MOE_CACHE_DUMP"]), exist_ok=True)
-        sys.stdout.flush(); os.execvpe(cmd[0], cmd, dict(os.environ, **plan.env))
+        sys.stdout.flush()
+        if os.name == "nt":
+            return subprocess.call(cmd, env=dict(os.environ, **plan.env))
+        os.execvpe(cmd[0], cmd, dict(os.environ, **plan.env))
 
 if __name__ == "__main__":
     sys.exit(main())
