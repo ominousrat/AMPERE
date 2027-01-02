@@ -7,10 +7,10 @@ from ampere.planner.plan import make_plan, UserConfig, default_vram_reserve, def
 
 def pick_backend(kv, hw=None):
     """The backend when --backend is not given: native on an AMD dGPU for the models it runs, else llama.cpp for this GPU."""
-    from ampere.native.__main__ import SUPPORTED_ARCH
+    from ampere.native.__main__ import native_supports
     hw = hw or detect()
     b = default_run_backend(hw)
-    if b == "native" and kv.get("general.architecture") not in SUPPORTED_ARCH:
+    if b == "native" and not native_supports(kv):
         return default_backend(hw)
     return b
 
@@ -35,13 +35,13 @@ def fit_options(o, prof):
 
 def run_native(o, prof, kv, experts=None):
     """plan/run on the native engine (engine/, no llama.cpp); experts: "6 instead of 8 (lossy)" with --experts-per-token 6"""
-    from ampere.native.__main__ import SUPPORTED_ARCH, main as native_main
+    from ampere.native.__main__ import SUPPORTED_ARCH, native_supports, main as native_main
     from ampere.native.draft import DFLASH2_N_MAX
     from ampere.native.engine import LIB, LIBS, ROOT
     arch = kv.get("general.architecture")
-    if arch not in SUPPORTED_ARCH:
-        print(f"ampere: the native engine does not run {arch!r} models yet ({prof['identity']['display']}). "
-              f"Supported: {', '.join(sorted(SUPPORTED_ARCH))}. Leave out --backend native to run it with llama.cpp", file=sys.stderr)
+    if not native_supports(kv):
+        print(f"ampere: the native engine does not run {prof['identity']['display']} ({arch!r}) yet. "
+              f"Supported: {', '.join(sorted(SUPPORTED_ARCH))} (qwen4exp 2048-dim / <=256 experts). Leave out --backend native to run it with llama.cpp", file=sys.stderr)
         return 1
     pending = {"--no-mtp": o.no_mtp, "--mtp-depth": o.mtp_depth,
                "--ngram": o.ngram != "auto", "--experts": o.experts != "auto",
@@ -183,7 +183,7 @@ def main():
     if o.backend is None:
         o.backend = pick_backend(kv, hw)
         if default_run_backend(hw) == "native" and o.backend != "native":
-            print(f"the native engine does not run {kv.get('general.architecture')!r} models yet: using llama.cpp ({o.backend})")
+            print(f"the native engine does not run {prof['identity']['display']} ({kv.get('general.architecture')}) yet: using llama.cpp ({o.backend})")
     for note in fit_options(o, prof): print("NOTE:", note)
     experts = None   # set if N is not the model's own number
     if o.experts_per_token is not None:

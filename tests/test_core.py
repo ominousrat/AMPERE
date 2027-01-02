@@ -591,3 +591,50 @@ class TestAgnes31Flash(unittest.TestCase):
         self.assertEqual(check(p, kv), [])
         mm = find_mmproj(p, m)
         self.assertIsNotNone(mm); self.assertIn("Agnes-3.1-Flash", mm)
+
+
+AGNES_PRO_KV = {
+    "general.architecture": "qwen4exp",
+    "qwen4exp.block_count": 56,
+    "qwen4exp.embedding_length": 2560,
+    "qwen4exp.expert_count": 512,
+    "qwen4exp.expert_used_count": 10,
+    "qwen4exp.attention.recurrent_layers": [True, True, True, False] * 14,
+    "qwen4exp.ple.ngram_size": 3,
+    "qwen4exp.ple.heads_per_ngram": 8,
+}
+AGNES_PRO_DIR = "/home/rat/models/Agnes-3.1-Pro-67G"
+
+
+class TestAgnes31Pro(unittest.TestCase):
+    def test_profile_backend_and_placement(self):
+        from ampere.cli import pick_backend
+        from ampere.vision import find_mmproj
+        p = resolve(AGNES_PRO_KV)
+        self.assertEqual(p["identity"]["id"], "agnes_3_1_pro")
+        self.assertEqual(check(p, AGNES_PRO_KV), [])
+        # 2560-dim / 512-expert qwen4exp falls back to llama.cpp (vulkan) instead of native
+        self.assertEqual(pick_backend(AGNES_PRO_KV, HW), "vulkan")
+        self.assertEqual(pick_backend(AGNES_KV, HW), "native")
+        pl = make_plan(p, HW, UserConfig(reasoning_effort="medium"), "m")
+        self.assertEqual(pl.placement["experts"], "ssd")
+        self.assertEqual(pl.placement["ngram"], "ssd")
+        self.assertIn("-cmoe", pl.flags); self.assertIn("--moe-cache-mib", pl.flags)
+        self.assertNotIn("LLAMA_MOE_CACHE_GPU", pl.env)
+        with self.assertRaises(ValueError):
+            make_plan(p, HW, UserConfig(reasoning_effort="high"), "m")
+        self.assertIsNone(find_mmproj(p, None))
+
+    @unittest.skipUnless(__import__("os").path.isdir(AGNES_PRO_DIR), "Agnes-3.1-Pro-67G not present")
+    def test_real_file(self):
+        from ampere.splits import model_in_dir
+        from ampere.profiles.registry import read_gguf_kv
+        from ampere.planner.plan import gguf_sizes
+        from ampere.vision import find_mmproj
+        m = model_in_dir(AGNES_PRO_DIR); kv = read_gguf_kv(m); p = resolve(kv)
+        self.assertEqual(p["identity"]["id"], "agnes_3_1_pro")
+        self.assertEqual(check(p, kv), [])
+        s = gguf_sizes(m)
+        self.assertEqual(s["n_block"], 56); self.assertEqual(s["n_trunk"], 56); self.assertEqual(s["n_expert"], 512)
+        mm = find_mmproj(p, m)
+        self.assertIsNotNone(mm); self.assertIn("Agnes-3.1-Pro", mm)

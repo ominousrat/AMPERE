@@ -91,7 +91,7 @@ def gguf_sizes(model_path, ngram_tensor="per_layer_token_embd.weight"):
     T = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
     n_block, n_nextn, n_expert, sizes = None, 0, 0, []
     try:
-        for path in model_shards(model_path):
+        for shard_idx, path in enumerate(model_shards(model_path)):
             with open(path, "rb") as f:
                 rd = lambda fmt: struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
                 rs = lambda: f.read(rd("Q")).decode("utf-8", "replace")
@@ -104,9 +104,9 @@ def gguf_sizes(model_path, ngram_tensor="per_layer_token_embd.weight"):
                 for _ in range(nk):
                     k = rs(); v = rv(rd("I"))
                     if k == "general.alignment": align = v
-                    elif k.endswith(".block_count"): n_block = v
-                    elif k.endswith(".nextn_predict_layers"): n_nextn = v
-                    elif k.endswith(".expert_count"): n_expert = v
+                    elif shard_idx == 0 and k.endswith(".block_count"): n_block = v
+                    elif shard_idx == 0 and k.endswith(".nextn_predict_layers"): n_nextn = v
+                    elif shard_idx == 0 and k.endswith(".expert_count"): n_expert = v
                 tensors = []
                 for _ in range(nt):
                     name = rs(); nd = rd("I"); [rd("Q") for _ in range(nd)]; rd("I"); tensors.append((rd("Q"), name))

@@ -1,0 +1,71 @@
+schema_version = 1
+# Agnes-3.1-Pro (Agnes AI): 198B qwen4exp MoE with 56 trunk layers (42 GDN recurrent + 14 full attention, no MTP block),
+# embedding_length 2560, 512 routed experts (10 used, 1 shared, FFN 640), 51B per-layer n-gram table (IQ4_NL, 26.82 GiB),
+# companion Qwen3-VL 27-layer ViT (mmproj-Agnes-3.1-Pro-BF16.gguf).
+# Checked against Agnes-3.1-Pro-67G (3-shard GGUF) with tools/gguf_dump.py and llama-server -v, 2027-01-02.
+# The routed experts (58.57 GiB) exceed 30 GiB system RAM, so they stay in the mmapped file with a dynamic VRAM cache
+# (experts_dgpu = "ssd", no GPU-mode pinning), and the native engine falls back to llama.cpp (2560-dim / 512-expert).
+[identity]
+id = "agnes_3_1_pro"
+display = "Agnes-3.1-Pro"
+tier = "supported"
+
+[match]
+architecture = "qwen4exp"
+min_experts = 512
+expert_used = 10
+block_count = 56
+
+[layers]
+count = 56
+total_blocks = 56
+recurrent_key = "qwen4exp.attention.recurrent_layers"
+mtp_blocks = []
+
+[moe]
+experts = 512
+used = 10
+shared = 1
+
+[placement]
+experts_dgpu = "ssd"          # 58.57 GiB routed experts > 30 GiB RAM: VRAM cache + mmapped file, nothing pinned
+
+[ngram]
+tensor = "per_layer_token_embd.weight"
+rows_per_token = 16
+modes = ["ram", "ssd"]
+default_mode = "ssd"
+
+[mtp]
+supported = false
+
+[spec]
+ngram_default = "off"
+
+[looping]
+supported = false
+
+[thinking]
+reasoning_effort = ["xhigh", "medium", "low", "off"]
+preserve_thinking = true
+
+[memory]
+# fallbacks for when the GGUF can't be read; the planner reads the real sizes from the file (67G values here)
+hot_dense_gib = 4.22         # measured 2027-01-02: Vulkan0 model buffer size = 4317.74 MiB
+routed_experts_gib = 58.57   # trunk routed experts (blk.0-55)
+kv_elems_per_token = 17920   # measured 2027-01-02: 14 attention layers x (1024 compressed K/V + 256 indexer) = 595 MiB at 32k q8_0
+overhead_gib = 0.90          # measured 2027-01-02: compute 589.5 + RS 131.3 + rotation 7.2 MiB + slack
+slot_extra_mib = 350         # per extra --users slot beyond the first (42 GDN recurrent layers + per-seq buffers)
+kv_default = "q8_0"
+
+[prefill]
+ubatch_default = 512
+ubatch_extra_gib = { "512" = 0.0, "1024" = 0.50, "2048" = 1.35 }
+
+[dflash2]
+supported = false
+
+[vision]
+# Companion mmproj-Agnes-3.1-Pro-BF16.gguf ships alongside the model file; runs on the CPU.
+supported = true
+image_max_tokens = 1024

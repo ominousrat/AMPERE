@@ -74,7 +74,7 @@ def check(profile, kv):
         eq("total_blocks", L.get("total_blocks"), kv.get(f"{arch}.block_count"))
         rec = kv.get(L.get("recurrent_key", ""), [])
         eq("trunk layers", L.get("count"), len(rec) - len(L.get("mtp_blocks", [])) if rec else None)
-        eq("mtp blocks", len(L.get("mtp_blocks", [])), kv.get(f"{arch}.nextn_predict_layers"))
+        eq("mtp blocks", len(L.get("mtp_blocks", [])), kv.get(f"{arch}.nextn_predict_layers", 0))
     M = profile.get("moe", {})
     eq("experts", M.get("experts"), expert_count(kv, arch)); eq("experts used", M.get("used"), kv.get(f"{arch}.expert_used_count"))
     N = profile.get("ngram")

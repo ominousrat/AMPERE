@@ -9,6 +9,18 @@ from ampere.splits import resolve_split, model_in_dir
 SUPPORTED_ARCH = {"qwen4exp", "nemochonk"}
 
 
+def native_supports(kv):
+    """Whether the native HIP engine can run this model.
+    libampere_engine.so is compiled for 2048-dim / <=256-expert qwen4exp (Qwen4-35B-A3B, Agnes-3.1-Flash);
+    larger qwen4exp models (e.g. Agnes-3.1-Pro: 2560-dim, 512 experts) fall back to llama.cpp."""
+    arch = kv.get("general.architecture")
+    if arch == "nemochonk":
+        return True
+    if arch == "qwen4exp":
+        return kv.get("qwen4exp.embedding_length", 2048) == 2048 and kv.get("qwen4exp.expert_count", 256) <= 256
+    return False
+
+
 def _stem(path):
     return os.path.basename(path).replace("-00001-of-00002", "").removesuffix(".gguf")
 
@@ -75,8 +87,8 @@ def open_model(o):
     path = model_in_dir(o.gguf) if os.path.isdir(o.gguf) else o.gguf
     path = resolve_split(path)
     kv = read_kv(path); arch = kv.get("general.architecture")
-    if arch not in SUPPORTED_ARCH:
-        sys.exit(f"ampere-native: architecture {arch!r} is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))})")
+    if not native_supports(kv):
+        sys.exit(f"ampere-native: this {arch!r} model is not supported by the native engine yet (supported: {', '.join(sorted(SUPPORTED_ARCH))}, qwen4exp 2048-dim / <=256 experts)")
     env = {}
     base = kv.get("general.basename") or kv.get("general.name")
     qwen = arch == "qwen4exp"
