@@ -106,3 +106,12 @@ gfx1151 / Strix Halo (2026-12-10, Vulkan + loader):
   dropped experts' share to the kept ones, and some models derive tensor shapes from that key. Not cut: selections that are not sorted by score (the
   hash layers of DeepSeek V4). Test: `test-llama-archs --moe-experts` (74 MoE architectures, CPU). It needed a NemoChonk fixture, so the plain
   `test-llama-archs` run now gets past that model too.
+- **Agnes-3.1-Pro custom Vulkan & HIP kernels** (2027-01-02, Strix Halo `gfx1151`):
+  - **Vulkan (`ggml-vulkan.cpp`, 4 exact-F32 custom kernels):**
+    - `ampere_hc_down_2560.comp` + `ampere_hc_up_pre_2560.comp`: `n_embd=2560, n_lo=320` hyper-connection mix with branchless aligned 32-bit `Q8_0` loads and exact F32 accumulation (112×/tok, 6.15 → 4.79 ms/tok; `LLAMA_VK_NO_HC_KERNEL=1`, `LLAMA_VK_HC_SG_UP_2560`).
+    - `ampere_moe_down_iq4_nl.comp`: fused `MUL_MAT_ID(IQ4_NL) + MUL(probs) + E VIEWs + (E-1) ADDs` with branchless aligned 32-bit loads + exact F32 FMA (56×/tok, 3.45 → 2.91 ms/tok; `LLAMA_VK_NO_AMPERE_MOE_DOWN=1`, `LLAMA_VK_MOE_DOWN_RPL`, `LLAMA_VK_MOE_DOWN_SG`).
+    - `ampere_moe_gate_up_iq3_xxs.comp`: fused `2× MUL_MAT_ID(IQ3_XXS) + GLU(SWIGLU)` with branchless packed-int8 sign negation + exact F32 dot product (54×/tok, 4.35 → 3.89 ms/tok; `LLAMA_VK_NO_AMPERE_MOE_GU=1`, `LLAMA_VK_MOE_GU_ROWS`, `LLAMA_VK_MOE_GU_SG`).
+    - `ampere_shexp_gate_up_q6_k.comp`: fused `2× MUL_MAT(Q6_K) + GLU(SWIGLU)` for decode (`nt <= 4`) with zero-redundancy 3-word `Q6_K` loads and exact F32 accumulation (56×/tok, 1.33 → 1.00 ms/tok; `LLAMA_VK_NO_AMPERE_SHEXP_Q6K=1`, `LLAMA_VK_SHEXP_Q6K_ROWS`, `LLAMA_VK_SHEXP_Q6K_SG`).
+  - **HIP (`ggml/src/ggml-cuda/ampere-kernels.{cuh,cu}`, `dsv4-hc.cu`, `fusion.cu`, `mmvq-q8-fast.cu`):**
+    - Fixed HIP build in `mmvq-q8-fast.cu` (`warp_reduce_sum` + HIP bit-shift for `__funnelshift_r`).
+    - Added custom HIP fused `HC_MIX` (`2560/320` & `2048/256`, `GGML_HIP_NO_HC_KERNEL=1`), fused `MOE_DOWN_IQ4_NL` (`GGML_HIP_NO_MOE_DOWN=1`), 3-op `HC_POST_SIG`, and opt-in `MOE_GATE_UP_IQ3_XXS` (`GGML_HIP_USE_MOE_GU=1`).

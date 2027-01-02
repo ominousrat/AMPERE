@@ -63,7 +63,7 @@ def main():
     a.add_argument("--extra", default=""); a.add_argument("--pp", action="store_true"); a.add_argument("--no-mtp", action="store_true")
     a.add_argument("--spec-ngram", default=None, help="default: the profile's"); a.add_argument("--mtp-depth", type=int, default=2); a.add_argument("--temp", type=float, default=0.7); a.add_argument("--ubatch", type=int, default=0)
     a.add_argument("--no-decode", action="store_true", help="only the --pp measurement")
-    a.add_argument("--backend", default=None, choices=["vulkan", "cuda"])
+    a.add_argument("--backend", default=None, choices=["vulkan", "cuda", "hip"])
     a.add_argument("--dflash2", action="store_true", help="DFlash2 drafts instead of MTP")
     a.add_argument("--dflash2-n-max", type=int, default=0, help="DFlash2 draft tokens per step (profile default 4)")
     a.add_argument("--plain", action="store_true", help="unpatched llama.cpp at the pin, same flags (build/<backend>-plain)")

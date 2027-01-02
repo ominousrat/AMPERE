@@ -388,7 +388,10 @@ def make_plan(profile, hw, cfg: UserConfig, model_path: str) -> EnginePlan:
         elif unified: f += ["-ngl", "99", "-cmoe"]
         else: f += ["-ngl", "99", "-cmoe"] + (["--moe-cache-mib", str(p.cache_mib)] if p.cache_mib else [])
         if cfg.backend == "cuda": p.env["CUDA_VISIBLE_DEVICES"] = "0"
-        else: p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
+        else:
+            p.env.update(HIP_VISIBLE_DEVICES="0", ROCR_VISIBLE_DEVICES="0", ROCBLAS_USE_HIPBLASLT="1" if hw.hipblaslt_tables else "0")
+            if cfg.backend == "hip" and profile.get("match", {}).get("architecture") == "qwen4exp":
+                p.env["GGML_CUDA_DISABLE_GRAPHS"] = "1"   # HIP graphs stall 6-25 ms/tok between tokens on qwen4exp (gfx1151)
     if cfg.backend == "vulkan" and cfg.gpu_mode and p.cache_mib and mem.get("routed_experts_gib") and not unified and experts == "ram":
         spare = profile.get("moe_cache", {}).get("spare", SPARE_DEFAULT)
         exp_gib = sizes["trunk_experts"] / 2**30 if sizes and sizes["trunk_experts"] else None
