@@ -8,6 +8,7 @@
 //   P V      16 column tiles, f32 accumulation
 // then output = P V / sum * sigmoid(gate), as attn_g_k. q, K, V and P enter the products as f16 like in mattn.hpp.
 #pragma once
+#include "wmma_compat.hpp"
 #include "kv.hpp"
 #include <cfloat>
 
@@ -139,7 +140,7 @@ __global__ __launch_bounds__(256) AE_WAVES(6) void pattn_k(const float * __restr
             for (int d = 0; d < HD / U; ++d)        // two independent chains, so the LDS loads overlap
 #pragma unroll
                 for (int u = 0; u < PT; ++u)
-                    s[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(*(const h8 *) &S.k[u * U + l16][d * U + kh8], qb[d], s[u]);
+                    s[u] = ae_wmma::wmma_f32_16x16x16_f16(*(const h8 *) &S.k[u * U + l16][d * U + kh8], qb[d], s[u]);
             if (p + P - 1 > pos0 + t0) {   // wave-uniform: the step reaches past the wave's first token
                 const int room = lim - p - kh8;
 #pragma unroll
@@ -171,7 +172,7 @@ __global__ __launch_bounds__(256) AE_WAVES(6) void pattn_k(const float * __restr
             for (int u = 0; u < PT; ++u)
 #pragma unroll
                 for (int ct = 0; ct < HD / U; ++ct)
-                    o[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pr[u], *(const h8 *) &S.v[ct * U + l16][u * U + kh8], o[ct]);
+                    o[ct] = ae_wmma::wmma_f32_16x16x16_f16(pr[u], *(const h8 *) &S.v[ct * U + l16][u * U + kh8], o[ct]);
         }
         __syncthreads();
     }

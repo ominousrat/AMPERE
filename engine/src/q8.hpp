@@ -21,14 +21,22 @@ __host__ __device__ inline size_t q6kr_row_bytes(int K) { return ((size_t) K / 2
 // DPP row_xmask inside 16-lane rows, v_permlanex16 across them (__shfl_xor goes through ds_bpermute)
 template <int M> __device__ __forceinline__ float xsh(float v) {
     static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "xor mask");
+#if defined(__GFX11__)
+    return __shfl_xor(v, M, 32);
+#else
     if constexpr (M == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     else
         return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + M, 0xF, 0xF, false));
+#endif
 }
 template <int M> __device__ __forceinline__ int xsh_i(int v) {
+#if defined(__GFX11__)
+    return __shfl_xor(v, M, 32);
+#else
     if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_mov_dpp(v, 0x160 + M, 0xF, 0xF, false);
+#endif
 }
 // sum over aligned groups of W lanes; every lane of the group gets it
 template <int W> __device__ __forceinline__ float dsum(float v) {

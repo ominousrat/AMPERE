@@ -7,6 +7,7 @@
 //   cnt > 4 runs the same coalesced int8 WMMA path.
 #pragma once
 #include "q8.hpp"
+#include "wmma_compat.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
@@ -58,11 +59,7 @@ __device__ __forceinline__ float rdl_f(float v, int l) {
 
 template <bool SignA>
 __device__ __forceinline__ i32x8 wmma_iu8(i32x2 a, i32x2 b, i32x8 c) {
-#if defined(__GFX12__)
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(SignA, a, true, b, c, false);
-#else
-    (void) a; (void) b; return c;
-#endif
+    return ae_wmma::wmma_i32_16x16x16_iu8<SignA>(a, b, c);
 }
 
 __device__ __forceinline__ void accum_scales(float * facc, i32x8 ia, float dw, float dx, int lane) {

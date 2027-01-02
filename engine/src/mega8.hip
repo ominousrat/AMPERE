@@ -847,8 +847,8 @@ __device__ AE_PH void qsa_score8(int nt, const LayerD & l, int n_pool) {
             h8 b;
             if (valid) b = *(AE_GL const h8 *) (krow + ks * 16 + kh8);
             else { for (int j = 0; j < 8; ++j) b[j] = (_Float16) 0.f; }
-            a0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa0[ks], b, a0);
-            if (nq > 16) a1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa1[ks], b, a1);
+            a0 = ae_wmma::wmma_f32_16x16x16_f16(qa0[ks], b, a0);
+            if (nq > 16) a1 = ae_wmma::wmma_f32_16x16x16_f16(qa1[ks], b, a1);
         }
         const float s0 = fmaxf(a0[0], 0.f) + fmaxf(a0[1], 0.f) + fmaxf(a0[2], 0.f) + fmaxf(a0[3], 0.f);
         const float s1 = fmaxf(a0[4], 0.f) + fmaxf(a0[5], 0.f) + fmaxf(a0[6], 0.f) + fmaxf(a0[7], 0.f);

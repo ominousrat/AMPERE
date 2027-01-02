@@ -10,6 +10,7 @@
 // and the result is the unnormalised partial of the split: out(n, h)[d] = O, [HD] = running max, [HD + 1] = sum.
 // q, K, V and P enter the WMMAs as f16 (f32 accumulation). Self-contained: engine/test/mattn_test.hip checks it.
 #pragma once
+#include "wmma_compat.hpp"
 #include "kv.hpp"
 #include <cfloat>
 
@@ -114,7 +115,7 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
 #pragma unroll
             for (int i = 0; i < KSW; ++i) {
                 const h8 b = *(const h8 *) &S.k[l16][(kg * KSW + i) * 16 + kh8];
-                a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[i], b, a);
+                a = ae_wmma::wmma_f32_16x16x16_f16(qa[i], b, a);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) S.sp[w][(kh8 + i) * 16 + l16] = a[i];
@@ -175,7 +176,7 @@ __device__ __forceinline__ void attn(int nt, int pos0, int p0, int p1, SM && sm,
                 for (int i = 0; i < 8; ++i) b[i] = S.v[kh8 + i][d];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) o[c][i] *= cr[i];
-                o[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, o[c]);
+                o[c] = ae_wmma::wmma_f32_16x16x16_f16(a, b, o[c]);
             }
         }
         __syncthreads();
