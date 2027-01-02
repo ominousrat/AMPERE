@@ -20,6 +20,10 @@ switch ($Command) {
         & "$Root\engine\build_win.ps1" @Rest
         exit $LASTEXITCODE
     }
+    "vision-build" {
+        & "$Root\engine\build_vision_win.ps1" @Rest
+        exit $LASTEXITCODE
+    }
     "dflash2" {
         & python -m ampere.dflash2 setup @Rest
         exit $LASTEXITCODE

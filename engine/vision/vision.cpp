@@ -20,9 +20,15 @@ void quiet(ggml_log_level level, const char * text, void *) { if (level == GGML_
 int fail(char * err, int n, const char * msg) { snprintf(err, n, "%s", msg); return -1; }
 }  // namespace
 
+#ifdef _WIN32
+#  define AV_API __declspec(dllexport)
+#else
+#  define AV_API
+#endif
+
 extern "C" {
 // mmproj: the vision file; model: the text model's GGUF (first part). max_tokens: larger images are scaled down to it. NULL on error
-void * av_load(const char * mmproj, const char * model, int threads, int max_tokens) {
+AV_API void * av_load(const char * mmproj, const char * model, int threads, int max_tokens) {
     llama_log_set(quiet, nullptr); mtmd_helper_log_set(quiet, nullptr);
     llama_backend_init();
     auto * v = new Vision();
@@ -37,11 +43,11 @@ void * av_load(const char * mmproj, const char * model, int threads, int max_tok
     if (!v->ctx || !mtmd_support_vision(v->ctx) || !mtmd_decode_use_mrope(v->ctx)) { delete v; return nullptr; }
     return v;
 }
-void av_free(void * h) { delete (Vision *) h; }
+AV_API void av_free(void * h) { delete (Vision *) h; }
 
 // data: an image file (JPEG, PNG, BMP, GIF, ...). Encodes it into at most cap floats of out, rows of *n_embd values, top to bottom, *gw per
 // line of *gh. Returns the number of rows (gw * gh), -1 with a message in err
-int av_encode(void * h, const unsigned char * data, size_t len, float * out, size_t cap, int * gw, int * gh, int n_embd, char * err, int err_n) {
+AV_API int av_encode(void * h, const unsigned char * data, size_t len, float * out, size_t cap, int * gw, int * gh, int n_embd, char * err, int err_n) {
     auto * v = (Vision *) h;
     std::lock_guard<std::mutex> lock(v->mu);
     mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(v->ctx, data, len, false, mtmd_helper_init_opt_default());
